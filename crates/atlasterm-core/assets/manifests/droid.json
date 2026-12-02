@@ -1,0 +1,13 @@
+{
+  "id": "droid",
+  "displayName": "Droid",
+  "version": 1,
+  "processNames": ["droid"],
+  "launchCommand": ["droid"],
+  "resumeCommand": ["droid", "--resume", "{id}"],
+  "patterns": [
+    { "state": "blocked", "regex": "(?i)(allow|approve|confirm|proceed)\\b.*\\?.*(y/n|yes|enter)", "scope": "last", "lines": 10, "note": "permission prompt" },
+    { "state": "idle", "regex": "^\\s*(droid>|[❯>›])\\s*$", "scope": "last", "lines": 3, "note": "empty prompt" },
+    { "state": "working", "regex": "(?i)\\b(thinking|synthesizing|executing|building|running)\\b", "scope": "any", "lines": 6, "note": "working" }
+  ]
+}

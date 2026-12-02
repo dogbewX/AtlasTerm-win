@@ -1,0 +1,14 @@
+{
+  "id": "antigravity",
+  "displayName": "Antigravity CLI",
+  "processNames": ["agy", "antigravity"],
+  "launchCommand": ["agy"],
+  "resumeCommand": ["agy", "--conversation", "{id}"],
+  "version": 1,
+  "patterns": [
+    { "state": "blocked", "regex": "(?i)\\b(allow|approve|run|proceed|execute)\\b.*\\?[\\s\\S]{0,80}?(y/n|yes/no|\\(y\\))", "scope": "last", "lines": 10, "note": "permission prompt" },
+    { "state": "idle", "regex": "^\\s*>\\s*$[\\s\\S]*\\?\\s+for shortcuts", "scope": "last", "lines": 3, "note": "empty prompt" },
+    { "state": "working", "regex": "(?i)^\\s*[^\\sA-Za-z0-9]?\\s*(thinking|generating|running|executing)\\b.*\\besc to (cancel|interrupt)\\b", "scope": "any", "lines": 6, "note": "status line" },
+    { "state": "done", "regex": "(?i)^\\s*[✓✔]?\\s*(response|task) complete\\.?\\s*(\\([^)]*\\))?\\s*$", "scope": "any", "lines": 8, "note": "completion line" }
+  ]
+}

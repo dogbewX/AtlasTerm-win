@@ -1,0 +1,12 @@
+{
+  "id": "devin",
+  "displayName": "Devin",
+  "version": 1,
+  "processNames": ["devin"],
+  "launchCommand": ["devin"],
+  "patterns": [
+    { "state": "blocked", "regex": "(?i)(confirm|approve|allow|proceed)\\b.*\\?.*(y/n|yes|enter)", "scope": "last", "lines": 10, "note": "confirmation prompt" },
+    { "state": "idle", "regex": "^\\s*(devin>|[❯>›])\\s*$", "scope": "last", "lines": 3, "note": "empty prompt" },
+    { "state": "working", "regex": "(?i)\\b(planning|executing|investigating|coding|testing)\\b", "scope": "any", "lines": 6, "note": "working" }
+  ]
+}

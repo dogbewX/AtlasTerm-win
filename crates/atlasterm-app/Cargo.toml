@@ -1,0 +1,29 @@
+[package]
+name = "atlasterm-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "AtlasTerm for Windows desktop application"
+
+[lib]
+name = "atlasterm_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "AtlasTerm"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+atlasterm-core = { path = "../atlasterm-core" }
+atlasterm-win = { path = "../atlasterm-win" }
+serde.workspace = true
+serde_json.workspace = true
+tauri.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+vt100.workspace = true

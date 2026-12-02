@@ -1,0 +1,13 @@
+{
+  "id": "opencode",
+  "displayName": "OpenCode",
+  "processNames": ["opencode"],
+  "launchCommand": ["opencode"],
+  "resumeCommand": ["opencode", "--session", "{id}"],
+  "patterns": [
+    { "state": "blocked", "regex": "(?i)(allow|approve|proceed|execute command|execute)\\b.*\\?.*(y/n|yes|enter)", "scope": "last", "lines": 10, "note": "approval prompt" },
+    { "state": "idle", "regex": "^\\s*(opencode>|[❯>›])\\s*$", "scope": "last", "lines": 3, "note": "empty prompt" },
+    { "state": "working", "regex": "(?i)\\b(thinking|analyzing|generating|running|editing)\\b", "scope": "any", "lines": 6, "note": "working" },
+    { "state": "done", "regex": "(?i)(task complete|all done|finished|changes applied)", "scope": "any", "lines": 8, "note": "completed" }
+  ]
+}

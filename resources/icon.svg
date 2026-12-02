@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AtlasTerm app icon. Source of truth for Resources/AppIcon.icns (see scripts/make-icon.sh).
+     1024x1024 canvas, 824x824 squircle on Apple's macOS icon grid. Edit here, never the PNGs. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <clipPath id="squircle">
+      <path d="M0 114 C0 40 40 0 114 0 H398 C472 0 512 40 512 114 V398 C512 472 472 512 398 512 H114 C40 512 0 472 0 398 Z"/>
+    </clipPath>
+    <radialGradient id="ground" cx="50%" cy="25%" r="85%">
+      <stop offset="0" stop-color="#1E2733"/>
+      <stop offset="1" stop-color="#0D1117"/>
+    </radialGradient>
+    <filter id="glow" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="14"/>
+    </filter>
+  </defs>
+  <g transform="translate(100 100) scale(1.609375)">
+    <g clip-path="url(#squircle)">
+      <rect width="512" height="512" fill="url(#ground)"/>
+
+      <!-- agent orbs: violet / cyan / mint -->
+      <circle cx="170" cy="174" r="44" fill="#A78BFA" opacity="0.35" filter="url(#glow)"/>
+      <circle cx="256" cy="134" r="54" fill="#4CC2F1" opacity="0.35" filter="url(#glow)"/>
+      <circle cx="342" cy="174" r="44" fill="#5EE0A5" opacity="0.35" filter="url(#glow)"/>
+      <circle cx="170" cy="174" r="38" fill="#0D1117" stroke="#A78BFA" stroke-width="8"/>
+      <circle cx="256" cy="134" r="46" fill="#0D1117" stroke="#4CC2F1" stroke-width="9"/>
+      <circle cx="342" cy="174" r="38" fill="#0D1117" stroke="#5EE0A5" stroke-width="8"/>
+      <circle cx="170" cy="174" r="11" fill="#A78BFA"/>
+      <path d="M256 110 L264 126 L280 134 L264 142 L256 158 L248 142 L232 134 L248 126 Z" fill="#4CC2F1"/>
+      <path d="M328 174 L338 184 L358 164" fill="none" stroke="#5EE0A5" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+
+      <!-- beam -->
+      <path d="M132 232 L380 232" stroke="#E6EDF3" stroke-width="16" stroke-linecap="round"/>
+
+      <!-- prompt caret holding it up -->
+      <path d="M124 428 L256 266 L388 428" fill="none" stroke="#E6EDF3" stroke-width="44" stroke-linecap="round" stroke-linejoin="round"/>
+
+      <!-- inner edge highlight -->
+      <path d="M0 114 C0 40 40 0 114 0 H398 C472 0 512 40 512 114 V398 C512 472 472 512 398 512 H114 C40 512 0 472 0 398 Z" fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="4"/>
+    </g>
+  </g>
+</svg>

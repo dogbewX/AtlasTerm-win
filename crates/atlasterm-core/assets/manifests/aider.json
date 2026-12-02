@@ -1,0 +1,12 @@
+{
+  "id": "aider",
+  "displayName": "Aider",
+  "processNames": ["aider"],
+  "launchCommand": ["aider"],
+  "patterns": [
+    { "state": "blocked", "regex": "(?i)(apply|commit|create|run|add)\\b.*\\?\\s*(\\[y/n\\]|\\(y\\)es/\\(n\\)o|y/n|\\[yes\\])", "scope": "last", "lines": 8, "note": "confirmation prompt" },
+    { "state": "idle", "regex": "^\\s*[>›]\\s*$", "scope": "last", "lines": 3, "note": "empty prompt" },
+    { "state": "working", "regex": "(?i)\\b(generating|applying|committing|searching|thinking|diffing)\\b", "scope": "any", "lines": 6, "note": "working" },
+    { "state": "done", "regex": "(?i)(applied edit to|commit [0-9a-f]{7,}|changes committed)", "scope": "any", "lines": 8, "note": "task done" }
+  ]
+}

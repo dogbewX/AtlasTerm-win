@@ -1,0 +1,29 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Node / Vite / UI
+ui/node_modules/
+ui/dist/
+ui/.vite/
+*.tsbuildinfo
+
+# Tauri build artifacts
+crates/atlasterm-app/gen/
+crates/atlasterm-app/target/
+
+# Local runtime & database files
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/

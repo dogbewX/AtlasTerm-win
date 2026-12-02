@@ -1,0 +1,15 @@
+{
+  "id": "copilot",
+  "displayName": "GitHub Copilot CLI",
+  "version": 2,
+  "processNames": ["copilot", "github-copilot", "github-copilot-cli"],
+  "launchCommand": ["copilot"],
+  "resumeCommand": ["copilot", "--resume={id}"],
+  "commandLineMatches": ["@github/copilot", "github-copilot", "copilot-cli"],
+  "patterns": [
+    { "state": "blocked", "regex": "(?i)(confirm|run this command|execute|proceed)\\b.*\\?.*(y/n|yes|enter)", "scope": "last", "lines": 10, "note": "confirmation prompt" },
+    { "state": "idle", "regex": "^\\s*(copilot>|[❯>?›])\\s*$", "scope": "last", "lines": 3, "note": "empty prompt" },
+    { "state": "working", "regex": "(?i)\\b(thinking|generating|analyzing|fetching|running)\\b", "scope": "any", "lines": 6, "note": "generating" },
+    { "state": "done", "regex": "(?i)(command executed|suggestion applied|task complete)", "scope": "any", "lines": 8, "note": "task done" }
+  ]
+}

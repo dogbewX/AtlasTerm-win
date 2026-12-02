@@ -1,0 +1,12 @@
+{
+  "id": "gemini",
+  "displayName": "Gemini CLI",
+  "processNames": ["gemini", "gemini-cli"],
+  "launchCommand": ["gemini"],
+  "patterns": [
+    { "state": "blocked", "regex": "(?i)(allow|approve|confirm|proceed|execute)\\b.*\\?.*(y/n|yes|enter)", "scope": "last", "lines": 10, "note": "permission prompt" },
+    { "state": "idle", "regex": "^\\s*(gemini>|[❯>›])\\s*$", "scope": "last", "lines": 3, "note": "empty prompt" },
+    { "state": "working", "regex": "(?i)\\b(thinking|generating|streaming|querying|running)\\b", "scope": "any", "lines": 6, "note": "generating response" },
+    { "state": "done", "regex": "(?i)(response complete|task complete|finished)", "scope": "any", "lines": 8, "note": "response complete" }
+  ]
+}

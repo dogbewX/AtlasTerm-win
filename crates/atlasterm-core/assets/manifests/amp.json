@@ -1,0 +1,12 @@
+{
+  "id": "amp",
+  "displayName": "Amp",
+  "version": 1,
+  "processNames": ["amp"],
+  "launchCommand": ["amp"],
+  "patterns": [
+    { "state": "blocked", "regex": "(?i)(allow|approve|proceed|execute)\\b.*\\?.*(y/n|yes|enter)", "scope": "last", "lines": 10, "note": "approval prompt" },
+    { "state": "idle", "regex": "^\\s*(amp>|[❯>›])\\s*$", "scope": "last", "lines": 3, "note": "empty prompt" },
+    { "state": "working", "regex": "(?i)\\b(thinking|generating|editing|running|analyzing)\\b", "scope": "any", "lines": 6, "note": "working" }
+  ]
+}

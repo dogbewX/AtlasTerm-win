@@ -1,0 +1,231 @@
+# AtlasTerm for Windows — Architecture & Phased Build Plan
+
+This document is the architectural blueprint for **AtlasTerm-Win**, the Windows port of [AtlasTerm](https://github.com/dogbewX/AtlasTerm), built with **Rust + Tauri v2 + React/TypeScript + `xterm.js`**.
+
+---
+
+## 1. Tech Stack & Design Principles
+
+| Layer | Technology | Rationale |
+|---|---|---|
+| **Core library (`atlasterm-core`)** | Pure Rust (`serde`, `rusqlite`, `regex`, `uuid`, `chrono`) | Direct counterpart to macOS `AtlasTermKit`; shared by both the desktop app and `atlas.exe`, unit-tested headlessly via `cargo test`. |
+| **CLI (`atlas.exe`)** | Rust binary crate depending on `atlasterm-core` | ~2–4 MB standalone `.exe` with ~5 ms startup — critical for agent hooks (`claude`, `codex`, `copilot`) that invoke `atlas` on every session start. |
+| **Windows OS layer (`atlasterm-win`)** | Rust (`windows`, `portable-pty` / ConPTY) | ConPTY pseudo-terminals, Win32 process-tree snapshots, PEB command-line inspection, Windows Job Objects for process-tree stop, Named Pipes IPC, user `PATH` registration. |
+| **Desktop shell (`atlasterm-app`)** | **Tauri v2** (Windows WebView2) | Lightweight native container (~10–15 MB installer), multi-window support (`Main`, `Sessions`, `Settings`), system tray, Windows Toast notifications, MSI/NSIS packaging, auto-update. |
+| **Frontend UI (`ui/`)** | **React 19 + TypeScript + Vite** | Fast iteration for complex chrome: collapsible Sections sidebar, 2/3/4 layout grids, draggable splits, Inspector (`Info` + `Commands`), sortable Sessions/Commands tables, inline editors. |
+| **Terminal renderer** | **`@xterm/xterm` + WebGL + Fit + Search + WebLinks addons** | Proven Windows/ConPTY terminal engine (same renderer pattern as Orca and VS Code) running inside a single WebView2 process for zero HWND/focus airspace bugs. |
+
+---
+
+## 2. High-Level Architecture
+
+```mermaid
+flowchart TB
+    subgraph WebView["Tauri v2 WebView2 (React + TypeScript)"]
+        UI["Shell UI: Sidebar · Tab Bar · Splits & Grids · Inspector · Sessions · Settings"]
+        TM["TerminalManager (outside React state)\nxterm.js instances + LRU WebGL Pool (max 6)"]
+        UI <--> TM
+    end
+
+    subgraph TauriBackend["Tauri Rust Backend (atlasterm-app)"]
+        CMDS["Tauri Commands & Binary Event Channels\n(credit/ACK flow control)"]
+        HOST["PaneHost Registry\nConPTY · CommandLogParser · VT Screen Shadow"]
+        MON["AgentMonitor\nProcessTree + Hook State + Manifest Detector"]
+        IPC["Local IPC Server\nNamed Pipe (NDJSON JSON-RPC + EventHub)"]
+        WIN["Windows Integrations\nToast Notify · System Tray · Theme · Updater"]
+    end
+
+    subgraph Core["atlasterm-core (Pure Rust Crate)"]
+        MODEL["SessionModel · SplitNode · Layout Grids · SidebarTree"]
+        DETECT["AgentDetector · 17 JSON Manifests · Resume"]
+        LOG["CommandLogParser (OSC 133/9133/7) · ANSIStripper · SecretRedactor"]
+        DB["SessionRegistry · CommandLogStore · SavedCommandStore (SQLite WAL)"]
+        ROUTER["APIRouter · WireCodec · CLIParser · CLIOutputFormatter"]
+    end
+
+    subgraph CLI["atlas.exe (Standalone Rust Binary)"]
+        CLIENT["Named Pipe Client · Hook Stdin Mode · Offline SQLite Fallback"]
+    end
+
+    TM <-->|"PTY bytes (batched + ACK)\nKeystrokes · Resize"| CMDS
+    UI <-->|"State snapshots & intents"| CMDS
+    CMDS <--> HOST
+    HOST --> LOG
+    HOST --> MON
+    MON --> DETECT
+    CMDS --> MODEL
+    MON --> DB
+    IPC <--> ROUTER
+    ROUTER <--> MODEL
+    ROUTER <--> HOST
+    ROUTER <--> DB
+    CLIENT <-->|"NDJSON"| IPC
+    CLIENT -.->|"When app closed"| DB
+```
+
+---
+
+## 3. Repository Layout
+
+```text
+AtlasTerm-win/
+├── Cargo.toml                     # Cargo workspace root
+├── crates/
+│   ├── atlasterm-core/            # Port of AtlasTermKit (pure Rust, no GUI)
+│   │   ├── assets/
+│   │   │   ├── manifests/         # 17 agent JSON manifests
+│   │   │   └── shell-integration/ # PowerShell (5.1 + 7), Git Bash, WSL zsh/bash/fish
+│   │   └── src/
+│   │       ├── session/           # Session, Section/Workspace, Tab, Pane, SplitNode, Grid, Store
+│   │       ├── agents/            # Manifests, AgentDetector, AgentMonitor, Resume, ProcessStop traits
+│   │       ├── command_log/       # OSC 133/9133/7 parser, ANSIStripper, SecretRedactor, SelectionToCommand
+│   │       ├── registry/          # SQLite WAL DB, Migrations v1..v4, Sessions, Commands, SavedCommands
+│   │       ├── api/               # WireCodec, LineFramer, APIRouter, APIEventHub, CLIParser, Formatter
+│   │       ├── integrations/      # Hook targets (Windows), CLI locator, PATH installer, ShellIntegration
+│   │       ├── git/               # Worktree & branch probe (Windows path-safe)
+│   │       ├── theme/             # Atlas Dark / Atlas Light + StatusPalette
+│   │       └── update/            # versions.json parser & policy (Windows msi/exe field)
+│   ├── atlasterm-win/             # Windows OS implementations of core traits
+│   │   └── src/
+│   │       ├── conpty.rs          # ConPTY spawn, resize, read/write, Job Object binding
+│   │       ├── process_tree.rs    # Toolhelp32 + PEB cmdline/env snapshot + Windows shim unwrapping
+│   │       ├── process_stop.rs    # Interrupt (\x03), Terminate & Force Kill via Job/tree walk
+│   │       ├── pipe_server.rs     # Async Named Pipe server (\\.\pipe\atlasterm-<user>)
+│   │       ├── pipe_client.rs     # Blocking Named Pipe client for atlas.exe
+│   │       ├── paths.rs           # %LOCALAPPDATA%\AtlasTerm, %USERPROFILE%, PATHEXT
+│   │       └── path_install.rs    # HKCU\Environment PATH management + WM_SETTINGCHANGE
+│   ├── atlas-cli/                 # Builds `atlas.exe`
+│   └── atlasterm-app/             # Tauri v2 backend
+│       ├── tauri.conf.json
+│       ├── capabilities/
+│       └── src/                   # AppState, Tauri commands, PaneHost, Tray, Notifications, Windows
+├── ui/                            # React 19 + TypeScript + Vite frontend
+│   ├── package.json
+│   └── src/
+│       ├── terminal/              # TerminalManager (outside React), WebGL pool, MouseRouter, PasteEncoder
+│       ├── store/                 # Zustand store synced from Rust AppState snapshots/deltas
+│       ├── shell/                 # Sidebar (Sections + Recent), TabBar, SplitTree, GridSlot, Inspector
+│       ├── screens/               # SessionsWindow (Sessions + Commands), SettingsWindow, Sheets
+│       └── keys/                  # Windows keyboard shortcut router
+├── docs/                          # Architecture, build plan, spec mapping
+└── resources/                     # Icon and branding assets
+```
+
+---
+
+## 4. Key Windows Engineering Designs
+
+### 4.1 Terminal Pipeline (ConPTY + `xterm.js`)
+1. **Controller outside React:** `TerminalManager` holds `Map<PaneId, PaneTerminalController>` outside React's component tree. Moving a pane between tabs, splits, and grid slots simply reparents its DOM container—the ConPTY session and scrollback are never disrupted.
+2. **WebGL Context Pool:** Maintain an **LRU pool of 6 active WebGL addons** (`@xterm/addon-webgl`); panes outside the top 6 fall back to the default Canvas renderer so 15+ open panes never exhaust WebView2 GPU contexts.
+3. **IPC Flow Control & ConPTY Resize:**
+   - Rust batches PTY output chunks (~4–8 ms / 32 KB) over Tauri binary channels with a per-pane in-flight byte budget (512 KB) and frontend ACK so noisy output never freezes the UI.
+   - Resize calls (`ResizePseudoConsole`) are debounced (50 ms) and serialized per pane to prevent ConPTY full-screen redraw flicker.
+4. **Screen Reading & Command Log in Rust (Zero UI Round-Trips):**
+   - Raw ConPTY output passes directly through `CommandLogParser` in Rust before forwarding to the UI.
+   - Maintain a lightweight headless VT buffer in Rust (`vt100` crate, synced with PTY size) per pane so `AgentDetector`, `agent.read`, `pane.read`, and `pane.wait_for_output` work **even when a pane is hidden/unmounted**, with zero WebView round-trips.
+
+### 4.2 Windows Process Tree, Agent Detection & Stop Process
+- **Process Tree (`process_tree.rs`):**
+  - Snapshot processes via `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` (500 ms TTL).
+  - Read process command lines via `NtQueryInformationProcess(ProcessBasicInformation)` + PEB `RTL_USER_PROCESS_PARAMETERS` (cached by `(pid, creation_time)`).
+  - **Windows-specific agent matching:**
+    - Normalize `.exe`, `.cmd`, `.bat`, `.ps1` extensions and both `\` and `/` path separators.
+    - Expand `interpreters` to include `node`, `bun`, `deno`, `python`, `python3`, `py`, `ruby`, `cmd`, `pwsh`, `powershell`, `sh`, `bash`, `wsl`.
+    - Handle Windows npm shim chains (`powershell.exe` → `cmd.exe /d /s /c ... claude.cmd` → `node.exe ...\claude\cli.js`).
+  - **Foreground detection without `tcgetpgrp`:** Walk descendants of the pane's shell PID; prefer active non-shell descendants.
+- **Stop Process (`process_stop.rs`):**
+  - **Interrupt (`Ctrl+Shift+.` / menu):** Write `\x03` into ConPTY input (never kills the shell).
+  - **Terminate / Force Kill:** Walk all non-shell descendants of the pane's shell PID (plus any child Job Object for detached workers), exclude `pid <= 4`, the shell PID, and AtlasTerm itself, and terminate deepest-first via `TerminateProcess`. Report live counts using 500 ms / 10 s status-line polling.
+
+### 4.3 Shells & Shell Integration
+- **Supported Windows shells** (selectable in Settings, auto-detected in order):
+  1. PowerShell 7+ (`pwsh.exe`) if installed
+  2. Windows PowerShell 5.1 (`powershell.exe`)
+  3. Git Bash (`bash.exe`) if installed
+  4. WSL (`wsl.exe`)
+  5. Command Prompt (`cmd.exe`)
+- **PowerShell Integration Shim (`atlasterm.ps1`):**
+  - Loaded via `-NoExit -Command "& '...\atlasterm.ps1'"` (skipping if `ATLASTERM_SHELL_INTEGRATION=1` is already set).
+  - Emits the exact same escape protocol as macOS AtlasTerm:
+    - `ESC ] 133;A ESC \` (prompt), `133;B` (input), `133;C` (command start), `133;D;<exit> ESC \` (command end)
+    - `ESC ] 9133;cmd=<base64>:cwd=<base64> ESC \` (command + cwd payload)
+    - `ESC ] 7;file://<host>/<url-encoded-path> ESC \` (live cwd tracking)
+  - Git Bash and WSL reuse the `bash`/`zsh`/`fish` snippets in `crates/atlasterm-core/assets/shell-integration/` with Windows path-safe `OSC 7` decoding (`file:///C:/...` and `/c/...`).
+
+### 4.4 Persistence, Paths & IPC
+- **Data directory:** `%LOCALAPPDATA%\AtlasTerm\`
+  - `session.json` + `session-snapshots/` + `session-backups/`
+  - `sessions.db` (SQLite WAL, exact 4-migration schema parity: `agent_sessions`, `shell_commands`, `saved_commands`)
+  - `config.json` (replaces macOS `UserDefaults` + bookmarks)
+  - `shell-integration/` (generated shims)
+  - `bin\atlas.exe` (added to User `PATH` via `HKCU\Environment`)
+- **Local IPC:** Windows Named Pipe `\\.\pipe\atlasterm-<username>` (configurable via `ATLASTERM_SOCKET`), carrying newline-delimited JSON-RPC + `events.subscribe` streaming.
+- **Agent Hooks on Windows:**
+  - Resolve `%USERPROFILE%` (and env overrides `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`).
+  - Invoke `"<path-to-atlas.exe>" pane report-agent-session --agent <kind> --stdin-json` directly (`atlas.exe` silently exits `0` when `ATLASTERM_PANE` is unset).
+
+### 4.5 Windows Keyboard Shortcut Map
+Because Windows terminals consume `Ctrl+C`, `Ctrl+W`, `Ctrl+R`, `Ctrl+D`, etc., app chords use `Ctrl+Shift` / `Alt` / `Ctrl+Alt`:
+
+| Action | macOS AtlasTerm | Windows Equivalent |
+|---|---|---|
+| New tab | `⌘T` | `Ctrl+Shift+T` |
+| Close pane / Close tab | `⌘W` / `⇧⌘W` | `Ctrl+Shift+W` / `Ctrl+Alt+W` |
+| Focus pane in direction | `⌥⌘← ↑ → ↓` | `Alt+← ↑ → ↓` |
+| Next / previous tab | `⌃⇥` / `⇧⌃⇥` · `⌘1…9` | `Ctrl+Tab` / `Ctrl+Shift+Tab` · `Alt+1…9` |
+| Next / previous section | `⌃⌘↓` / `⌃⌘↑` | `Ctrl+Alt+↓` / `Ctrl+Alt+↑` |
+| Layout: 2 / 2 stacked / 3 / 4 | `⌥⌘2` / `⌥⇧⌘2` / `⌥⌘3` / `⌥⌘4` | `Ctrl+Alt+2` / `Ctrl+Alt+Shift+2` / `Ctrl+Alt+3` / `Ctrl+Alt+4` |
+| Expand session | `⇧⌘↩` | `Ctrl+Shift+Enter` |
+| Rename tab | `⇧⌘R` | `Ctrl+Shift+R` |
+| Jump to next blocked agent | `⌥⌘B` | `Ctrl+Alt+B` |
+| Toggle sidebar / inspector | `⌥⌘S` / `⌥⌘I` | `Ctrl+Alt+S` / `Ctrl+Alt+I` |
+| Show commands (Inspector) | `⌥⌘C` | `Ctrl+Alt+C` |
+| Save selection as command | `⌃⌘S` | `Ctrl+Shift+S` |
+| New section / Open folder | `⌘N` / `⌘O` | `Ctrl+Shift+N` / `Ctrl+Shift+O` |
+| New agent / New worktree | `⇧⌘N` / `⌥⌘N` | `Ctrl+Alt+N` / `Ctrl+Alt+G` |
+| Sessions window | `⇧⌘S` | `Ctrl+Alt+H` |
+| Settings | `⌘,` | `Ctrl+,` |
+| Copy / Paste / Paste selection | `⌘C` / `⌘V` / `⇧⌘V` | `Ctrl+Shift+C` / `Ctrl+Shift+V` / `Alt+Shift+V` |
+| Interrupt running process | `⌘.` | `Ctrl+Shift+.` |
+
+---
+
+## 5. Phased Build Plan
+
+### Phase 1 — Workspace Scaffold + Vertical Slice (ConPTY + `xterm.js` Single Pane)
+- Workspace crates (`atlasterm-core`, `atlasterm-win`, `atlas-cli`, `atlasterm-app`) and Vite/React/TypeScript frontend.
+- `conpty.rs`: spawn `pwsh.exe` / `powershell.exe`, resize, I/O channels with backpressure, clean exit.
+- `TerminalManager` outside React with `xterm.js` + WebGL pool + Fit addon + Atlas Dark/Light theme.
+- **Done when:** Interactive PowerShell pane runs cleanly with resize, colors, copy/paste, and `cargo test` + `ui` build pass.
+
+### Phase 2 — Core Domain Model, Persistence & Shell UI
+- `Session`, Sections/Workspaces, `Tab`, `Pane`, `SplitNode`, 2/3/4 layout grids, `SidebarTree`, Windows-safe `GitProbe`, `SessionStore` (`session.json` + snapshots/backups), `DefaultFolder`.
+- React shell UI: Toolbar, collapsible Sections Sidebar (worktree grouping, inline rename, name-on-create, drag-and-drop), Tab bar, draggable SplitTree, 2/3/4 empty-slot Grids, Windows keymap, Mouse preferences, multiline paste modal.
+- **Done when:** Layout persists across restarts and all ported session/split/grid tests pass.
+
+### Phase 3 — Agent Detection, Process Engine & Stop Process
+- Windows `ProcessTree` (Toolhelp32 + PEB + `.exe`/`.cmd`/shim unwrapping) + headless `vt100` screen shadow per pane.
+- 17 JSON manifests + `AgentDetector` + `AgentMonitor` + `AgentResume` + `explain`.
+- `ProcessStop` (`Interrupt`, `Terminate`, `Force Kill` without killing the shell) + status-line progress feedback.
+- Sidebar status dots, worst-first rollup, elapsed timers, Inspector `Info` tab, New Agent sheet, `Ctrl+Alt+B` jump-to-next-blocked.
+- **Done when:** Ported screen fixtures pass and live Claude/Codex/Gemini detection & Stop Process work on Windows.
+
+### Phase 4 — SQLite Registry, Command Log & Saved Commands
+- SQLite WAL (`rusqlite`), Migrations v1–v4, `SessionRegistry`, `CommandLogStore`, `SavedCommandStore`.
+- PowerShell 5.1 & 7 integration shim (`atlasterm.ps1`) + Git Bash/WSL support; `CommandLogParser`, `ANSIStripper`, `SecretRedactor`, `SelectionToCommand`.
+- Inspector `Commands` tab (`Recent in this session`, `Saved`, searchable `History`), secondary **Sessions window** (`Sessions` + `Commands` tabs + slot pick mode), and Sidebar `Recent` panel.
+- **Done when:** End-to-end command logging, saved commands, and session resume work in PowerShell and Git Bash.
+
+### Phase 5 — Local IPC Server, `atlas.exe` CLI & Agent Hooks
+- Named Pipe IPC server (`pipe_server.rs`) + full `APIRouter` RPC surface + `events.subscribe` streaming.
+- `atlas.exe` (`CLIParser`, `CLIOutputFormatter`, offline `sessions.db` fallback, hook `--stdin-json` mode).
+- Windows `AgentHookTargets` (Claude, Codex, Antigravity, Copilot), `AgentCLILocator`, `HKCU\Environment` `PATH` installer, first-launch integration offer sheet.
+- **Done when:** `atlas server ping`, `atlas pane list/read/run`, `atlas agent wait`, `atlas commands`, and live hooks work from PowerShell and CMD.
+
+### Phase 6 — Windows Native Polish, Settings, Packaging & Updates
+- **Settings window** (`General`, `Mouse`, `Agents`, default shell selector, appearance `System`/`Light`/`Dark`).
+- **Windows Toast notifications** (background/unfocused panes only, sounds, DND) + **System Tray** icon with blocked/done badge and quick jump menu.
+- **Update Checker** (`versions.json` Windows installer field + launch dialog + update banner) and first-run **EULA gate**.
+- Tauri NSIS/MSI installer bundling `AtlasTerm.exe` + `atlas.exe`.
+- **Done when:** Clean Windows install/uninstall works, `atlas` is on `PATH` in a fresh shell, and full Rust + UI test suites are green.

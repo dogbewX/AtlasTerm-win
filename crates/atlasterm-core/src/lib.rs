@@ -1,0 +1,11 @@
+//! Core platform-agnostic domain library for AtlasTerm-Win.
+//!
+//! Direct Rust counterpart to macOS `AtlasTermKit`: models, agent manifests &
+//! detection, command-log parsing, SQLite registry, JSON-RPC API router, CLI
+//! parsing, themes, and update policy.
+
+pub mod agents;
+pub mod theme;
+
+pub const APP_NAME: &str = "AtlasTerm";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -1,0 +1,14 @@
+{
+  "id": "codex",
+  "displayName": "Codex",
+  "processNames": ["codex", "codex-cli"],
+  "launchCommand": ["codex"],
+  "resumeCommand": ["codex", "resume", "{id}"],
+  "sessionRef": "(?i)session(?: id)?:\\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+  "patterns": [
+    { "state": "blocked", "regex": "(?i)(approve|allow|run command|proceed|execute)\\b.*\\?.*(y/n|yes/no|\\(y\\))", "scope": "last", "lines": 10, "note": "approval prompt" },
+    { "state": "idle", "regex": "^\\s*(codex>|[❯>›])\\s*$", "scope": "last", "lines": 3, "note": "empty prompt" },
+    { "state": "working", "regex": "(?i)\\b(thinking|generating|evaluating|executing|running)\\b", "scope": "any", "lines": 6, "note": "executing" },
+    { "state": "done", "regex": "(?i)(completed|task finished|execution succeeded)", "scope": "any", "lines": 8, "note": "task complete" }
+  ]
+}

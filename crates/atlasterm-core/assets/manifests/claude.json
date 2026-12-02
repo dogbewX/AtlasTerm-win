@@ -1,0 +1,17 @@
+{
+  "id": "claude",
+  "displayName": "Claude Code",
+  "processNames": ["claude"],
+  "launchCommand": ["claude"],
+  "resumeCommand": ["claude", "--resume", "{id}"],
+  "savedCommands": [
+    { "name": "Approve", "text": "y" },
+    { "name": "Compact", "text": "/compact" }
+  ],
+  "patterns": [
+    { "state": "blocked", "regex": "(?i)(allow|approve|proceed|continue|do you want)\\b.*(y/n|yes|esc|\\(1\\))", "scope": "last", "lines": 12, "note": "permission prompt" },
+    { "state": "idle", "regex": "^\\s*[❯>›]\\s*$", "scope": "last", "lines": 3, "note": "empty prompt" },
+    { "state": "working", "regex": "(?i)\\b(thinking|working|running|reading|writing|editing|searching|compiling)\\b", "scope": "any", "lines": 6 },
+    { "state": "done", "regex": "(?i)(task complete|all done|✓ done|finished)", "scope": "any", "lines": 12 }
+  ]
+}

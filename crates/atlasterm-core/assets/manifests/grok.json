@@ -1,0 +1,13 @@
+{
+  "id": "grok",
+  "displayName": "Grok CLI",
+  "version": 1,
+  "processNames": ["grok", "grok-cli"],
+  "launchCommand": ["grok"],
+  "resumeCommand": ["grok", "--resume", "{id}"],
+  "patterns": [
+    { "state": "blocked", "regex": "(?i)(allow|approve|execute|proceed)\\b.*\\?.*(y/n|yes|enter)", "scope": "last", "lines": 10, "note": "approval prompt" },
+    { "state": "idle", "regex": "^\\s*(grok>|[❯>›])\\s*$", "scope": "last", "lines": 3, "note": "empty prompt" },
+    { "state": "working", "regex": "(?i)\\b(thinking|reasoning|generating|querying|running)\\b", "scope": "any", "lines": 6, "note": "working" }
+  ]
+}

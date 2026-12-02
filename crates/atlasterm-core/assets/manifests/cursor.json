@@ -1,0 +1,13 @@
+{
+  "id": "cursor",
+  "displayName": "Cursor Agent",
+  "version": 1,
+  "processNames": ["cursor-agent"],
+  "launchCommand": ["cursor-agent"],
+  "resumeCommand": ["cursor-agent", "--resume", "{id}"],
+  "patterns": [
+    { "state": "blocked", "regex": "(?i)(allow|approve|confirm|proceed)\\b.*(y/n|yes|enter)", "scope": "last", "lines": 10, "note": "approval prompt" },
+    { "state": "idle", "regex": "^\\s*(cursor>|[❯>›])\\s*$", "scope": "last", "lines": 3, "note": "empty prompt" },
+    { "state": "working", "regex": "(?i)\\b(thinking|generating|indexing|running|editing)\\b", "scope": "any", "lines": 6, "note": "working" }
+  ]
+}
