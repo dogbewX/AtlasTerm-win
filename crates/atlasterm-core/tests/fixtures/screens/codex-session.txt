@@ -1,0 +1,6 @@
+OpenAI Codex CLI
+Loaded configuration from ~/.codex/config.json
+session id: 0199c5a2-7d3e-4b8f-9a61-3c2e5f7a8b90
+model: gpt-5-codex
+Ready for instructions.
+codex>

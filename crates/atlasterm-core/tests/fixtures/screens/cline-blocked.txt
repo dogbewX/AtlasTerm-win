@@ -1,0 +1,2 @@
+Cline wants to modify file Sources/AtlasTermKit/Agents/AgentModel.swift.
+Approve changes? (y/n)

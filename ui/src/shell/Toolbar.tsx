@@ -8,10 +8,12 @@ import {
   IconPlus,
   IconSidebarLeft,
   IconSidebarRight,
+  IconSparkles,
   IconSun,
 } from "../design/AtlasIcons";
+import { StatusCapsule } from "../design/AtlasPrimitives";
 import { getFocusedSection, getSelectedTab, useSessionStore } from "../store/sessionStore";
-import { collectPanes } from "../store/sessionTypes";
+import { collectPanes, sessionAgentCounts } from "../store/sessionTypes";
 
 export function Toolbar() {
   const session = useSessionStore((s) => s.session);
@@ -20,8 +22,10 @@ export function Toolbar() {
   const toggleInspector = useSessionStore((s) => s.toggleInspector);
   const toggleTheme = useSessionStore((s) => s.toggleTheme);
   const openNewSessionPicker = useSessionStore((s) => s.openNewSessionPicker);
+  const setNewAgentModalOpen = useSessionStore((s) => s.setNewAgentModalOpen);
   const setLayout = useSessionStore((s) => s.setLayout);
   const expandSession = useSessionStore((s) => s.expandSession);
+  const focusNextBlocked = useSessionStore((s) => s.focusNextBlocked);
 
   const section = getFocusedSection(session);
   const tab = getSelectedTab(session);
@@ -33,6 +37,7 @@ export function Toolbar() {
 
   const activeShape = tab?.gridShape ?? null;
   const activeOrient = tab?.gridOrientation ?? "horizontal";
+  const agentCounts = sessionAgentCounts(session);
 
   return (
     <header className="atlas-toolbar">
@@ -61,6 +66,16 @@ export function Toolbar() {
           aria-label="New Session"
         >
           <IconPlus />
+        </button>
+
+        <button
+          type="button"
+          className="atlas-icon-btn"
+          onClick={() => setNewAgentModalOpen(true)}
+          title="New Agent… (Ctrl+Alt+N)"
+          aria-label="New Agent"
+        >
+          <IconSparkles />
         </button>
 
         <div className="atlas-control-group" role="group" aria-label="Layout">
@@ -119,6 +134,11 @@ export function Toolbar() {
       </div>
 
       <div className="atlas-toolbar-actions">
+        <StatusCapsule
+          blocked={agentCounts.blocked}
+          done={agentCounts.done}
+          onClick={() => void focusNextBlocked()}
+        />
         <button
           type="button"
           className="atlas-icon-btn"

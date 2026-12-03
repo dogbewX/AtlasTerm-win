@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::agents::AgentState;
 use crate::session::split_node::{GridOrientation, SplitNode};
 
 pub const CURRENT_SESSION_VERSION: u32 = 2;
@@ -125,7 +126,7 @@ pub struct Pane {
     #[serde(default)]
     pub shell_label: Option<String>,
     #[serde(default)]
-    pub agent: Option<AgentRecord>,
+    pub agent: Option<Box<AgentRecord>>,
 }
 
 impl Pane {
@@ -171,11 +172,24 @@ impl Pane {
     }
 }
 
-/// Placeholder agent metadata persisted with a pane (expanded in Phase 3).
+/// Live agent metadata attached to a pane (Phase 3, Spec 04/05).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRecord {
-    pub kind: String,
+    #[serde(alias = "kind")]
+    pub kind_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub state: AgentState,
+    #[serde(default)]
+    pub since_epoch_ms: u64,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub command_line: String,
     #[serde(default)]
     pub command: Vec<String>,
 }

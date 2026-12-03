@@ -1,0 +1,4 @@
+Welcome to Gemini Code Assistant.
+Session initialized with project context.
+Ready.
+gemini>

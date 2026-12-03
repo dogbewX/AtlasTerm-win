@@ -1,0 +1,2 @@
+Kiro CLI:
+Execute shell command `swift test`? (y/n)

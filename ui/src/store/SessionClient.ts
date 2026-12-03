@@ -1,10 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
 import { isTauriRuntime } from "../terminal/PtyClient";
 import type {
+  AgentExplanation,
+  AgentManifest,
   Axis,
   Direction,
   GridOrientation,
   SessionStatePayload,
+  StopResult,
+  StopSignal,
+  StopTargets,
 } from "./sessionTypes";
 
 function fallbackSessionPayload(): SessionStatePayload {
@@ -182,4 +187,36 @@ export const sessionClient = {
 
   toggleSidebar: () => callSession("session_toggle_sidebar"),
   toggleInspector: () => callSession("session_toggle_inspector"),
+  setWindowTheme: (theme: "dark" | "light"): Promise<void> =>
+    isTauriRuntime()
+      ? invoke<void>("set_window_theme", { theme })
+      : Promise.resolve(),
+
+  // Phase 3: Agent detection & Stop Process
+  getManifests: (): Promise<AgentManifest[]> =>
+    isTauriRuntime() ? invoke<AgentManifest[]>("agents_manifests") : Promise.resolve([]),
+  explainAgent: (paneId: string): Promise<AgentExplanation | null> =>
+    isTauriRuntime()
+      ? invoke<AgentExplanation | null>("agent_explain", { paneId })
+      : Promise.resolve(null),
+  markAgentSeen: (paneId: string) =>
+    callSession("agent_mark_seen", { paneId }),
+  focusNextBlocked: () => callSession("agent_focus_next_blocked"),
+  getAgentLaunchCommand: (manifestId: string, shellId?: string): Promise<string> =>
+    isTauriRuntime()
+      ? invoke<string>("agent_launch_command", {
+          manifestId,
+          shellId: shellId ?? null,
+        })
+      : Promise.resolve(manifestId),
+  getPaneProcesses: (paneId: string): Promise<StopTargets | null> =>
+    isTauriRuntime()
+      ? invoke<StopTargets | null>("pane_processes", { paneId })
+      : Promise.resolve(null),
+  stopPaneProcess: (paneId: string, signal: StopSignal): Promise<StopResult> =>
+    invoke<StopResult>("pane_stop_process", { paneId, signal }),
+  checkPidsAlive: (pids: number[]): Promise<number[]> =>
+    isTauriRuntime()
+      ? invoke<number[]>("pane_check_alive", { pids })
+      : Promise.resolve([]),
 };

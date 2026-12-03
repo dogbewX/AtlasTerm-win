@@ -1,7 +1,8 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { matchWindowsShortcut } from "./keys/keymap";
 import { Inspector } from "./shell/Inspector";
 import { MultilinePasteModal } from "./shell/MultilinePasteModal";
+import { NewAgentModal } from "./shell/NewAgentModal";
 import { NewSectionModal } from "./shell/NewSectionModal";
 import { NewSessionPicker } from "./shell/NewSessionPicker";
 import { PaneContextMenu } from "./shell/PaneContextMenu";
@@ -15,7 +16,29 @@ import {
   useSessionStore,
 } from "./store/sessionStore";
 import { collectPanes, tabDisplayTitle } from "./store/sessionTypes";
-import { terminalManager } from "./terminal/TerminalManager";
+
+const DEFAULT_SIDEBAR_WIDTH = 220;
+const MIN_SIDEBAR_WIDTH = 160;
+const MAX_SIDEBAR_WIDTH = 480;
+
+const DEFAULT_INSPECTOR_WIDTH = 300;
+const MIN_INSPECTOR_WIDTH = 220;
+const MAX_INSPECTOR_WIDTH = 520;
+
+function readStoredWidth(key: string, fallback: number, min: number, max: number): number {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (raw) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed)) {
+        return Math.min(max, Math.max(min, Math.round(parsed)));
+      }
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  return fallback;
+}
 
 export function App() {
   const initialized = useSessionStore((s) => s.initialized);
@@ -23,6 +46,59 @@ export function App() {
   const theme = useSessionStore((s) => s.theme);
   const initialize = useSessionStore((s) => s.initialize);
   const openNewSessionPicker = useSessionStore((s) => s.openNewSessionPicker);
+
+  const [sidebarWidth, setSidebarWidth] = useState(() =>
+    readStoredWidth(
+      "atlas.sidebarWidth",
+      DEFAULT_SIDEBAR_WIDTH,
+      MIN_SIDEBAR_WIDTH,
+      MAX_SIDEBAR_WIDTH,
+    ),
+  );
+  const [inspectorWidth, setInspectorWidth] = useState(() =>
+    readStoredWidth(
+      "atlas.inspectorWidth",
+      DEFAULT_INSPECTOR_WIDTH,
+      MIN_INSPECTOR_WIDTH,
+      MAX_INSPECTOR_WIDTH,
+    ),
+  );
+  const [draggingEdge, setDraggingEdge] = useState<"sidebar" | "inspector" | null>(null);
+
+  const startResize = (edge: "sidebar" | "inspector", event: React.PointerEvent) => {
+    event.preventDefault();
+    const startX = event.clientX;
+    const initial = edge === "sidebar" ? sidebarWidth : inspectorWidth;
+    setDraggingEdge(edge);
+
+    let latest = initial;
+    const onMove = (moveEvent: PointerEvent) => {
+      const delta = moveEvent.clientX - startX;
+      if (edge === "sidebar") {
+        latest = Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, initial + delta));
+        setSidebarWidth(latest);
+      } else {
+        latest = Math.min(MAX_INSPECTOR_WIDTH, Math.max(MIN_INSPECTOR_WIDTH, initial - delta));
+        setInspectorWidth(latest);
+      }
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      setDraggingEdge(null);
+      try {
+        window.localStorage.setItem(
+          edge === "sidebar" ? "atlas.sidebarWidth" : "atlas.inspectorWidth",
+          String(Math.round(latest)),
+        );
+      } catch {
+        // Ignore storage errors.
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -39,6 +115,7 @@ export function App() {
       if (
         state.newSessionTarget ||
         state.newSectionModalOpen ||
+        state.newAgentModalOpen ||
         state.multilinePaste
       ) {
         return;
@@ -64,6 +141,12 @@ export function App() {
             sectionId: section?.id,
             defaultCwd: section?.root,
           });
+          break;
+        case "newAgent":
+          state.setNewAgentModalOpen(true);
+          break;
+        case "focusNextBlocked":
+          void state.focusNextBlocked();
           break;
         case "closePane":
           if (focusedPaneId) {
@@ -117,7 +200,7 @@ export function App() {
           break;
         case "interrupt":
           if (focusedPaneId) {
-            terminalManager.sendInterrupt(focusedPaneId);
+            void state.stopPaneProcess(focusedPaneId, "interrupt");
           }
           break;
       }
@@ -148,7 +231,24 @@ export function App() {
       <Toolbar />
 
       <div className="atlas-body">
-        <Sidebar />
+        {session.sidebarVisible && (
+          <>
+            <Sidebar width={sidebarWidth} />
+            <div
+              className={`atlas-panel-resizer${draggingEdge === "sidebar" ? " is-dragging" : ""}`}
+              title="Drag to resize sidebar (double-click to reset)"
+              onPointerDown={(e) => startResize("sidebar", e)}
+              onDoubleClick={() => {
+                setSidebarWidth(DEFAULT_SIDEBAR_WIDTH);
+                try {
+                  window.localStorage.setItem("atlas.sidebarWidth", String(DEFAULT_SIDEBAR_WIDTH));
+                } catch {
+                  // Ignore storage errors.
+                }
+              }}
+            />
+          </>
+        )}
 
         <main className="atlas-main">
           <TabBar />
@@ -160,9 +260,7 @@ export function App() {
                 <div className="atlas-empty-title">
                   {section ? `${section.name} has no open sessions` : "No open sessions"}
                 </div>
-                <div className="atlas-empty-sub">
-                  {section?.root ?? ""}
-                </div>
+                <div className="atlas-empty-sub">{section?.root ?? ""}</div>
                 <button
                   type="button"
                   className="atlas-btn atlas-btn-primary"
@@ -174,14 +272,31 @@ export function App() {
                     })
                   }
                 >
-                  New Terminal Session (Ctrl+Shift+T)
+                  New Session (Ctrl+Shift+T)
                 </button>
               </div>
             )}
           </div>
         </main>
 
-        <Inspector />
+        {session.inspectorVisible && (
+          <>
+            <div
+              className={`atlas-panel-resizer${draggingEdge === "inspector" ? " is-dragging" : ""}`}
+              title="Drag to resize inspector (double-click to reset)"
+              onPointerDown={(e) => startResize("inspector", e)}
+              onDoubleClick={() => {
+                setInspectorWidth(DEFAULT_INSPECTOR_WIDTH);
+                try {
+                  window.localStorage.setItem("atlas.inspectorWidth", String(DEFAULT_INSPECTOR_WIDTH));
+                } catch {
+                  // Ignore storage errors.
+                }
+              }}
+            />
+            <Inspector width={inspectorWidth} />
+          </>
+        )}
       </div>
 
       <footer className="atlas-status-bar">
@@ -189,11 +304,12 @@ export function App() {
           {section ? `${section.name} · ${section.root}` : ""}
         </span>
         <span className="atlas-status-hints">
-          New Session: Ctrl+Shift+T · Layouts: Ctrl+Alt+2/3/4 · Copy/Paste: Ctrl+Shift+C/V
+          New Session: Ctrl+Shift+T · New Agent: Ctrl+Alt+N · Next Blocked: Ctrl+Alt+B
         </span>
       </footer>
 
       <NewSessionPicker />
+      <NewAgentModal />
       <NewSectionModal />
       <MultilinePasteModal />
       <PaneContextMenu />

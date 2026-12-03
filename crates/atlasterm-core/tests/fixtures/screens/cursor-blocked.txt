@@ -1,0 +1,2 @@
+Cursor Agent requires confirmation:
+Allow test command `swift test`? (y/n)

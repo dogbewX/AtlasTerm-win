@@ -71,5 +71,23 @@ describe("Windows keymap", () => {
         altKey: true,
       }),
     ).toEqual({ type: "selectTabIndex", index: 2 });
+
+    expect(
+      matchWindowsShortcut({
+        key: "b",
+        ctrlKey: true,
+        shiftKey: false,
+        altKey: true,
+      }),
+    ).toEqual({ type: "focusNextBlocked" });
+
+    expect(
+      matchWindowsShortcut({
+        key: "n",
+        ctrlKey: true,
+        shiftKey: false,
+        altKey: true,
+      }),
+    ).toEqual({ type: "newAgent" });
   });
 });

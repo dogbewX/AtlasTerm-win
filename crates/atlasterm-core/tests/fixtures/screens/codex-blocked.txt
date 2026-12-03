@@ -1,0 +1,3 @@
+Codex wants to execute the following shell command:
+  swift test --filter Agent
+Approve execution? (y/n):

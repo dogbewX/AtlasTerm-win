@@ -1,0 +1,3 @@
+Amp AI Assistant
+Analyzing codebase architecture
+Running type check...

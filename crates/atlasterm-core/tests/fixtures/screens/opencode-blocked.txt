@@ -1,0 +1,2 @@
+OpenCode Assistant
+Execute command `swift test`? (y/n)

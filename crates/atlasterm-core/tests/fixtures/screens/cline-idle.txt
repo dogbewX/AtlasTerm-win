@@ -1,0 +1,3 @@
+Cline CLI v1.2.0
+Type your request or /help.
+cline>

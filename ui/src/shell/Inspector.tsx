@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { CollapsibleSection } from "../design/AtlasPrimitives";
+import { CollapsibleSection, StatusDot } from "../design/AtlasPrimitives";
+import { sessionClient } from "../store/SessionClient";
 import {
   getFocusedSection,
   getSelectedTab,
@@ -8,8 +9,12 @@ import {
 import {
   collectPanes,
   findPaneInNode,
+  formatElapsed,
   paneDisplayTitle,
+  type AgentExplanation,
+  type StopTargets,
 } from "../store/sessionTypes";
+import { tauriPtyTransport } from "../terminal/PtyClient";
 import { terminalManager, type PaneRuntimeState } from "../terminal/TerminalManager";
 
 function LabeledField({
@@ -31,11 +36,13 @@ function LabeledField({
   );
 }
 
-export function Inspector() {
+export function Inspector({ width }: { width?: number }) {
   const session = useSessionStore((s) => s.session);
   const openNewSessionPicker = useSessionStore((s) => s.openNewSessionPicker);
   const toggleZoom = useSessionStore((s) => s.toggleZoom);
   const closePane = useSessionStore((s) => s.closePane);
+  const stopPaneProcess = useSessionStore((s) => s.stopPaneProcess);
+  const restartAgentInPane = useSessionStore((s) => s.restartAgentInPane);
 
   const section = getFocusedSection(session);
   const tab = getSelectedTab(session);
@@ -46,21 +53,69 @@ export function Inspector() {
     : null;
 
   const [runtime, setRuntime] = useState<PaneRuntimeState | null>(null);
+  const [explanation, setExplanation] = useState<AgentExplanation | null>(null);
+  const [stopTargets, setStopTargets] = useState<StopTargets | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const focusedPaneId = focusedPane?.id ?? null;
+  const agentState = focusedPane?.agent?.state ?? null;
+  const agentReason = focusedPane?.agent?.reason ?? null;
 
   useEffect(() => {
-    if (!focusedPane) {
+    if (!focusedPaneId) {
       setRuntime(null);
       return;
     }
-    return terminalManager.subscribe(focusedPane.id, setRuntime);
-  }, [focusedPane]);
+    return terminalManager.subscribe(focusedPaneId, setRuntime);
+  }, [focusedPaneId]);
+
+  useEffect(() => {
+    if (!focusedPaneId || !agentState) {
+      setExplanation(null);
+      return;
+    }
+    void sessionClient
+      .explainAgent(focusedPaneId)
+      .then(setExplanation)
+      .catch(() => setExplanation(null));
+  }, [focusedPaneId, agentState, agentReason]);
+
+  useEffect(() => {
+    if (!focusedPaneId) {
+      setStopTargets(null);
+      return;
+    }
+    let cancelled = false;
+    const refresh = () => {
+      void sessionClient
+        .getPaneProcesses(focusedPaneId)
+        .then((t) => {
+          if (!cancelled) setStopTargets(t);
+        })
+        .catch(() => {
+          if (!cancelled) setStopTargets(null);
+        });
+    };
+    refresh();
+    const id = setInterval(() => {
+      setNowMs(Date.now());
+      refresh();
+    }, 1500);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [focusedPaneId]);
 
   if (!session || !session.inspectorVisible) {
     return null;
   }
 
+  const agent = focusedPane?.agent ?? null;
+  const targetCount = stopTargets?.all.length ?? 0;
+
   return (
-    <aside className="atlas-inspector">
+    <aside className="atlas-inspector" style={width ? { width } : undefined}>
       {!focusedPane ? (
         <div className="atlas-inspector-empty">
           <div className="atlas-inspector-empty-title">No Pane Selected</div>
@@ -70,6 +125,74 @@ export function Inspector() {
         </div>
       ) : (
         <div className="atlas-inspector-body">
+          <CollapsibleSection title="AGENT" storageKey="inspector.section.agent">
+            {!agent ? (
+              <div className="atlas-inspector-muted">
+                No agent detected — run claude, agy, codex, or gemini in this pane.
+              </div>
+            ) : (
+              <div className="atlas-inspector-stack">
+                <LabeledField label="Kind" value={agent.displayName} />
+                <div className="atlas-field-row">
+                  <div className="atlas-field-row-label">State</div>
+                  <div className="atlas-agent-state-inline">
+                    <StatusDot status={agent.state} />
+                    <span>{agent.state}</span>
+                    <span className="atlas-pane-sep">·</span>
+                    <span className={`atlas-elapsed is-${agent.state}`}>
+                      {formatElapsed(agent.sinceEpochMs, nowMs)}
+                    </span>
+                  </div>
+                </div>
+                <div className="atlas-field-row">
+                  <div className="atlas-field-row-label">Why</div>
+                  <div className="atlas-explain-box atlas-mono">
+                    {explanation?.reason ?? agent.reason}
+                  </div>
+                </div>
+                <LabeledField
+                  label="PID"
+                  value={agent.pid != null ? String(agent.pid) : "—"}
+                  mono
+                />
+                {agent.commandLine && (
+                  <LabeledField label="Command" value={agent.commandLine} mono />
+                )}
+                <div className="atlas-inspector-actions">
+                  <button
+                    type="button"
+                    className="atlas-btn"
+                    onClick={() => {
+                      void tauriPtyTransport.writePane(focusedPane.id, "\r");
+                      terminalManager.focus(focusedPane.id);
+                    }}
+                  >
+                    Send ↩
+                  </button>
+                  <button
+                    type="button"
+                    className="atlas-btn"
+                    onClick={() => {
+                      void tauriPtyTransport.writePane(focusedPane.id, "y\r");
+                      terminalManager.focus(focusedPane.id);
+                    }}
+                  >
+                    Send y↩
+                  </button>
+                  <button
+                    type="button"
+                    className="atlas-btn"
+                    onClick={() =>
+                      void restartAgentInPane(focusedPane.id, agent.kindId)
+                    }
+                  >
+                    Restart Agent
+                  </button>
+                </div>
+              </div>
+            )}
+          </CollapsibleSection>
+
           {section && (
             <CollapsibleSection
               title="SECTION"
@@ -123,6 +246,50 @@ export function Inspector() {
           </CollapsibleSection>
 
           <CollapsibleSection
+            title="STOP PROCESS"
+            storageKey="inspector.section.stop"
+          >
+            <div className="atlas-inspector-stack">
+              <div className="atlas-inspector-muted">
+                {stopTargets
+                  ? targetCount > 1
+                    ? `${stopTargets.leader.name} + ${targetCount - 1} processes`
+                    : `${stopTargets.leader.name} (1 process)`
+                  : "Nothing running — shell is at its prompt"}
+              </div>
+              <div className="atlas-inspector-actions">
+                <button
+                  type="button"
+                  className="atlas-btn"
+                  disabled={!stopTargets}
+                  title="Send Ctrl+C interrupt (Ctrl+Shift+.)"
+                  onClick={() => void stopPaneProcess(focusedPane.id, "interrupt")}
+                >
+                  Interrupt
+                </button>
+                <button
+                  type="button"
+                  className="atlas-btn"
+                  disabled={!stopTargets}
+                  title="Terminate foreground process tree without closing the shell"
+                  onClick={() => void stopPaneProcess(focusedPane.id, "terminate")}
+                >
+                  Terminate
+                </button>
+                <button
+                  type="button"
+                  className="atlas-btn atlas-btn-danger"
+                  disabled={!stopTargets}
+                  title="Force kill all non-shell descendants"
+                  onClick={() => void stopPaneProcess(focusedPane.id, "kill")}
+                >
+                  Force Kill
+                </button>
+              </div>
+            </div>
+          </CollapsibleSection>
+
+          <CollapsibleSection
             title="ACTIONS"
             storageKey="inspector.section.actions"
           >
@@ -130,17 +297,9 @@ export function Inspector() {
               <button
                 type="button"
                 className="atlas-btn"
-                disabled={runtime?.status !== "running"}
-                onClick={() => terminalManager.sendInterrupt(focusedPane.id)}
-              >
-                Interrupt
-              </button>
-              <button
-                type="button"
-                className="atlas-btn"
                 onClick={() => void terminalManager.restartSession(focusedPane.id)}
               >
-                Restart
+                Restart Shell
               </button>
               <button
                 type="button"

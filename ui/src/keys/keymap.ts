@@ -16,6 +16,8 @@ export type ShortcutAction =
   | { type: "toggleSidebar" }
   | { type: "toggleInspector" }
   | { type: "newSection" }
+  | { type: "newAgent" }
+  | { type: "focusNextBlocked" }
   | { type: "interrupt" };
 
 export interface KeyEventLike {
@@ -60,6 +62,8 @@ export function matchWindowsShortcut(event: KeyEventLike): ShortcutAction | null
       }
       if (key === "s") return { type: "toggleSidebar" };
       if (key === "i") return { type: "toggleInspector" };
+      if (key === "b") return { type: "focusNextBlocked" };
+      if (key === "n") return { type: "newAgent" };
     } else if (key === "2" || key === "@" || event.code === "Digit2") {
       return { type: "setLayout", shape: 2, orientation: "vertical" };
     }

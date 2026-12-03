@@ -181,3 +181,11 @@ export function IconBranch({ size = 12, className }: IconProps) {
     </svg>
   );
 }
+
+export function IconSparkles({ size = 14, className }: IconProps) {
+  return (
+    <svg {...baseProps(size, className)}>
+      <path d="M8 2.2 9.4 6.2 13.4 7.6 9.4 9 8 13 6.6 9 2.6 7.6 6.6 6.2 8 2.2Z" />
+    </svg>
+  );
+}

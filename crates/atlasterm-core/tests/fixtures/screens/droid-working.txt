@@ -1,0 +1,3 @@
+Droid Agent
+Synthesizing diff for manifest updates...
+Building target AtlasTermKit

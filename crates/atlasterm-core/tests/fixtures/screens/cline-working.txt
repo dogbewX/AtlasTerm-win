@@ -1,0 +1,3 @@
+Cline is inspecting workspace
+Reading Sources/AtlasTermKit/Agents/AgentModel.swift
+Thinking about solution...

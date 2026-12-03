@@ -2,9 +2,78 @@ export type Axis = "horizontal" | "vertical";
 export type GridOrientation = "horizontal" | "vertical";
 export type Direction = "left" | "right" | "up" | "down";
 
+export type AgentState = "working" | "blocked" | "done" | "idle" | "unknown";
+export type StopSignal = "interrupt" | "terminate" | "kill";
+
 export interface AgentRecord {
-  kind: string;
+  kindId: string;
+  displayName: string;
+  state: AgentState;
+  sinceEpochMs: number;
+  reason: string;
+  pid: number | null;
+  commandLine: string;
   command: string[];
+}
+
+export interface AgentManifest {
+  id: string;
+  displayName: string;
+  version?: number | null;
+  processNames: string[];
+  launchCommand: string[];
+  resumeCommand?: string[] | null;
+}
+
+export interface AgentRuleEvaluation {
+  state: AgentState;
+  regex: string;
+  note: string | null;
+  matched: boolean;
+  excerpt: string | null;
+}
+
+export interface AgentTransitionRecord {
+  timestampMs: number;
+  from: AgentState;
+  to: AgentState;
+  reason: string;
+}
+
+export interface AgentExplanation {
+  kindId: string;
+  displayName: string;
+  pid: number;
+  commandLine: string;
+  matchRule: string;
+  state: AgentState;
+  reason: string;
+  rules: AgentRuleEvaluation[];
+  fallbackReason: string | null;
+  transitions: AgentTransitionRecord[];
+}
+
+export interface ProcessInfoRecord {
+  pid: number;
+  ppid: number;
+  name: string;
+  commandLine: string;
+  startTimeMs: number;
+}
+
+export interface StopTargets {
+  leader: ProcessInfoRecord;
+  all: ProcessInfoRecord[];
+}
+
+export interface StopResult {
+  signal: StopSignal;
+  leaderName: string;
+  totalTargets: number;
+  signalled: number;
+  failed: Array<[number, string]>;
+  targetPids: number[];
+  runningPids: number[];
 }
 
 export interface Pane {
@@ -121,12 +190,33 @@ export function pathLeaf(path: string): string {
   return parts[parts.length - 1] || cleaned;
 }
 
+function friendlyExecutableTitle(raw: string, fallbackShellLabel: string | null): string {
+  const trimmed = raw.trim();
+  // Windows shells often emit their full executable path as OSC 0 title (e.g. C:\Program Files\...\pwsh.exe).
+  if (/^[a-zA-Z]:\\.*\.exe$/i.test(trimmed)) {
+    if (fallbackShellLabel?.trim()) {
+      return fallbackShellLabel.trim();
+    }
+    const leaf = pathLeaf(trimmed).toLowerCase();
+    if (leaf === "pwsh.exe") return "PowerShell 7";
+    if (leaf === "powershell.exe") return "Windows PowerShell";
+    if (leaf === "cmd.exe") return "Command Prompt";
+    if (leaf === "bash.exe") return "Git Bash";
+    if (leaf === "wsl.exe") return "WSL";
+    return pathLeaf(trimmed);
+  }
+  return trimmed;
+}
+
 export function paneDisplayTitle(pane: Pane): string {
   if (pane.customTitle?.trim()) {
     return pane.customTitle.trim();
   }
   if (pane.title.trim()) {
-    return pane.title.trim();
+    return friendlyExecutableTitle(pane.title, pane.shellLabel);
+  }
+  if (pane.agent?.displayName) {
+    return pane.agent.displayName;
   }
   if (pane.shellLabel?.trim()) {
     return pane.shellLabel.trim();
@@ -150,4 +240,111 @@ export function tabDisplayTitle(tab: Tab): string {
     (tab.focusedPaneId ? findPaneInNode(tab.layout, tab.focusedPaneId) : null) ??
     collectPanes(tab.layout)[0];
   return focused ? paneDisplayTitle(focused) : "Terminal";
+}
+
+// -----------------------------------------------------------------------------
+// Agent State Rollup & AtlasKit Elapsed Formatting (Phase 3)
+// -----------------------------------------------------------------------------
+
+export function agentSeverity(state: AgentState): number {
+  switch (state) {
+    case "blocked":
+      return 4;
+    case "done":
+      return 3;
+    case "working":
+      return 2;
+    case "idle":
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+export function rollUpAgentStates(states: AgentState[]): AgentState | null {
+  if (states.length === 0) {
+    return null;
+  }
+  return states.reduce((worst, next) =>
+    agentSeverity(next) > agentSeverity(worst) ? next : worst,
+  );
+}
+
+export function tabAgentRollup(tab: Tab): AgentState | null {
+  const states = collectPanes(tab.layout)
+    .map((p) => p.agent?.state)
+    .filter((s): s is AgentState => Boolean(s));
+  return rollUpAgentStates(states);
+}
+
+export function sectionAgentRollup(section: Workspace): AgentState | null {
+  const states: AgentState[] = [];
+  for (const tab of section.tabs) {
+    for (const pane of collectPanes(tab.layout)) {
+      if (pane.agent) {
+        states.push(pane.agent.state);
+      }
+    }
+  }
+  return rollUpAgentStates(states);
+}
+
+export function sectionBlockedCount(section: Workspace): number {
+  let count = 0;
+  for (const tab of section.tabs) {
+    for (const pane of collectPanes(tab.layout)) {
+      if (pane.agent?.state === "blocked") {
+        count += 1;
+      }
+    }
+  }
+  return count;
+}
+
+export function sessionAgentCounts(session: Session | null): {
+  blocked: number;
+  done: number;
+  working: number;
+} {
+  let blocked = 0;
+  let done = 0;
+  let working = 0;
+  if (!session) return { blocked, done, working };
+  for (const ws of session.workspaces) {
+    for (const tab of ws.tabs) {
+      for (const pane of collectPanes(tab.layout)) {
+        if (!pane.agent) continue;
+        if (pane.agent.state === "blocked") blocked += 1;
+        else if (pane.agent.state === "done") done += 1;
+        else if (pane.agent.state === "working") working += 1;
+      }
+    }
+  }
+  return { blocked, done, working };
+}
+
+/**
+ * Formats elapsed time matching AtlasKit `ElapsedFormat`:
+ * `"42s"`, `"1:05"`, `"1h 05m"`, `"18h"`, `"2d 03h"`.
+ */
+export function formatElapsed(sinceEpochMs: number, nowMs: number = Date.now()): string {
+  const totalSeconds = Math.max(0, Math.floor((nowMs - sinceEpochMs) / 1000));
+  if (totalSeconds < 60) {
+    return `${totalSeconds}s`;
+  }
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (minutes < 60) {
+    return `${minutes}:${String(seconds).padStart(2, "0")}`;
+  }
+  const hours = Math.floor(minutes / 60);
+  const remMinutes = minutes % 60;
+  if (hours < 24) {
+    return remMinutes > 0
+      ? `${hours}h ${String(remMinutes).padStart(2, "0")}m`
+      : `${hours}h`;
+  }
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return `${days}d ${String(remHours).padStart(2, "0")}h`;
 }

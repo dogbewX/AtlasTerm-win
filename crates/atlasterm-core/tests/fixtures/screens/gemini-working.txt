@@ -1,0 +1,3 @@
+Gemini CLI 1.0
+Streaming response for query: 'explain agent detection'
+Thinking about system architecture...

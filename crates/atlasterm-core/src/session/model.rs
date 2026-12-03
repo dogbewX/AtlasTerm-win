@@ -4,10 +4,11 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use uuid::Uuid;
 
+use crate::agents::{AgentObservation, AgentState};
 use crate::git::{normalize_path_display, path_leaf_name, GitProbe, NoopGitProbe};
 use crate::session::split_node::{Axis, Direction, GridCell, GridOrientation, SplitNode};
 use crate::session::types::{
-    Pane, PaneShellSpec, Session, Tab, Workspace, CURRENT_SESSION_VERSION,
+    AgentRecord, Pane, PaneShellSpec, Session, Tab, Workspace, CURRENT_SESSION_VERSION,
 };
 
 /// Result metadata returned by mutating intents when callers need newly created or closed IDs.
@@ -1259,6 +1260,79 @@ impl SessionModel {
     pub fn toggle_inspector(&mut self) -> bool {
         self.session.inspector_visible = !self.session.inspector_visible;
         self.session.inspector_visible
+    }
+
+    // -------------------------------------------------------------------------
+    // Agent observations & Jump-to-Next-Blocked (Phase 3)
+    // -------------------------------------------------------------------------
+
+    /// Updates a pane's live agent record from an [`AgentObservation`]. Returns `true` if changed.
+    pub fn set_pane_agent(
+        &mut self,
+        pane_id: &str,
+        observation: Option<&AgentObservation>,
+    ) -> bool {
+        let Some((ws_idx, tab_idx)) = self.locate_pane(pane_id) else {
+            return false;
+        };
+        let Some(pane) = self.session.workspaces[ws_idx].tabs[tab_idx]
+            .layout
+            .find_pane_mut(pane_id)
+        else {
+            return false;
+        };
+        let next = observation.map(|obs| {
+            Box::new(AgentRecord {
+                kind_id: obs.kind_id.clone(),
+                display_name: obs.display_name.clone(),
+                state: obs.state,
+                since_epoch_ms: obs.since_epoch_ms,
+                reason: obs.reason.clone(),
+                pid: Some(obs.pid),
+                command_line: obs.command_line.clone(),
+                command: Vec::new(),
+            })
+        });
+        if pane.agent == next {
+            return false;
+        }
+        pane.agent = next;
+        true
+    }
+
+    /// Focuses the oldest `Blocked` agent pane (or oldest `Done` if none are blocked),
+    /// cycling past the currently focused pane when multiple panes need attention.
+    pub fn focus_next_blocked(&mut self) -> Option<String> {
+        let current_focused = self.focused_pane().map(|p| p.id.clone());
+        let mut candidates: Vec<(u8, u64, String)> = Vec::new();
+        for pane in self.all_panes() {
+            if let Some(agent) = &pane.agent {
+                if matches!(agent.state, AgentState::Blocked | AgentState::Done) {
+                    let priority = if agent.state == AgentState::Blocked { 0 } else { 1 };
+                    candidates.push((priority, agent.since_epoch_ms, pane.id.clone()));
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+
+        let chosen = if let Some(ref cur) = current_focused {
+            if let Some(pos) = candidates.iter().position(|(_, _, id)| id == cur) {
+                candidates[(pos + 1) % candidates.len()].2.clone()
+            } else {
+                candidates[0].2.clone()
+            }
+        } else {
+            candidates[0].2.clone()
+        };
+
+        if self.focus_pane(&chosen) {
+            Some(chosen)
+        } else {
+            None
+        }
     }
 
     // -------------------------------------------------------------------------

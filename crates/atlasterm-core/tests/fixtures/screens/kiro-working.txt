@@ -1,0 +1,3 @@
+Kiro CLI
+Analyzing workspace dependencies...
+Editing source files

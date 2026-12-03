@@ -1,0 +1,6 @@
+Aider v0.50.0
+Model: claude-3-5-sonnet-20241022
+Git repo: /Users/garyhowe/aiFactory/data/worktrees/atlasterm
+Repo-map: 1024 tokens, 0.8% of context window
+Use /help to see commands.
+>

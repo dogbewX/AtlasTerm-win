@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { TerminalPane } from "../components/TerminalPane";
 import { IconClose, IconMoveToTab } from "../design/AtlasIcons";
+import { StatusDot } from "../design/AtlasPrimitives";
 import { getFocusedSection, useSessionStore } from "../store/sessionStore";
 import {
   collectCells,
   collectPanes,
   findPaneInNode,
+  formatElapsed,
   paneDisplayTitle,
   pathLeaf,
   type Pane,
@@ -229,16 +231,28 @@ function PaneContainer({
   const closePane = useSessionStore((s) => s.closePane);
   const clearSlot = useSessionStore((s) => s.clearSlot);
   const setContextMenu = useSessionStore((s) => s.setContextMenu);
+  const statusLine = useSessionStore((s) => s.paneStatusLines[pane.id] ?? null);
+  const stopPaneProcess = useSessionStore((s) => s.stopPaneProcess);
+  const dismissPaneStatus = useSessionStore((s) => s.dismissPaneStatus);
+
   const [runtime, setRuntime] = useState<PaneRuntimeState>(() =>
     terminalManager.getState(pane.id),
   );
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
     return terminalManager.subscribe(pane.id, setRuntime);
   }, [pane.id]);
 
+  useEffect(() => {
+    if (!pane.agent) return;
+    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [pane.agent]);
+
   const title = paneDisplayTitle(pane);
   const exited = runtime.status === "exited";
+  const agent = pane.agent;
 
   return (
     <div
@@ -255,12 +269,25 @@ function PaneContainer({
             <span className="atlas-pane-header-cwd" title={pane.cwd}>
               {pathLeaf(pane.cwd)}
             </span>
-            <span className="atlas-pane-sep">·</span>
-            <span className="atlas-pane-header-title">{title}</span>
-            {pane.shellLabel && pane.shellLabel !== title && (
+            {agent ? (
+              <>
+                <StatusDot status={agent.state} />
+                <span className="atlas-pane-header-title">{agent.displayName}</span>
+                <span className="atlas-pane-header-shell">{agent.state}</span>
+                <span className={`atlas-elapsed is-${agent.state}`}>
+                  {formatElapsed(agent.sinceEpochMs, nowMs)}
+                </span>
+              </>
+            ) : (
               <>
                 <span className="atlas-pane-sep">·</span>
-                <span className="atlas-pane-header-shell">{pane.shellLabel}</span>
+                <span className="atlas-pane-header-title">{title}</span>
+                {pane.shellLabel && pane.shellLabel !== title && (
+                  <>
+                    <span className="atlas-pane-sep">·</span>
+                    <span className="atlas-pane-header-shell">{pane.shellLabel}</span>
+                  </>
+                )}
               </>
             )}
             {exited && (
@@ -340,6 +367,50 @@ function PaneContainer({
           </div>
         )}
       </div>
+
+      {statusLine && (
+        <div className="atlas-pane-statusline">
+          <span className="atlas-pane-statusline-msg">{statusLine.message}</span>
+          {statusLine.kind === "confirmForceKill" && (
+            <span className="atlas-pane-statusline-actions">
+              <button
+                type="button"
+                className="atlas-link-btn atlas-link-danger"
+                onClick={() => void stopPaneProcess(pane.id, "kill", true)}
+              >
+                Kill
+              </button>
+              <span className="atlas-pane-sep">·</span>
+              <button
+                type="button"
+                className="atlas-link-btn"
+                onClick={() => dismissPaneStatus(pane.id)}
+              >
+                Cancel
+              </button>
+            </span>
+          )}
+          {statusLine.kind === "hint" && statusLine.nextSignal && (
+            <button
+              type="button"
+              className={`atlas-link-btn${
+                statusLine.nextSignal === "kill" ? " atlas-link-danger" : ""
+              }`}
+              onClick={() => void stopPaneProcess(pane.id, statusLine.nextSignal!)}
+            >
+              {statusLine.nextSignal === "terminate" ? "Terminate" : "Force Kill"}
+            </button>
+          )}
+          <button
+            type="button"
+            className="atlas-pane-mini-btn"
+            aria-label="Dismiss status"
+            onClick={() => dismissPaneStatus(pane.id)}
+          >
+            <IconClose size={9} />
+          </button>
+        </div>
+      )}
     </div>
   );
 }

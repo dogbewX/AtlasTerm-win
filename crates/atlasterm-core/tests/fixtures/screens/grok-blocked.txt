@@ -1,0 +1,2 @@
+Grok CLI:
+Approve execute script setup.sh? (y/n)

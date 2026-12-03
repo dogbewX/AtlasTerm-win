@@ -1,0 +1,2 @@
+Kilo Code Assistant:
+Confirm execution of `git rebase main`? (y/n)

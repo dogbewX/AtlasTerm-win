@@ -1,0 +1,5 @@
+> run the test suite
+Running tests...
+All 42 tests passed.
+
+✓ Task complete (12.4s)

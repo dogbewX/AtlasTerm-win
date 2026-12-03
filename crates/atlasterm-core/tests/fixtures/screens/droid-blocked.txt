@@ -1,0 +1,2 @@
+Droid Agent:
+Allow write access to Tests/AtlasTermKitTests? (y/n)

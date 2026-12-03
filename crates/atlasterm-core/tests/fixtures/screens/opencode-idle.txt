@@ -1,0 +1,4 @@
+OpenCode v2.4
+Ready to assist with coding and debugging.
+Press Ctrl+C to exit.
+opencode>

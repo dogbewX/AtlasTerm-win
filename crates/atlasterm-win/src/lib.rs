@@ -6,6 +6,8 @@
 
 pub mod conpty;
 pub mod git_probe;
+pub mod process_stop;
+pub mod process_tree;
 pub mod shells;
 
 use std::path::PathBuf;

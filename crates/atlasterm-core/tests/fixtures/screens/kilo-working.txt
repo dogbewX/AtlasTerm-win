@@ -1,0 +1,3 @@
+Kilo Code
+Modifying agent manifests in Sources/AtlasTermKit
+Running tests

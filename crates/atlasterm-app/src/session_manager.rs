@@ -124,6 +124,38 @@ impl SessionManager {
     where
         F: FnOnce(&mut SessionModel) -> MutationOutcome,
     {
+        self.mutate_with_persistence(f, true)
+    }
+
+    /// Mutates live ephemeral state (such as agent detection ticks) without triggering disk autosave.
+    pub fn mutate_ephemeral<F>(&self, f: F) -> (SessionStatePayload, bool)
+    where
+        F: FnOnce(&mut SessionModel) -> MutationOutcome,
+    {
+        let (outcome, session) = {
+            let mut guard = self.model.lock().expect("model mutex poisoned");
+            let outcome = f(&mut guard);
+            let snapshot = guard.snapshot();
+            (outcome, snapshot)
+        };
+        let changed = outcome.changed;
+        let sidebar = build_sidebar_entries(&session.workspaces);
+        (
+            SessionStatePayload {
+                session,
+                sidebar,
+                created_id: outcome.created_id,
+                secondary_id: outcome.secondary_id,
+                closed_pane_ids: outcome.closed_pane_ids,
+            },
+            changed,
+        )
+    }
+
+    fn mutate_with_persistence<F>(&self, f: F, persist: bool) -> SessionStatePayload
+    where
+        F: FnOnce(&mut SessionModel) -> MutationOutcome,
+    {
         let (outcome, session) = {
             let mut guard = self.model.lock().expect("model mutex poisoned");
             let outcome = f(&mut guard);
@@ -131,7 +163,7 @@ impl SessionManager {
             (outcome, snapshot)
         };
 
-        if outcome.changed {
+        if persist && outcome.changed {
             self.schedule_autosave();
         }
 

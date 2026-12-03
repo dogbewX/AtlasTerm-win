@@ -1,0 +1,14 @@
+   ▄████████ 
+  ███    ███ 
+  ███    ███ 
+  ███    ███ 
+  ███    ███ 
+
+Antigravity CLI 1.4.7
+Model: Gemini 4 Argon · medium
+
+> what time is it
+The current time is 3:30 PM.
+
+> 
+? for shortcuts                                        Gemini 4 Argon · medium

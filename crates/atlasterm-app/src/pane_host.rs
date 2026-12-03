@@ -1,6 +1,7 @@
 //! Live ConPTY pane registry, batched output pipeline, debounced resize, and headless VT shadow.
 
 use anyhow::{anyhow, Context, Result};
+use atlasterm_core::agents::ScreenProvider;
 use atlasterm_core::terminal::{PaneSize, ScreenText};
 use atlasterm_win::conpty::{ConPtyConfig, ConPtyHandle, ConPtySession, ConPtyWaiter};
 use serde::{Deserialize, Serialize};
@@ -83,6 +84,10 @@ impl PaneHost {
             lines.push(screen.rows(0, screen.size().1).nth(usize::from(row)).unwrap_or_default());
         }
         ScreenText::tail(&lines, last_lines)
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.handle.pid()
     }
 
     pub fn current_size(&self) -> PaneSize {
@@ -242,6 +247,25 @@ impl PaneRegistry {
             .collect();
         for host in drained {
             host.close();
+        }
+    }
+
+    /// Returns `(pane_id, shell_pid)` for all currently running ConPTY panes.
+    pub fn live_panes(&self) -> Vec<(String, u32)> {
+        self.panes
+            .lock()
+            .expect("panes mutex poisoned")
+            .iter()
+            .filter_map(|(id, host)| host.pid().map(|pid| (id.clone(), pid)))
+            .collect()
+    }
+}
+
+impl ScreenProvider for PaneRegistry {
+    fn visible_lines(&self, pane_id: &str, last: usize) -> Vec<String> {
+        match self.get(pane_id) {
+            Ok(host) => host.read_screen(last),
+            Err(_) => Vec::new(),
         }
     }
 }

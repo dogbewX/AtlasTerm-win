@@ -1,0 +1,3 @@
+Cursor Agent CLI (v0.4.0)
+Connected to workspace.
+cursor>

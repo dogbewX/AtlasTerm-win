@@ -1,0 +1,4 @@
+> run the test suite
+Analyzing test configurations...
+
+Allow Antigravity to run "swift test" in this directory? (y/n)

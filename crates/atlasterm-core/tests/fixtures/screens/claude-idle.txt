@@ -1,0 +1,4 @@
+Claude Code (v1.0.0)
+Type /help for help.
+Terminal ready.
+>

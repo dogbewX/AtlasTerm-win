@@ -1,0 +1,3 @@
+GitHub Copilot CLI suggested:
+  git status --porcelain
+Confirm and run this command? (y/n)

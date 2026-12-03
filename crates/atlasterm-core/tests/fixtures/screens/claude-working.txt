@@ -1,0 +1,3 @@
+Reading Sources/AtlasTermKit/Agents/AgentModel.swift
+Compiling AtlasTermKit
+Searching for symbols

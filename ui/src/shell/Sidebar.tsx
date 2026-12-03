@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   IconBranch,
   IconChevronRight,
@@ -12,13 +12,16 @@ import { useSessionStore } from "../store/sessionStore";
 import {
   collectCells,
   collectPanes,
+  formatElapsed,
   paneDisplayTitle,
   pathLeaf,
+  sectionAgentRollup,
+  sectionBlockedCount,
   tabDisplayTitle,
   type Workspace,
 } from "../store/sessionTypes";
 
-export function Sidebar() {
+export function Sidebar({ width }: { width?: number }) {
   const session = useSessionStore((s) => s.session);
   const sidebar = useSessionStore((s) => s.sidebar);
   const unreadPaneIds = useSessionStore((s) => s.unreadPaneIds);
@@ -35,6 +38,13 @@ export function Sidebar() {
   const [editingSectionId, setEditingSectionId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState("");
   const [dragOverSectionId, setDragOverSectionId] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // 1-second tick for live agent elapsed timers in sidebar rows.
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
 
   if (!session || !session.sidebarVisible) {
     return null;
@@ -65,6 +75,8 @@ export function Sidebar() {
       0,
     );
     const isDropTarget = dragOverSectionId === section.id;
+    const rollup = sectionAgentRollup(section);
+    const blockedCount = sectionBlockedCount(section);
 
     return (
       <div
@@ -111,6 +123,8 @@ export function Sidebar() {
             </span>
           </button>
 
+          {rollup && <StatusDot status={rollup} />}
+
           <span className="atlas-sb-kind-icon">
             {section.isWorktree ? <IconBranch size={12} /> : <IconFolder size={12} />}
           </span>
@@ -135,6 +149,12 @@ export function Sidebar() {
           ) : (
             <span className="atlas-sb-section-name" title={section.root}>
               {section.name}
+            </span>
+          )}
+
+          {blockedCount > 0 && (
+            <span className="atlas-sb-blocked-badge" title={`${blockedCount} blocked`}>
+              ● {blockedCount}
             </span>
           )}
 
@@ -210,6 +230,12 @@ export function Sidebar() {
                   const pane = collectPanes(tab.layout)[0];
                   if (!pane) return null;
                   const unread = Boolean(unreadPaneIds[pane.id]);
+                  const agent = pane.agent;
+                  const dotStatus = agent
+                    ? agent.state
+                    : unread
+                      ? "working"
+                      : "idle";
                   return (
                     <div
                       key={tab.id}
@@ -220,15 +246,28 @@ export function Sidebar() {
                         e.dataTransfer.setData("application/x-atlasterm-pane", pane.id);
                       }}
                       onClick={() => void focusPane(pane.id)}
-                      title={`${pane.shellLabel ?? "Shell"} · ${pane.cwd}`}
+                      title={
+                        agent
+                          ? `${agent.displayName} (${agent.state}) · ${pane.cwd}`
+                          : `${pane.shellLabel ?? "Shell"} · ${pane.cwd}`
+                      }
                     >
-                      <StatusDot status={unread ? "working" : "idle"} />
+                      <StatusDot status={dotStatus} />
                       <span className="atlas-sb-item-title">
                         {tab.title?.trim() || paneDisplayTitle(pane)}
                       </span>
-                      <span className="atlas-sb-item-meta">
-                        {pathLeaf(pane.cwd)}
-                      </span>
+                      {agent ? (
+                        <span
+                          className={`atlas-elapsed is-${agent.state}`}
+                          aria-label={agent.state}
+                        >
+                          {formatElapsed(agent.sinceEpochMs, nowMs)}
+                        </span>
+                      ) : (
+                        <span className="atlas-sb-item-meta">
+                          {pathLeaf(pane.cwd)}
+                        </span>
+                      )}
                     </div>
                   );
                 }
@@ -265,14 +304,31 @@ export function Sidebar() {
                                 : ""
                             }`}
                             onClick={() => void focusPane(cell.pane.id)}
-                            title={`${cell.pane.shellLabel ?? "Shell"} · ${cell.pane.cwd} · slot ${idx + 1}`}
+                            title={
+                              cell.pane.agent
+                                ? `${cell.pane.agent.displayName} (${cell.pane.agent.state}) · slot ${idx + 1}`
+                                : `${cell.pane.shellLabel ?? "Shell"} · ${cell.pane.cwd} · slot ${idx + 1}`
+                            }
                           >
                             <StatusDot
-                              status={unreadPaneIds[cell.pane.id] ? "working" : "idle"}
+                              status={
+                                cell.pane.agent
+                                  ? cell.pane.agent.state
+                                  : unreadPaneIds[cell.pane.id]
+                                    ? "working"
+                                    : "idle"
+                              }
                             />
                             <span className="atlas-sb-item-title">
                               {paneDisplayTitle(cell.pane)}
                             </span>
+                            {cell.pane.agent && (
+                              <span
+                                className={`atlas-elapsed is-${cell.pane.agent.state}`}
+                              >
+                                {formatElapsed(cell.pane.agent.sinceEpochMs, nowMs)}
+                              </span>
+                            )}
                           </div>
                         ),
                       )}
@@ -288,7 +344,7 @@ export function Sidebar() {
   };
 
   return (
-    <aside className="atlas-sidebar">
+    <aside className="atlas-sidebar" style={width ? { width } : undefined}>
       <div className="atlas-sb-scroll">
         <CollapsibleSection
           title="SECTIONS"

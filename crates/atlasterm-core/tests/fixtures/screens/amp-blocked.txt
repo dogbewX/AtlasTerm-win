@@ -1,0 +1,2 @@
+Amp AI Assistant
+Execute command `git push origin main`? (y/n):

@@ -1,0 +1,3 @@
+Kiro CLI v1.1
+Ready.
+kiro>

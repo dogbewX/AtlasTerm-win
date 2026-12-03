@@ -1,0 +1,3 @@
+Kilo Code CLI (v0.3.5)
+Waiting for commands.
+kilo>

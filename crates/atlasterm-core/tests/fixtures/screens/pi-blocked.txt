@@ -1,0 +1,2 @@
+Pi Assistant:
+Approve web request to api.example.com? (y/n)

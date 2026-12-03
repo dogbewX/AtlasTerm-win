@@ -1,7 +1,13 @@
 import { useEffect, useState } from "react";
 import { IconClose, IconPlus } from "../design/AtlasIcons";
+import { StatusDot } from "../design/AtlasPrimitives";
 import { getFocusedSection, useSessionStore } from "../store/sessionStore";
-import { collectPanes, tabDisplayTitle, type Tab } from "../store/sessionTypes";
+import {
+  collectPanes,
+  tabAgentRollup,
+  tabDisplayTitle,
+  type Tab,
+} from "../store/sessionTypes";
 
 export function TabBar() {
   const session = useSessionStore((s) => s.session);
@@ -41,7 +47,14 @@ export function TabBar() {
 
   return (
     <div className="atlas-tabbar" role="tablist">
-      <div className="atlas-tabs-scroll">
+      <div
+        className="atlas-tabs-scroll"
+        onWheel={(e) => {
+          if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+            e.currentTarget.scrollLeft += e.deltaY;
+          }
+        }}
+      >
         {section.tabs.map((tab) => {
           const selected = section.selectedTabId === tab.id;
           const panes = collectPanes(tab.layout);
@@ -50,6 +63,7 @@ export function TabBar() {
               ? panes[0]
               : null;
           const unread = !selected && tabHasUnread(tab);
+          const rollup = tabAgentRollup(tab);
 
           return (
             <div
@@ -71,6 +85,7 @@ export function TabBar() {
               }}
             >
               {unread && <span className="atlas-tab-unread" title="Unread output" />}
+              {rollup && <StatusDot status={rollup} />}
               {renamingTabId === tab.id ? (
                 <input
                   type="text"

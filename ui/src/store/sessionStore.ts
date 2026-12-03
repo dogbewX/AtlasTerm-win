@@ -1,5 +1,7 @@
+import { listen } from "@tauri-apps/api/event";
 import { create } from "zustand";
 import {
+  isTauriRuntime,
   tauriPtyTransport,
   type BootstrapInfo,
   type ShellProfile,
@@ -8,12 +10,15 @@ import { terminalManager, type ThemeMode } from "../terminal/TerminalManager";
 import { sessionClient } from "./SessionClient";
 import {
   collectPanes,
+  findPaneInNode,
+  type AgentManifest,
   type Axis,
   type Direction,
   type GridOrientation,
   type Session,
   type SessionStatePayload,
   type SidebarEntry,
+  type StopSignal,
   type Tab,
   type Workspace,
 } from "./sessionTypes";
@@ -34,10 +39,23 @@ export interface PaneContextMenuState {
   y: number;
 }
 
+export interface PaneStatusLineState {
+  kind: "progress" | "done" | "hint" | "confirmForceKill" | "error";
+  message: string;
+  nextSignal?: StopSignal;
+  confirmProcessCount?: number;
+}
+
+export interface PendingAutoCommand {
+  command: string;
+  initialPrompt?: string;
+}
+
 interface SessionStore {
   initialized: boolean;
   bootstrap: BootstrapInfo | null;
   shells: ShellProfile[];
+  manifests: AgentManifest[];
   lastShellId: string | null;
   session: Session | null;
   sidebar: SidebarEntry[];
@@ -45,9 +63,12 @@ interface SessionStore {
   unreadPaneIds: Record<string, true>;
   newSessionTarget: NewSessionTarget | null;
   newSectionModalOpen: boolean;
+  newAgentModalOpen: boolean;
   renamingTabId: string | null;
   multilinePaste: MultilinePastePrompt | null;
   contextMenu: PaneContextMenuState | null;
+  paneStatusLines: Record<string, PaneStatusLineState>;
+  pendingAutoCommands: Record<string, PendingAutoCommand>;
 
   initialize(): Promise<void>;
   applyPayload(payload: SessionStatePayload): void;
@@ -65,9 +86,28 @@ interface SessionStore {
     customTitle?: string;
   }): Promise<void>;
   setNewSectionModalOpen(open: boolean): void;
+  setNewAgentModalOpen(open: boolean): void;
   setRenamingTabId(tabId: string | null): void;
   setMultilinePaste(prompt: MultilinePastePrompt | null): void;
   setContextMenu(menu: PaneContextMenuState | null): void;
+
+  // Phase 3: Agent launch, jump, and Stop Process
+  launchAgent(opts: {
+    manifestId: string;
+    sectionId?: string;
+    placement: "tab" | "splitRight";
+    shellId?: string;
+    initialPrompt?: string;
+  }): Promise<void>;
+  consumePendingAutoCommand(paneId: string): PendingAutoCommand | null;
+  focusNextBlocked(): Promise<void>;
+  stopPaneProcess(
+    paneId: string,
+    signal: StopSignal,
+    bypassConfirm?: boolean,
+  ): Promise<void>;
+  restartAgentInPane(paneId: string, kindId: string): Promise<void>;
+  dismissPaneStatus(paneId: string): void;
 
   // Session intents (delegated to Rust)
   createSection(name: string, defaultFolder?: string): Promise<void>;
@@ -136,6 +176,16 @@ const DEFAULT_FALLBACK_SHELLS: ShellProfile[] = [
   },
 ];
 
+const stopPollTimers = new Map<string, ReturnType<typeof setInterval>>();
+
+function clearStopPoll(paneId: string) {
+  const existing = stopPollTimers.get(paneId);
+  if (existing) {
+    clearInterval(existing);
+    stopPollTimers.delete(paneId);
+  }
+}
+
 export function getFocusedSection(session: Session | null): Workspace | null {
   if (!session) return null;
   return (
@@ -164,10 +214,22 @@ function visiblePaneIds(session: Session | null): Set<string> {
   return new Set(collectPanes(tab.layout).map((p) => p.id));
 }
 
+function findPaneInSession(session: Session | null, paneId: string) {
+  if (!session) return null;
+  for (const ws of session.workspaces) {
+    for (const tab of ws.tabs) {
+      const found = findPaneInNode(tab.layout, paneId);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
 export const useSessionStore = create<SessionStore>((set, get) => ({
   initialized: false,
   bootstrap: null,
   shells: DEFAULT_FALLBACK_SHELLS,
+  manifests: [],
   lastShellId: null,
   session: null,
   sidebar: [],
@@ -175,9 +237,12 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   unreadPaneIds: {},
   newSessionTarget: null,
   newSectionModalOpen: false,
+  newAgentModalOpen: false,
   renamingTabId: null,
   multilinePaste: null,
   contextMenu: null,
+  paneStatusLines: {},
+  pendingAutoCommands: {},
 
   async initialize() {
     if (get().initialized) {
@@ -196,6 +261,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
     let bootstrap: BootstrapInfo | null = null;
     let shells = DEFAULT_FALLBACK_SHELLS;
+    let manifests: AgentManifest[] = [];
 
     if (tauriPtyTransport.isAvailable()) {
       try {
@@ -203,6 +269,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         if (bootstrap.availableShells.length > 0) {
           shells = bootstrap.availableShells;
         }
+        manifests = await sessionClient.getManifests();
       } catch {
         // Continue with fallback shell list.
       }
@@ -215,13 +282,22 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       initialized: true,
       bootstrap,
       shells,
+      manifests,
       lastShellId: defaultShell?.id ?? null,
     });
+    void sessionClient.setWindowTheme(get().theme).catch(() => {});
     get().applyPayload(payload);
+
+    if (isTauriRuntime()) {
+      void listen<SessionStatePayload>("session-updated", (event) => {
+        get().applyPayload(event.payload);
+      });
+    }
   },
 
   applyPayload(payload) {
     for (const closedId of payload.closedPaneIds) {
+      clearStopPoll(closedId);
       terminalManager.dispose(closedId);
     }
 
@@ -244,6 +320,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   setTheme(mode) {
     document.documentElement.dataset.theme = mode;
     terminalManager.setThemeMode(mode);
+    void sessionClient.setWindowTheme(mode).catch(() => {});
     set({ theme: mode });
   },
 
@@ -333,6 +410,10 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     set({ newSectionModalOpen: open, contextMenu: null });
   },
 
+  setNewAgentModalOpen(open) {
+    set({ newAgentModalOpen: open, contextMenu: null });
+  },
+
   setRenamingTabId(tabId) {
     set({ renamingTabId: tabId });
   },
@@ -344,6 +425,257 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   setContextMenu(menu) {
     set({ contextMenu: menu });
   },
+
+  // ---------------------------------------------------------------------------
+  // Phase 3: Agent Launcher, Jump-to-Next-Blocked & Stop Process
+  // ---------------------------------------------------------------------------
+
+  async launchAgent({ manifestId, sectionId, placement, shellId, initialPrompt }) {
+    set({ newAgentModalOpen: false });
+    const manifest = get().manifests.find((m) => m.id === manifestId);
+    const chosenShellId = shellId ?? get().lastShellId ?? undefined;
+    const launchCmd = await sessionClient.getAgentLaunchCommand(
+      manifestId,
+      chosenShellId,
+    );
+
+    const session = get().session;
+    const tab = getSelectedTab(session);
+    const focusedPaneId =
+      tab?.focusedPaneId ?? (tab ? collectPanes(tab.layout)[0]?.id : null);
+
+    let payload: SessionStatePayload;
+    let newPaneId: string | null = null;
+
+    if (placement === "splitRight" && focusedPaneId) {
+      payload = await sessionClient.splitPane({
+        paneId: focusedPaneId,
+        axis: "horizontal",
+        shellId: chosenShellId,
+        customTitle: manifest?.displayName,
+      });
+      newPaneId = payload.createdId;
+    } else {
+      const targetSection =
+        session?.workspaces.find((w) => w.id === sectionId) ??
+        getFocusedSection(session);
+      payload = await sessionClient.addTab({
+        sectionId: targetSection?.id,
+        cwd: targetSection?.root,
+        shellId: chosenShellId,
+        customTitle: manifest?.displayName,
+      });
+      newPaneId = payload.secondaryId;
+    }
+
+    if (newPaneId) {
+      set((state) => ({
+        pendingAutoCommands: {
+          ...state.pendingAutoCommands,
+          [newPaneId!]: {
+            command: launchCmd,
+            initialPrompt: initialPrompt?.trim() || undefined,
+          },
+        },
+      }));
+    }
+
+    get().applyPayload(payload);
+    if (newPaneId) {
+      requestAnimationFrame(() => terminalManager.focus(newPaneId!));
+    }
+  },
+
+  consumePendingAutoCommand(paneId) {
+    const pending = get().pendingAutoCommands[paneId] ?? null;
+    if (!pending) {
+      return null;
+    }
+    set((state) => {
+      const next = { ...state.pendingAutoCommands };
+      delete next[paneId];
+      return { pendingAutoCommands: next };
+    });
+    return pending;
+  },
+
+  async focusNextBlocked() {
+    const payload = await sessionClient.focusNextBlocked();
+    get().applyPayload(payload);
+    if (payload.createdId) {
+      requestAnimationFrame(() => terminalManager.focus(payload.createdId!));
+    }
+  },
+
+  dismissPaneStatus(paneId) {
+    clearStopPoll(paneId);
+    set((state) => {
+      const next = { ...state.paneStatusLines };
+      delete next[paneId];
+      return { paneStatusLines: next };
+    });
+  },
+
+  async stopPaneProcess(paneId, signal, bypassConfirm = false) {
+    if (!tauriPtyTransport.isAvailable()) {
+      return;
+    }
+    clearStopPoll(paneId);
+
+    // Spec 30: Force Kill with > 3 processes prompts inline before killing.
+    if (signal === "kill" && !bypassConfirm) {
+      const targets = await sessionClient.getPaneProcesses(paneId).catch(() => null);
+      if (targets && targets.all.length > 3) {
+        set((state) => ({
+          paneStatusLines: {
+            ...state.paneStatusLines,
+            [paneId]: {
+              kind: "confirmForceKill",
+              message: `Force kill ${targets.all.length} processes?`,
+              confirmProcessCount: targets.all.length,
+            },
+          },
+        }));
+        return;
+      }
+    }
+
+    const label =
+      signal === "interrupt"
+        ? "Interrupt"
+        : signal === "terminate"
+          ? "Terminate"
+          : "Force Kill";
+
+    try {
+      const res = await sessionClient.stopPaneProcess(paneId, signal);
+      const others = Math.max(0, res.totalTargets - 1);
+      const treeLabel =
+        others > 0 ? `${res.leaderName} + ${others}` : res.leaderName;
+
+      if (res.runningPids.length === 0) {
+        set((state) => ({
+          paneStatusLines: {
+            ...state.paneStatusLines,
+            [paneId]: { kind: "done", message: "All stopped" },
+          },
+        }));
+        setTimeout(() => {
+          if (get().paneStatusLines[paneId]?.kind === "done") {
+            get().dismissPaneStatus(paneId);
+          }
+        }, 4000);
+        return;
+      }
+
+      set((state) => ({
+        paneStatusLines: {
+          ...state.paneStatusLines,
+          [paneId]: {
+            kind: "progress",
+            message: `Sent ${label} to ${treeLabel} — ${res.runningPids.length} running`,
+          },
+        },
+      }));
+
+      // Poll every 500 ms for up to 10 s (Spec 30).
+      const startedAt = Date.now();
+      const targetPids = res.targetPids;
+      const timer = setInterval(async () => {
+        const alive = await sessionClient
+          .checkPidsAlive(targetPids)
+          .catch(() => [] as number[]);
+
+        if (alive.length === 0) {
+          clearStopPoll(paneId);
+          set((state) => ({
+            paneStatusLines: {
+              ...state.paneStatusLines,
+              [paneId]: { kind: "done", message: "All stopped" },
+            },
+          }));
+          setTimeout(() => {
+            if (get().paneStatusLines[paneId]?.kind === "done") {
+              get().dismissPaneStatus(paneId);
+            }
+          }, 4000);
+          return;
+        }
+
+        const elapsed = Date.now() - startedAt;
+        if (elapsed >= 10_000) {
+          clearStopPoll(paneId);
+          if (signal === "interrupt") {
+            set((state) => ({
+              paneStatusLines: {
+                ...state.paneStatusLines,
+                [paneId]: {
+                  kind: "hint",
+                  message: `${alive.length} still running — try Terminate`,
+                  nextSignal: "terminate",
+                },
+              },
+            }));
+          } else if (signal === "terminate") {
+            set((state) => ({
+              paneStatusLines: {
+                ...state.paneStatusLines,
+                [paneId]: {
+                  kind: "hint",
+                  message: `${alive.length} still running — try Force Kill`,
+                  nextSignal: "kill",
+                },
+              },
+            }));
+          } else {
+            set((state) => ({
+              paneStatusLines: {
+                ...state.paneStatusLines,
+                [paneId]: {
+                  kind: "error",
+                  message: `${alive.length} could not be stopped (${alive.join(", ")})`,
+                },
+              },
+            }));
+          }
+          return;
+        }
+
+        set((state) => ({
+          paneStatusLines: {
+            ...state.paneStatusLines,
+            [paneId]: {
+              kind: "progress",
+              message: `Sent ${label} to ${treeLabel} — ${alive.length} running`,
+            },
+          },
+        }));
+      }, 500);
+
+      stopPollTimers.set(paneId, timer);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      set((state) => ({
+        paneStatusLines: {
+          ...state.paneStatusLines,
+          [paneId]: { kind: "error", message: msg },
+        },
+      }));
+      setTimeout(() => get().dismissPaneStatus(paneId), 4000);
+    }
+  },
+
+  async restartAgentInPane(paneId, kindId) {
+    await get().stopPaneProcess(paneId, "terminate", true);
+    const launchCmd = await sessionClient.getAgentLaunchCommand(kindId);
+    setTimeout(() => {
+      void tauriPtyTransport.writePane(paneId, `${launchCmd}\r`);
+    }, 600);
+  },
+
+  // ---------------------------------------------------------------------------
+  // Session intents
+  // ---------------------------------------------------------------------------
 
   async createSection(name, defaultFolder) {
     const payload = await sessionClient.createSection(name, defaultFolder);
@@ -385,6 +717,11 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     get().applyPayload(payload);
     const tab = getSelectedTab(payload.session);
     if (tab?.focusedPaneId) {
+      const focused = findPaneInSession(payload.session, tab.focusedPaneId);
+      if (focused?.agent?.state === "done") {
+        const seen = await sessionClient.markAgentSeen(focused.id);
+        get().applyPayload(seen);
+      }
       requestAnimationFrame(() => terminalManager.focus(tab.focusedPaneId!));
     }
   },
@@ -417,6 +754,11 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   async focusPane(paneId) {
     const payload = await sessionClient.focusPane(paneId);
     get().applyPayload(payload);
+    const pane = findPaneInSession(payload.session, paneId);
+    if (pane?.agent?.state === "done") {
+      const seen = await sessionClient.markAgentSeen(paneId);
+      get().applyPayload(seen);
+    }
     terminalManager.focus(paneId);
   },
 

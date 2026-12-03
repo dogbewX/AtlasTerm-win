@@ -1,0 +1,2 @@
+I have drafted changes to Sources/AtlasTermKit/Agents/Manifests/aider.json.
+Apply changes and commit to git? [y/n]:

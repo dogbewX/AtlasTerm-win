@@ -1,0 +1,4 @@
+OpenAI Codex CLI
+Loaded configuration from ~/.codex/config.json
+Ready for instructions.
+codex>

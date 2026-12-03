@@ -1,0 +1,3 @@
+Amp AI Assistant (v0.8.0)
+Ready for instructions.
+amp>

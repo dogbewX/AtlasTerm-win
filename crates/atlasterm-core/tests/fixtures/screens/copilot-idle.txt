@@ -1,0 +1,4 @@
+GitHub Copilot CLI (v0.1.0)
+Type ?? <query> for general shell commands.
+Type git? <query> for git commands.
+copilot>

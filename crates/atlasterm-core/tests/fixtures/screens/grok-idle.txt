@@ -1,0 +1,3 @@
+Grok CLI v1.0
+Ready for prompt.
+grok>

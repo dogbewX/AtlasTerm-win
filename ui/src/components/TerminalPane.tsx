@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef } from "react";
+import { useSessionStore } from "../store/sessionStore";
+import { tauriPtyTransport } from "../terminal/PtyClient";
 import { terminalManager, type EnsureSessionOptions } from "../terminal/TerminalManager";
 
 export interface TerminalPaneProps {
@@ -48,7 +50,19 @@ export function TerminalPane({
     }
 
     terminalManager.mount(paneId, container);
-    void terminalManager.ensureSession(paneId, sessionOptions);
+    void terminalManager.ensureSession(paneId, sessionOptions).then(() => {
+      const pending = useSessionStore.getState().consumePendingAutoCommand(paneId);
+      if (pending && tauriPtyTransport.isAvailable()) {
+        setTimeout(() => {
+          void tauriPtyTransport.writePane(paneId, `${pending.command}\r`);
+          if (pending.initialPrompt) {
+            setTimeout(() => {
+              void tauriPtyTransport.writePane(paneId, `${pending.initialPrompt}\r`);
+            }, 1500);
+          }
+        }, 450);
+      }
+    });
 
     return () => {
       terminalManager.unmount(paneId, container);

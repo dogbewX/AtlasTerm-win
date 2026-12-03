@@ -1,28 +1,42 @@
 //! Tauri v2 desktop backend for AtlasTerm-Win.
 
+pub mod agent_monitor;
 pub mod pane_host;
 pub mod pty_protocol;
 pub mod session_manager;
 
+use agent_monitor::AgentMonitorService;
+use atlasterm_core::agents::{
+    build_launch_command, AgentExplanation, AgentManifest, ShellQuotingStyle, StopResult,
+    StopSignal, StopTargets,
+};
 use atlasterm_core::session::{Axis, Direction, GridOrientation, MutationOutcome};
-use atlasterm_core::terminal::{PaneSize, ShellProfile};
+use atlasterm_core::terminal::{PaneSize, ShellKind, ShellProfile};
 use pane_host::{FrameSink, PaneRegistry, PaneSpawnRequest, PaneSpawnResponse};
 use serde::Serialize;
 use session_manager::{SessionManager, SessionStatePayload};
 use std::sync::Arc;
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::{Manager, RunEvent, State};
+use tauri::{Manager, RunEvent, State, Theme, WebviewWindow};
 
 pub struct AppState {
     pub panes: Arc<PaneRegistry>,
     pub sessions: Arc<SessionManager>,
+    pub monitor: Arc<AgentMonitorService>,
 }
 
 impl Default for AppState {
     fn default() -> Self {
+        let panes = Arc::new(PaneRegistry::new());
+        let sessions = Arc::new(SessionManager::load_default());
+        let monitor = Arc::new(AgentMonitorService::new(
+            Arc::clone(&panes),
+            Arc::clone(&sessions),
+        ));
         Self {
-            panes: Arc::new(PaneRegistry::new()),
-            sessions: Arc::new(SessionManager::load_default()),
+            panes,
+            sessions,
+            monitor,
         }
     }
 }
@@ -43,6 +57,7 @@ pub struct AppBootstrapInfo {
 fn close_removed_panes(state: &AppState, payload: &SessionStatePayload) {
     for pane_id in &payload.closed_pane_ids {
         state.panes.close(pane_id);
+        state.monitor.forget_pane(pane_id);
     }
 }
 
@@ -66,6 +81,16 @@ fn get_bootstrap_info(state: State<'_, AppState>) -> AppBootstrapInfo {
 #[tauri::command]
 fn shells_list(state: State<'_, AppState>) -> Vec<ShellProfile> {
     state.sessions.refresh_shells()
+}
+
+#[tauri::command]
+fn set_window_theme(window: WebviewWindow, theme: String) -> Result<(), String> {
+    let target = match theme.to_ascii_lowercase().as_str() {
+        "light" => Some(Theme::Light),
+        "dark" => Some(Theme::Dark),
+        _ => None,
+    };
+    window.set_theme(target).map_err(|err| err.to_string())
 }
 
 // -----------------------------------------------------------------------------
@@ -119,6 +144,7 @@ fn pane_ack_output(
 
 #[tauri::command]
 fn pane_close(state: State<'_, AppState>, pane_id: String) -> Result<bool, String> {
+    state.monitor.forget_pane(&pane_id);
     Ok(state.panes.close(&pane_id))
 }
 
@@ -130,6 +156,77 @@ fn pane_read_screen(
 ) -> Result<Vec<String>, String> {
     let host = state.panes.get(&pane_id).map_err(|err| err.to_string())?;
     Ok(host.read_screen(last_lines.unwrap_or(50)))
+}
+
+// -----------------------------------------------------------------------------
+// Agent detection & Stop Process commands (Phase 3)
+// -----------------------------------------------------------------------------
+
+#[tauri::command]
+fn agents_manifests(state: State<'_, AppState>) -> Vec<AgentManifest> {
+    state.monitor.bundled_manifests()
+}
+
+#[tauri::command]
+fn agent_explain(state: State<'_, AppState>, pane_id: String) -> Option<AgentExplanation> {
+    state.monitor.explain(&pane_id)
+}
+
+#[tauri::command]
+fn agent_mark_seen(state: State<'_, AppState>, pane_id: String) -> SessionStatePayload {
+    state.monitor.mark_seen(&pane_id)
+}
+
+#[tauri::command]
+fn agent_focus_next_blocked(state: State<'_, AppState>) -> SessionStatePayload {
+    state.sessions.mutate(|m| {
+        let focused = m.focus_next_blocked();
+        MutationOutcome {
+            changed: focused.is_some(),
+            created_id: focused,
+            ..MutationOutcome::default()
+        }
+    })
+}
+
+#[tauri::command]
+fn agent_launch_command(
+    state: State<'_, AppState>,
+    manifest_id: String,
+    shell_id: Option<String>,
+) -> Result<String, String> {
+    let manifests = state.monitor.bundled_manifests();
+    let manifest = manifests
+        .iter()
+        .find(|m| m.id == manifest_id)
+        .ok_or_else(|| format!("unknown agent manifest '{manifest_id}'"))?;
+    let shells = state.sessions.available_shells();
+    let kind = shell_id
+        .as_deref()
+        .and_then(|id| shells.iter().find(|s| s.id == id))
+        .or_else(|| shells.iter().find(|s| s.is_default))
+        .map(|s| s.kind)
+        .unwrap_or(ShellKind::WindowsPowerShell);
+    Ok(build_launch_command(manifest, ShellQuotingStyle::from(kind)))
+}
+
+#[tauri::command]
+fn pane_processes(state: State<'_, AppState>, pane_id: String) -> Option<StopTargets> {
+    state.monitor.stop_targets(&pane_id)
+}
+
+#[tauri::command]
+fn pane_stop_process(
+    state: State<'_, AppState>,
+    pane_id: String,
+    signal: StopSignal,
+) -> Result<StopResult, String> {
+    state.monitor.stop_process(&pane_id, signal)
+}
+
+#[tauri::command]
+fn pane_check_alive(state: State<'_, AppState>, pids: Vec<u32>) -> Vec<u32> {
+    state.monitor.check_alive(&pids)
 }
 
 // -----------------------------------------------------------------------------
@@ -484,15 +581,29 @@ fn session_toggle_inspector(state: State<'_, AppState>) -> SessionStatePayload {
 pub fn run() {
     let app = tauri::Builder::default()
         .manage(AppState::default())
+        .setup(|app| {
+            let state = app.state::<AppState>();
+            state.monitor.start(app.handle().clone());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_info,
             shells_list,
+            set_window_theme,
             pane_spawn,
             pane_write,
             pane_resize,
             pane_ack_output,
             pane_close,
             pane_read_screen,
+            agents_manifests,
+            agent_explain,
+            agent_mark_seen,
+            agent_focus_next_blocked,
+            agent_launch_command,
+            pane_processes,
+            pane_stop_process,
+            pane_check_alive,
             session_get,
             session_create_section,
             session_rename_section,
@@ -530,6 +641,7 @@ pub fn run() {
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
             let state = app_handle.state::<AppState>();
+            state.monitor.stop();
             state.sessions.flush();
             state.panes.close_all();
         }

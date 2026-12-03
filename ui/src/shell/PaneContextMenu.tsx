@@ -1,5 +1,7 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
+import { sessionClient } from "../store/SessionClient";
 import { useSessionStore } from "../store/sessionStore";
+import type { StopTargets } from "../store/sessionTypes";
 import { selectionBuffer } from "../terminal/MousePreferences";
 import { terminalManager } from "../terminal/TerminalManager";
 
@@ -7,11 +9,24 @@ export function PaneContextMenu() {
   const menu = useSessionStore((s) => s.contextMenu);
   const setMenu = useSessionStore((s) => s.setContextMenu);
   const openPicker = useSessionStore((s) => s.openNewSessionPicker);
+  const stopPaneProcess = useSessionStore((s) => s.stopPaneProcess);
+  const [targets, setTargets] = useState<StopTargets | null>(null);
 
   useEffect(() => {
     if (!menu) {
+      setTargets(null);
       return;
     }
+    let cancelled = false;
+    void sessionClient
+      .getPaneProcesses(menu.paneId)
+      .then((t) => {
+        if (!cancelled) setTargets(t);
+      })
+      .catch(() => {
+        if (!cancelled) setTargets(null);
+      });
+
     const close = () => setMenu(null);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") close();
@@ -19,6 +34,7 @@ export function PaneContextMenu() {
     window.addEventListener("mousedown", close);
     window.addEventListener("keydown", onKey);
     return () => {
+      cancelled = true;
       window.removeEventListener("mousedown", close);
       window.removeEventListener("keydown", onKey);
     };
@@ -32,6 +48,12 @@ export function PaneContextMenu() {
   const hasSel = terminalManager.hasSelection(paneId);
   const hasSelBuffer = selectionBuffer.hasText();
   const runtimeState = terminalManager.getState(paneId);
+  const targetCount = targets?.all.length ?? 0;
+  const stopHeading = targets
+    ? targetCount > 1
+      ? `Stop ${targets.leader.name} + ${targetCount - 1}`
+      : `Stop ${targets.leader.name}`
+    : "Stop Process (idle)";
 
   const run = (fn: () => void) => {
     setMenu(null);
@@ -78,6 +100,33 @@ export function PaneContextMenu() {
         <span className="atlas-menu-kbd">Alt+Shift+V</span>
       </button>
       <div className="atlas-menu-sep" />
+      <div className="atlas-menu-label">{stopHeading}</div>
+      <button
+        type="button"
+        className="atlas-menu-item"
+        disabled={!targets}
+        onClick={() => run(() => void stopPaneProcess(paneId, "interrupt"))}
+      >
+        <span>Interrupt (Ctrl+C)</span>
+        <span className="atlas-menu-kbd">Ctrl+Shift+.</span>
+      </button>
+      <button
+        type="button"
+        className="atlas-menu-item"
+        disabled={!targets}
+        onClick={() => run(() => void stopPaneProcess(paneId, "terminate"))}
+      >
+        <span>Terminate</span>
+      </button>
+      <button
+        type="button"
+        className="atlas-menu-item atlas-menu-danger"
+        disabled={!targets}
+        onClick={() => run(() => void stopPaneProcess(paneId, "kill"))}
+      >
+        <span>Force Kill</span>
+      </button>
+      <div className="atlas-menu-sep" />
       <button
         type="button"
         className="atlas-menu-item"
@@ -111,15 +160,6 @@ export function PaneContextMenu() {
         <span>Split Down…</span>
       </button>
       <div className="atlas-menu-sep" />
-      <button
-        type="button"
-        className="atlas-menu-item"
-        disabled={runtimeState.status !== "running"}
-        onClick={() => run(() => terminalManager.sendInterrupt(paneId))}
-      >
-        <span>Interrupt Process</span>
-        <span className="atlas-menu-kbd">Ctrl+Shift+.</span>
-      </button>
       <button
         type="button"
         className="atlas-menu-item"
