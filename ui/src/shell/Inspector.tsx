@@ -10,12 +10,15 @@ import {
   collectPanes,
   findPaneInNode,
   formatElapsed,
+  formatRelativeTime,
   paneDisplayTitle,
   type AgentExplanation,
+  type SessionRecord,
   type StopTargets,
 } from "../store/sessionTypes";
 import { tauriPtyTransport } from "../terminal/PtyClient";
 import { terminalManager, type PaneRuntimeState } from "../terminal/TerminalManager";
+import { CommandsTab } from "./CommandsTab";
 
 function LabeledField({
   label,
@@ -43,6 +46,11 @@ export function Inspector({ width }: { width?: number }) {
   const closePane = useSessionStore((s) => s.closePane);
   const stopPaneProcess = useSessionStore((s) => s.stopPaneProcess);
   const restartAgentInPane = useSessionStore((s) => s.restartAgentInPane);
+  const inspectorTab = useSessionStore((s) => s.inspectorTab);
+  const setInspectorTab = useSessionStore((s) => s.setInspectorTab);
+  const setSectionLoggingDisabled = useSessionStore((s) => s.setSectionLoggingDisabled);
+  const openSessionsWindow = useSessionStore((s) => s.openSessionsWindow);
+  const registryVersion = useSessionStore((s) => s.registryVersion);
 
   const section = getFocusedSection(session);
   const tab = getSelectedTab(session);
@@ -55,6 +63,7 @@ export function Inspector({ width }: { width?: number }) {
   const [runtime, setRuntime] = useState<PaneRuntimeState | null>(null);
   const [explanation, setExplanation] = useState<AgentExplanation | null>(null);
   const [stopTargets, setStopTargets] = useState<StopTargets | null>(null);
+  const [paneSessionRecord, setPaneSessionRecord] = useState<SessionRecord | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const focusedPaneId = focusedPane?.id ?? null;
@@ -107,6 +116,17 @@ export function Inspector({ width }: { width?: number }) {
     };
   }, [focusedPaneId]);
 
+  useEffect(() => {
+    if (!focusedPaneId) {
+      setPaneSessionRecord(null);
+      return;
+    }
+    void sessionClient
+      .getPaneRegistrySession(focusedPaneId)
+      .then(setPaneSessionRecord)
+      .catch(() => setPaneSessionRecord(null));
+  }, [focusedPaneId, agentState, registryVersion]);
+
   if (!session || !session.inspectorVisible) {
     return null;
   }
@@ -116,6 +136,28 @@ export function Inspector({ width }: { width?: number }) {
 
   return (
     <aside className="atlas-inspector" style={width ? { width } : undefined}>
+      <div className="atlas-inspector-tabs" role="tablist">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={inspectorTab === "info"}
+          className={`atlas-inspector-tab${inspectorTab === "info" ? " is-active" : ""}`}
+          onClick={() => setInspectorTab("info")}
+        >
+          Info
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={inspectorTab === "commands"}
+          className={`atlas-inspector-tab${inspectorTab === "commands" ? " is-active" : ""}`}
+          onClick={() => setInspectorTab("commands")}
+          title="Commands & Saved (Ctrl+Alt+C)"
+        >
+          Commands
+        </button>
+      </div>
+
       {!focusedPane ? (
         <div className="atlas-inspector-empty">
           <div className="atlas-inspector-empty-title">No Pane Selected</div>
@@ -123,6 +165,8 @@ export function Inspector({ width }: { width?: number }) {
             Start a session or fill a layout slot.
           </div>
         </div>
+      ) : inspectorTab === "commands" ? (
+        <CommandsTab pane={focusedPane} section={section} />
       ) : (
         <div className="atlas-inspector-body">
           <CollapsibleSection title="AGENT" storageKey="inspector.section.agent">
@@ -157,6 +201,37 @@ export function Inspector({ width }: { width?: number }) {
                 />
                 {agent.commandLine && (
                   <LabeledField label="Command" value={agent.commandLine} mono />
+                )}
+                {paneSessionRecord && (
+                  <div className="atlas-field-row">
+                    <div className="atlas-field-row-label">History</div>
+                    <div className="atlas-history-inline">
+                      <span>
+                        Session{" "}
+                        {(paneSessionRecord.sessionRef ?? paneSessionRecord.id).slice(
+                          0,
+                          8,
+                        )}{" "}
+                        · started {formatRelativeTime(paneSessionRecord.startedAt)}
+                        {paneSessionRecord.timesResumed > 0
+                          ? ` · resumed ×${paneSessionRecord.timesResumed}`
+                          : ""}
+                      </span>
+                      <button
+                        type="button"
+                        className="atlas-link-btn"
+                        onClick={() =>
+                          void openSessionsWindow({
+                            tab: "sessions",
+                            search:
+                              paneSessionRecord.sessionRef ?? paneSessionRecord.id,
+                          })
+                        }
+                      >
+                        Show in Sessions
+                      </button>
+                    </div>
+                  </div>
                 )}
                 <div className="atlas-inspector-actions">
                   <button
@@ -212,6 +287,16 @@ export function Inspector({ width }: { width?: number }) {
                     mono
                   />
                 )}
+                <label className="atlas-checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={!section.loggingDisabled}
+                    onChange={(e) =>
+                      void setSectionLoggingDisabled(section.id, !e.target.checked)
+                    }
+                  />
+                  <span>Log commands in this section</span>
+                </label>
               </div>
             </CollapsibleSection>
           )}

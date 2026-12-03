@@ -491,6 +491,10 @@ export class TerminalManager {
     return this.entries.get(paneId)?.terminal.hasSelection() ?? false;
   }
 
+  getSelection(paneId: string): string {
+    return this.entries.get(paneId)?.terminal.getSelection() ?? "";
+  }
+
   selectAll(paneId: string): void {
     this.entries.get(paneId)?.terminal.selectAll();
   }

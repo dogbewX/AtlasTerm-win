@@ -15,6 +15,9 @@ export type ShortcutAction =
   | { type: "renameTab" }
   | { type: "toggleSidebar" }
   | { type: "toggleInspector" }
+  | { type: "showCommands" }
+  | { type: "saveSelectionAsCommand" }
+  | { type: "openSessionsWindow" }
   | { type: "newSection" }
   | { type: "newAgent" }
   | { type: "focusNextBlocked" }
@@ -62,6 +65,8 @@ export function matchWindowsShortcut(event: KeyEventLike): ShortcutAction | null
       }
       if (key === "s") return { type: "toggleSidebar" };
       if (key === "i") return { type: "toggleInspector" };
+      if (key === "c") return { type: "showCommands" };
+      if (key === "h") return { type: "openSessionsWindow" };
       if (key === "b") return { type: "focusNextBlocked" };
       if (key === "n") return { type: "newAgent" };
     } else if (key === "2" || key === "@" || event.code === "Digit2") {
@@ -76,6 +81,7 @@ export function matchWindowsShortcut(event: KeyEventLike): ShortcutAction | null
     if (key === "w") return { type: "closePane" };
     if (key === "enter") return { type: "expandSession" };
     if (key === "r") return { type: "renameTab" };
+    if (key === "s") return { type: "saveSelectionAsCommand" };
     if (key === "n") return { type: "newSection" };
     if (event.key === "." || event.code === "Period") return { type: "interrupt" };
     return null;

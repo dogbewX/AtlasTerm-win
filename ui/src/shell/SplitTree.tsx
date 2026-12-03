@@ -425,6 +425,7 @@ function GridSlotView({ tab, slotIndex, candidatePanes }: GridSlotViewProps) {
   const session = useSessionStore((s) => s.session);
   const fillSlot = useSessionStore((s) => s.fillSlot);
   const openNewSessionPicker = useSessionStore((s) => s.openNewSessionPicker);
+  const openSessionsWindow = useSessionStore((s) => s.openSessionsWindow);
   const [dragOver, setDragOver] = useState(false);
 
   const section = getFocusedSection(session);
@@ -486,6 +487,25 @@ function GridSlotView({ tab, slotIndex, candidatePanes }: GridSlotViewProps) {
         >
           New session…
         </button>
+
+        {section && (
+          <button
+            type="button"
+            className="atlas-slot-link"
+            onClick={() =>
+              void openSessionsWindow({
+                tab: "sessions",
+                pickTarget: {
+                  sectionId: section.id,
+                  tabId: tab.id,
+                  slot: slotIndex,
+                },
+              })
+            }
+          >
+            Past session…
+          </button>
+        )}
       </div>
     </div>
   );

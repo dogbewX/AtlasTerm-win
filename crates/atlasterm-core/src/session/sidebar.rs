@@ -95,6 +95,7 @@ mod tests {
             selected_tab_id: None,
             collapsed_in_sidebar: false,
             pinned: true,
+            logging_disabled: false,
         }
     }
 

@@ -189,3 +189,60 @@ export function IconSparkles({ size = 14, className }: IconProps) {
     </svg>
   );
 }
+
+export function IconHistory({ size = 14, className }: IconProps) {
+  return (
+    <svg {...baseProps(size, className)}>
+      <path d="M3 8a5 5 0 1 0 1.4-3.5L3 6" />
+      <polyline points="3,3.2 3,6 5.8,6" />
+      <polyline points="8,5.2 8,8.2 10.2,9.5" />
+    </svg>
+  );
+}
+
+export function IconPlay({ size = 11, className }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="currentColor"
+      className={className}
+      aria-hidden="true"
+    >
+      <path d="M4.5 3.2 13 8l-8.5 4.8V3.2Z" />
+    </svg>
+  );
+}
+
+export function IconStar({
+  size = 12,
+  filled = false,
+  className,
+}: IconProps & { filled?: boolean }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill={filled ? "currentColor" : "none"}
+      stroke="currentColor"
+      strokeWidth={1.35}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <path d="M8 2.2 9.8 5.8 13.8 6.4 10.9 9.2 11.6 13.2 8 11.3 4.4 13.2 5.1 9.2 2.2 6.4 6.2 5.8 8 2.2Z" />
+    </svg>
+  );
+}
+
+export function IconSearch({ size = 12, className }: IconProps) {
+  return (
+    <svg {...baseProps(size, className)}>
+      <circle cx="7" cy="7" r="4.2" />
+      <line x1="10.2" y1="10.2" x2="13.5" y2="13.5" />
+    </svg>
+  );
+}

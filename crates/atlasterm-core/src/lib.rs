@@ -5,7 +5,9 @@
 //! parsing, themes, and update policy.
 
 pub mod agents;
+pub mod command_log;
 pub mod git;
+pub mod registry;
 pub mod session;
 pub mod terminal;
 pub mod theme;

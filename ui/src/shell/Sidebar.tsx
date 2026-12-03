@@ -6,6 +6,7 @@ import {
   IconFolder,
   IconLayout4Grid,
   IconPlus,
+  IconTerminal,
 } from "../design/AtlasIcons";
 import { CollapsibleSection, StatusDot } from "../design/AtlasPrimitives";
 import { useSessionStore } from "../store/sessionStore";
@@ -13,10 +14,12 @@ import {
   collectCells,
   collectPanes,
   formatElapsed,
+  formatRelativeTime,
   paneDisplayTitle,
   pathLeaf,
   sectionAgentRollup,
   sectionBlockedCount,
+  sessionRecordDisplayTitle,
   tabDisplayTitle,
   type Workspace,
 } from "../store/sessionTypes";
@@ -34,6 +37,9 @@ export function Sidebar({ width }: { width?: number }) {
   const moveTab = useSessionStore((s) => s.moveTab);
   const openNewSessionPicker = useSessionStore((s) => s.openNewSessionPicker);
   const setNewSectionModalOpen = useSessionStore((s) => s.setNewSectionModalOpen);
+  const recentSessions = useSessionStore((s) => s.recentSessions);
+  const resumeSession = useSessionStore((s) => s.resumeSession);
+  const openSessionsWindow = useSessionStore((s) => s.openSessionsWindow);
 
   const [editingSectionId, setEditingSectionId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState("");
@@ -379,6 +385,50 @@ export function Sidebar({ width }: { width?: number }) {
             );
           })}
         </CollapsibleSection>
+
+        {recentSessions.length > 0 && (
+          <div className="atlas-sb-recent">
+            <CollapsibleSection
+              title="RECENT"
+              storageKey="sidebar.section.recent"
+              defaultExpanded={false}
+              accessory={
+                <button
+                  type="button"
+                  className="atlas-link-btn"
+                  onClick={() => void openSessionsWindow({ tab: "sessions" })}
+                >
+                  Show all…
+                </button>
+              }
+            >
+              <div className="atlas-sb-recent-list">
+                {recentSessions.map((rec) => (
+                  <div
+                    key={rec.id}
+                    className="atlas-sb-item"
+                    title={`Resume ${sessionRecordDisplayTitle(rec)} in ${rec.cwd}`}
+                    onClick={() => void resumeSession(rec.id)}
+                  >
+                    {rec.agentKind === "shell" ? (
+                      <span className="atlas-sb-kind-icon">
+                        <IconTerminal size={11} />
+                      </span>
+                    ) : (
+                      <StatusDot status={rec.lastState} />
+                    )}
+                    <span className="atlas-sb-item-title">
+                      {sessionRecordDisplayTitle(rec)}
+                    </span>
+                    <span className="atlas-sb-item-meta">
+                      {formatRelativeTime(rec.lastActiveAt, nowMs)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </CollapsibleSection>
+          </div>
+        )}
       </div>
     </aside>
   );

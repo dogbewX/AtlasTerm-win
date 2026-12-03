@@ -89,5 +89,32 @@ describe("Windows keymap", () => {
         altKey: true,
       }),
     ).toEqual({ type: "newAgent" });
+
+    expect(
+      matchWindowsShortcut({
+        key: "c",
+        ctrlKey: true,
+        shiftKey: false,
+        altKey: true,
+      }),
+    ).toEqual({ type: "showCommands" });
+
+    expect(
+      matchWindowsShortcut({
+        key: "S",
+        ctrlKey: true,
+        shiftKey: true,
+        altKey: false,
+      }),
+    ).toEqual({ type: "saveSelectionAsCommand" });
+
+    expect(
+      matchWindowsShortcut({
+        key: "h",
+        ctrlKey: true,
+        shiftKey: false,
+        altKey: true,
+      }),
+    ).toEqual({ type: "openSessionsWindow" });
   });
 });

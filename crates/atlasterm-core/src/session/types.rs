@@ -25,6 +25,23 @@ pub struct Session {
     pub default_folder: Option<String>,
 }
 
+impl Session {
+    pub fn find_pane(&self, pane_id: &str) -> Option<&Pane> {
+        self.workspaces
+            .iter()
+            .flat_map(|w| w.tabs.iter())
+            .find_map(|t| t.layout.find_pane(pane_id))
+    }
+
+    pub fn workspace_for_pane(&self, pane_id: &str) -> Option<&Workspace> {
+        self.workspaces.iter().find(|w| {
+            w.tabs
+                .iter()
+                .any(|t| t.layout.find_pane(pane_id).is_some())
+        })
+    }
+}
+
 /// Alias matching Spec 26 terminology ("Sections") while keeping JSON keys compatible.
 pub type Section = Workspace;
 
@@ -48,6 +65,8 @@ pub struct Workspace {
     pub collapsed_in_sidebar: bool,
     #[serde(default = "default_true")]
     pub pinned: bool,
+    #[serde(default)]
+    pub logging_disabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

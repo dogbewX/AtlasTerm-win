@@ -195,6 +195,17 @@ export function App() {
         case "toggleInspector":
           void state.toggleInspector();
           break;
+        case "showCommands":
+          void state.openCommandsTab();
+          break;
+        case "saveSelectionAsCommand":
+          if (focusedPaneId) {
+            void state.saveSelectionAsCommand(focusedPaneId);
+          }
+          break;
+        case "openSessionsWindow":
+          void state.openSessionsWindow({ tab: "sessions" });
+          break;
         case "newSection":
           state.setNewSectionModalOpen(true);
           break;

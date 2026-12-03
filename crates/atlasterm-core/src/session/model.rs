@@ -67,6 +67,7 @@ impl SessionModel {
             selected_tab_id: Some(tab_id),
             collapsed_in_sidebar: false,
             pinned: true,
+            logging_disabled: false,
         };
 
         let session = Session {
@@ -219,6 +220,7 @@ impl SessionModel {
             selected_tab_id: None,
             collapsed_in_sidebar: false,
             pinned: true,
+            logging_disabled: false,
         };
         self.session.workspaces.push(section);
         self.session.focused_workspace_id = Some(id.clone());
@@ -229,6 +231,16 @@ impl SessionModel {
             closed_pane_ids: Vec::new(),
             changed: true,
         }
+    }
+
+    pub fn set_section_logging_disabled(&mut self, section_id: &str, disabled: bool) -> bool {
+        if let Some(ws) = self.session.workspaces.iter_mut().find(|w| w.id == section_id) {
+            if ws.logging_disabled != disabled {
+                ws.logging_disabled = disabled;
+                return true;
+            }
+        }
+        false
     }
 
     pub fn rename_section(&mut self, section_id: &str, new_name: &str) -> bool {

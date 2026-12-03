@@ -1,12 +1,9 @@
 # AtlasTerm shell integration for fish (spec 27).
-# Emits OSC 133 semantic-prompt marks (A prompt, B input, C command start, D;<exit> command end),
-# a private OSC 9133;cmd=<base64>:cwd=<base64> payload before C, and OSC 7 after every cd.
-# Harmless in other terminals. Source it from config.fish to use it without the AtlasTerm shim.
 if status is-interactive; and not set -q ATLASTERM_SHELL_INTEGRATION
     set -gx ATLASTERM_SHELL_INTEGRATION 1
 
     function __atlasterm_b64
-        printf '%s' $argv[1] | command base64 | command tr -d '\n'
+        printf '%s' $argv[1] | command base64 | command tr -d '\r\n'
     end
 
     function __atlasterm_osc7 --on-variable PWD
@@ -15,7 +12,6 @@ if status is-interactive; and not set -q ATLASTERM_SHELL_INTEGRATION
 
     function __atlasterm_prompt --on-event fish_prompt
         printf '\e]133;A\e\\\\'
-        # Wrap the prompt once so the input mark follows it.
         if not functions -q __atlasterm_user_prompt; and functions -q fish_prompt
             functions -c fish_prompt __atlasterm_user_prompt
             function fish_prompt
@@ -27,7 +23,6 @@ if status is-interactive; and not set -q ATLASTERM_SHELL_INTEGRATION
 
     function __atlasterm_preexec --on-event fish_preexec
         set -l cmd "$argv[1]"
-        # Leading space: not logged, but still timed.
         if string match -q -- ' *' "$cmd"
             set cmd ''
         end

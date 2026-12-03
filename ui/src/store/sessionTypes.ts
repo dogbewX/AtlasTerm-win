@@ -121,6 +121,7 @@ export interface Workspace {
   selectedTabId: string | null;
   collapsedInSidebar: boolean;
   pinned: boolean;
+  loggingDisabled?: boolean;
 }
 
 export interface Session {
@@ -347,4 +348,168 @@ export function formatElapsed(sinceEpochMs: number, nowMs: number = Date.now()):
   const days = Math.floor(hours / 24);
   const remHours = hours % 24;
   return `${days}d ${String(remHours).padStart(2, "0")}h`;
+}
+
+// -----------------------------------------------------------------------------
+// Phase 4: SQLite Registry, Command Log & Saved Commands
+// -----------------------------------------------------------------------------
+
+export type SessionEndReason = "exited" | "pane_closed" | "killed" | "app_quit";
+
+export interface SessionRecord {
+  id: string;
+  agentKind: string;
+  sessionRef: string | null;
+  resumeCommand: string[] | null;
+  launchCommand: string[];
+  workspaceName: string;
+  workspaceRoot: string;
+  repoRoot: string | null;
+  branchStart: string | null;
+  branchLast: string | null;
+  cwd: string;
+  panePublicId: string | null;
+  title: string | null;
+  summary: string | null;
+  startedAt: number;
+  lastActiveAt: number;
+  endedAt: number | null;
+  lastState: AgentState;
+  endReason: SessionEndReason | null;
+  timesResumed: number;
+  resumedAt: number | null;
+  loggingDisabled: boolean;
+}
+
+export interface SessionQuery {
+  kinds?: string[];
+  workspaceRoot?: string;
+  since?: number;
+  text?: string;
+  onlyOpen?: boolean;
+  onlyResumable?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+export interface ShellCommandRecord {
+  id: number;
+  sessionId: string;
+  seq: number;
+  startedAt: number;
+  endedAt: number | null;
+  cwd: string;
+  command: string;
+  exitCode: number | null;
+  output: string | null;
+  outputBytes: number;
+  truncated: boolean;
+}
+
+export interface ShellCommandWithSession extends ShellCommandRecord {
+  sessionTitle: string | null;
+  agentKind: string | null;
+  workspaceName: string | null;
+}
+
+export type SavedCommandScope = "session" | "section" | "all";
+
+export interface SavedCommand {
+  id: string;
+  scope: SavedCommandScope;
+  owner: string | null;
+  name: string;
+  text: string;
+  sort: number;
+  createdAt: number;
+  updatedAt: number;
+  sourceCommandId: number | null;
+}
+
+export interface PaneCommandsPayload {
+  sessionId: string | null;
+  loggingDisabled: boolean;
+  commands: ShellCommandRecord[];
+  recentUnique: ShellCommandRecord[];
+  savedSourceIds: number[];
+}
+
+export interface SaveCommandInput {
+  id?: string | null;
+  scope: SavedCommandScope;
+  owner?: string | null;
+  name: string;
+  text: string;
+  sourceCommandId?: number | null;
+}
+
+export interface SelectionToCommandPayload {
+  text: string;
+  defaultName: string;
+}
+
+export interface PickSlotTarget {
+  sectionId: string;
+  tabId: string;
+  slot: number;
+}
+
+export interface SessionsWindowParams {
+  tab?: "sessions" | "commands";
+  search?: string;
+  pickTarget?: PickSlotTarget | null;
+  theme?: "dark" | "light";
+}
+
+export type ResumeTarget =
+  | { kind: "focusPane"; paneId: string }
+  | { kind: "newTab"; workspaceId: string }
+  | { kind: "newWorkspace"; root: string }
+  | { kind: "missingRoot"; root: string };
+
+export interface ResumeSessionResponse {
+  target: ResumeTarget;
+  sessionPayload: SessionStatePayload | null;
+  paneId: string | null;
+  resumeLine: string | null;
+}
+
+export function isSessionResumable(record: SessionRecord): boolean {
+  return (
+    record.agentKind === "shell" ||
+    (record.sessionRef !== null && record.resumeCommand !== null)
+  );
+}
+
+export function sessionRecordDisplayTitle(record: SessionRecord): string {
+  if (record.title?.trim()) {
+    return record.title.trim();
+  }
+  const kindLabel = record.agentKind === "shell" ? "Shell" : record.agentKind;
+  const shortRef = (record.sessionRef ?? record.id).slice(0, 8);
+  return `${kindLabel} · ${shortRef}`;
+}
+
+export function formatRelativeTime(epochSeconds: number, nowMs: number = Date.now()): string {
+  const diffSec = Math.max(0, Math.floor(nowMs / 1000 - epochSeconds));
+  if (diffSec < 45) return "just now";
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `${days}d ago`;
+  const months = Math.floor(days / 30);
+  return `${months}mo ago`;
+}
+
+export function formatDuration(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds)) return "…";
+  if (seconds < 1) return `${Math.round(seconds * 1000)}ms`;
+  if (seconds < 60) return `${seconds.toFixed(1)}s`;
+  const mins = Math.floor(seconds / 60);
+  const rem = Math.floor(seconds % 60);
+  if (mins < 60) return `${mins}m ${rem}s`;
+  const hrs = Math.floor(mins / 60);
+  return `${hrs}h ${mins % 60}m`;
 }

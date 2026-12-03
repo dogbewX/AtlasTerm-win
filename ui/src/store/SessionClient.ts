@@ -6,7 +6,18 @@ import type {
   Axis,
   Direction,
   GridOrientation,
+  PaneCommandsPayload,
+  PickSlotTarget,
+  ResumeSessionResponse,
+  SaveCommandInput,
+  SavedCommand,
+  SavedCommandScope,
+  SelectionToCommandPayload,
+  SessionQuery,
+  SessionRecord,
   SessionStatePayload,
+  SessionsWindowParams,
+  ShellCommandWithSession,
   StopResult,
   StopSignal,
   StopTargets,
@@ -219,4 +230,100 @@ export const sessionClient = {
     isTauriRuntime()
       ? invoke<number[]>("pane_check_alive", { pids })
       : Promise.resolve([]),
+
+  // Phase 4: SQLite Registry, Command Log & Saved Commands
+  getPaneCommands: (
+    paneId: string,
+    opts?: { limit?: number; matching?: string },
+  ): Promise<PaneCommandsPayload> =>
+    isTauriRuntime()
+      ? invoke<PaneCommandsPayload>("commands_for_pane", {
+          paneId,
+          limit: opts?.limit ?? null,
+          matching: opts?.matching ?? null,
+        })
+      : Promise.resolve({
+          sessionId: null,
+          loggingDisabled: false,
+          commands: [],
+          recentUnique: [],
+          savedSourceIds: [],
+        }),
+  searchCommands: (
+    text: string,
+    limit?: number,
+  ): Promise<ShellCommandWithSession[]> =>
+    isTauriRuntime()
+      ? invoke<ShellCommandWithSession[]>("commands_search", {
+          text,
+          limit: limit ?? null,
+        })
+      : Promise.resolve([]),
+  listSavedCommands: (opts: {
+    paneId?: string | null;
+    sectionId?: string | null;
+    agentKind?: string | null;
+  }): Promise<SavedCommand[]> =>
+    isTauriRuntime()
+      ? invoke<SavedCommand[]>("saved_commands_list", {
+          paneId: opts.paneId ?? null,
+          sectionId: opts.sectionId ?? null,
+          agentKind: opts.agentKind ?? null,
+        })
+      : Promise.resolve([]),
+  saveCommand: (input: SaveCommandInput): Promise<SavedCommand> =>
+    invoke<SavedCommand>("saved_command_save", { input }),
+  deleteSavedCommand: (id: string): Promise<boolean> =>
+    invoke<boolean>("saved_command_delete", { id }),
+  deleteSavedCommandBySource: (sourceCommandId: number): Promise<number> =>
+    invoke<number>("saved_command_delete_by_source", { sourceCommandId }),
+  moveSavedCommand: (
+    id: string,
+    scope: SavedCommandScope,
+    owner: string | null,
+  ): Promise<SavedCommand | null> =>
+    invoke<SavedCommand | null>("saved_command_move", { id, scope, owner }),
+  reorderSavedCommands: (ids: string[]): Promise<void> =>
+    invoke<void>("saved_command_reorder", { ids }),
+  runSavedCommand: (paneId: string, text: string, enter: boolean): Promise<void> =>
+    invoke<void>("saved_command_run", { paneId, text, enter }),
+  selectionToCommand: (selection: string): Promise<SelectionToCommandPayload> =>
+    isTauriRuntime()
+      ? invoke<SelectionToCommandPayload>("selection_to_command", { selection })
+      : Promise.resolve({
+          text: selection.trim(),
+          defaultName: selection.trim().slice(0, 32),
+        }),
+  setSectionLoggingDisabled: (sectionId: string, disabled: boolean) =>
+    callSession("session_set_section_logging_disabled", { sectionId, disabled }),
+  listRegistrySessions: (query?: SessionQuery): Promise<SessionRecord[]> =>
+    isTauriRuntime()
+      ? invoke<SessionRecord[]>("registry_list_sessions", { query: query ?? null })
+      : Promise.resolve([]),
+  recentRegistrySessions: (limit?: number): Promise<SessionRecord[]> =>
+    isTauriRuntime()
+      ? invoke<SessionRecord[]>("registry_recent_sessions", { limit: limit ?? 5 })
+      : Promise.resolve([]),
+  getPaneRegistrySession: (paneId: string): Promise<SessionRecord | null> =>
+    isTauriRuntime()
+      ? invoke<SessionRecord | null>("registry_pane_session", { paneId })
+      : Promise.resolve(null),
+  renameRegistrySession: (id: string, title: string): Promise<SessionRecord | null> =>
+    invoke<SessionRecord | null>("registry_rename_session", { id, title }),
+  relocateRegistrySession: (id: string, root: string): Promise<SessionRecord | null> =>
+    invoke<SessionRecord | null>("registry_relocate_session", { id, root }),
+  forgetRegistrySession: (id: string): Promise<boolean> =>
+    invoke<boolean>("registry_forget_session", { id }),
+  resumeRegistrySession: (
+    id: string,
+    pickTarget?: PickSlotTarget | null,
+  ): Promise<ResumeSessionResponse> =>
+    invoke<ResumeSessionResponse>("registry_resume_session", {
+      id,
+      pickTarget: pickTarget ?? null,
+    }),
+  openSessionsWindow: (params?: SessionsWindowParams): Promise<void> =>
+    isTauriRuntime()
+      ? invoke<void>("open_sessions_window", { params: params ?? null })
+      : Promise.resolve(),
 };

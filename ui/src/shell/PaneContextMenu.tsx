@@ -10,6 +10,7 @@ export function PaneContextMenu() {
   const setMenu = useSessionStore((s) => s.setContextMenu);
   const openPicker = useSessionStore((s) => s.openNewSessionPicker);
   const stopPaneProcess = useSessionStore((s) => s.stopPaneProcess);
+  const saveSelectionAsCommand = useSessionStore((s) => s.saveSelectionAsCommand);
   const [targets, setTargets] = useState<StopTargets | null>(null);
 
   useEffect(() => {
@@ -98,6 +99,15 @@ export function PaneContextMenu() {
       >
         <span>Paste Selection</span>
         <span className="atlas-menu-kbd">Alt+Shift+V</span>
+      </button>
+      <button
+        type="button"
+        className="atlas-menu-item"
+        disabled={!hasSel}
+        onClick={() => run(() => void saveSelectionAsCommand(paneId))}
+      >
+        <span>Save as Command…</span>
+        <span className="atlas-menu-kbd">Ctrl+Shift+S</span>
       </button>
       <div className="atlas-menu-sep" />
       <div className="atlas-menu-label">{stopHeading}</div>

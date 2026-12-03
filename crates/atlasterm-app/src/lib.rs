@@ -3,6 +3,7 @@
 pub mod agent_monitor;
 pub mod pane_host;
 pub mod pty_protocol;
+pub mod registry_commands;
 pub mod session_manager;
 
 use agent_monitor::AgentMonitorService;
@@ -10,33 +11,72 @@ use atlasterm_core::agents::{
     build_launch_command, AgentExplanation, AgentManifest, ShellQuotingStyle, StopResult,
     StopSignal, StopTargets,
 };
+use atlasterm_core::command_log::{CommandLogEvent, MaterializedShims, ShellIntegration};
+use atlasterm_core::registry::{
+    unix_now_secs, CommandLogLimits, SessionEndReason, SessionRegistry, SessionWorkspaceInfo,
+};
 use atlasterm_core::session::{Axis, Direction, GridOrientation, MutationOutcome};
 use atlasterm_core::terminal::{PaneSize, ShellKind, ShellProfile};
-use pane_host::{FrameSink, PaneRegistry, PaneSpawnRequest, PaneSpawnResponse};
+use pane_host::{
+    CommandLogSink, FrameSink, PaneExitSink, PaneRegistry, PaneSpawnRequest, PaneSpawnResponse,
+};
 use serde::Serialize;
 use session_manager::{SessionManager, SessionStatePayload};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::{Manager, RunEvent, State, Theme, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, Theme};
+use tracing::warn;
 
 pub struct AppState {
     pub panes: Arc<PaneRegistry>,
     pub sessions: Arc<SessionManager>,
+    pub registry: Arc<SessionRegistry>,
     pub monitor: Arc<AgentMonitorService>,
+    pub shims: Option<MaterializedShims>,
+    pub pending_shell_resumes: Arc<Mutex<HashMap<String, String>>>,
+    pub input_buffers: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl Default for AppState {
     fn default() -> Self {
+        let data_dir = atlasterm_win::data_dir();
+        let db_path = data_dir.join("sessions.db");
+        let registry = match SessionRegistry::open(&db_path, CommandLogLimits::default()) {
+            Ok(reg) => {
+                reg.command_log().prune();
+                Arc::new(reg)
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to open sessions.db; falling back to in-memory");
+                Arc::new(
+                    SessionRegistry::in_memory(CommandLogLimits::default())
+                        .expect("in-memory sqlite failed"),
+                )
+            }
+        };
+        let shims = match ShellIntegration::materialize(&data_dir.join("shell-integration")) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                warn!(error = %err, "failed to materialize shell integration shims");
+                None
+            }
+        };
         let panes = Arc::new(PaneRegistry::new());
         let sessions = Arc::new(SessionManager::load_default());
         let monitor = Arc::new(AgentMonitorService::new(
             Arc::clone(&panes),
             Arc::clone(&sessions),
+            Arc::clone(&registry),
         ));
         Self {
             panes,
             sessions,
+            registry,
             monitor,
+            shims,
+            pending_shell_resumes: Arc::new(Mutex::new(HashMap::new())),
+            input_buffers: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -57,7 +97,12 @@ pub struct AppBootstrapInfo {
 fn close_removed_panes(state: &AppState, payload: &SessionStatePayload) {
     for pane_id in &payload.closed_pane_ids {
         state.panes.close(pane_id);
-        state.monitor.forget_pane(pane_id);
+        state.monitor.forget_pane(pane_id, None);
+        state
+            .input_buffers
+            .lock()
+            .expect("input_buffers poisoned")
+            .remove(pane_id);
     }
 }
 
@@ -84,13 +129,17 @@ fn shells_list(state: State<'_, AppState>) -> Vec<ShellProfile> {
 }
 
 #[tauri::command]
-fn set_window_theme(window: WebviewWindow, theme: String) -> Result<(), String> {
+fn set_window_theme(app: AppHandle, theme: String) -> Result<(), String> {
     let target = match theme.to_ascii_lowercase().as_str() {
         "light" => Some(Theme::Light),
         "dark" => Some(Theme::Dark),
         _ => None,
     };
-    window.set_theme(target).map_err(|err| err.to_string())
+    for (_, win) in app.webview_windows() {
+        let _ = win.set_theme(target);
+    }
+    let _ = app.emit("theme-changed", &theme);
+    Ok(())
 }
 
 // -----------------------------------------------------------------------------
@@ -99,24 +148,179 @@ fn set_window_theme(window: WebviewWindow, theme: String) -> Result<(), String> 
 
 #[tauri::command]
 async fn pane_spawn(
+    app: AppHandle,
     state: State<'_, AppState>,
-    request: PaneSpawnRequest,
+    mut request: PaneSpawnRequest,
     on_event: Channel<InvokeResponseBody>,
 ) -> Result<PaneSpawnResponse, String> {
+    let resolved_shell = request
+        .shell
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| atlasterm_win::resolve_default_shell().display().to_string());
+    if let Some(ref shims) = state.shims {
+        request.args = ShellIntegration::wrap_launch_args(
+            &resolved_shell,
+            request.args.take(),
+            shims,
+            &request.env,
+        );
+    }
+
+    let launch_cmd = {
+        let mut cmd = vec![resolved_shell.clone()];
+        if let Some(ref args) = request.args {
+            cmd.extend(args.iter().cloned());
+        }
+        cmd
+    };
+
     let sink: FrameSink = Arc::new(move |frame| {
         on_event.send(InvokeResponseBody::Raw(frame)).is_ok()
     });
+
+    let registry_for_cmd = Arc::clone(&state.registry);
+    let sessions_for_cmd = Arc::clone(&state.sessions);
+    let app_for_cmd = app.clone();
+    let command_sink: CommandLogSink = Arc::new(move |pane_id, event| {
+        let now = unix_now_secs();
+        match &event {
+            CommandLogEvent::CwdChanged { cwd } => {
+                registry_for_cmd.shell_cwd_changed(pane_id, cwd, now);
+                let (payload, changed) = sessions_for_cmd.mutate_ephemeral(|m| MutationOutcome {
+                    changed: m.update_pane(pane_id, None, Some(cwd), None),
+                    ..MutationOutcome::default()
+                });
+                if changed {
+                    let _ = app_for_cmd.emit("session-updated", payload);
+                }
+            }
+            CommandLogEvent::CommandStarted { .. } => {
+                if let Some(session_id) = registry_for_cmd.shell_session_for_pane(pane_id) {
+                    registry_for_cmd.command_log().append(&event, &session_id, true);
+                }
+            }
+            CommandLogEvent::CommandEnded { .. } => {
+                if let Some(session_id) = registry_for_cmd.shell_session_for_pane(pane_id) {
+                    registry_for_cmd.command_log().append(&event, &session_id, true);
+                    registry_for_cmd.command_log().flush();
+                    let _ = app_for_cmd.emit("registry-changed", ());
+                }
+            }
+            CommandLogEvent::PromptShown => {}
+        }
+    });
+
+    let registry_for_exit = Arc::clone(&state.registry);
+    let sessions_for_exit = Arc::clone(&state.sessions);
+    let app_for_exit = app.clone();
+    let exit_sink: PaneExitSink = Arc::new(move |pane_id, _code| {
+        let now = unix_now_secs();
+        let section_id = sessions_for_exit
+            .snapshot()
+            .session
+            .workspace_for_pane(pane_id)
+            .map(|w| w.id.clone());
+        registry_for_exit.agent_ended(pane_id, SessionEndReason::Exited, now);
+        registry_for_exit.shell_ended(
+            pane_id,
+            SessionEndReason::Exited,
+            now,
+            section_id.as_deref(),
+        );
+        let _ = app_for_exit.emit("registry-changed", ());
+    });
+
     let runtime = tokio::runtime::Handle::current();
-    state
+    let response = state
         .panes
-        .spawn(request, sink, &runtime)
-        .map_err(|err| err.to_string())
+        .spawn_with_hooks(request, sink, &runtime, Some(command_sink), Some(exit_sink))
+        .map_err(|err| err.to_string())?;
+
+    // Register or resume the shell row in sessions.db.
+    let resumed_shell_id = state
+        .pending_shell_resumes
+        .lock()
+        .expect("pending_shell_resumes poisoned")
+        .remove(&response.pane_id);
+    let now = unix_now_secs();
+    if let Some(existing_id) = resumed_shell_id {
+        state.registry.shell_resumed(
+            &existing_id,
+            &response.pane_id,
+            Some(&response.pane_id),
+            &response.cwd,
+            now,
+        );
+    } else {
+        let snapshot = state.sessions.snapshot();
+        let ws = snapshot.session.workspace_for_pane(&response.pane_id);
+        let pane = snapshot.session.find_pane(&response.pane_id);
+        let ws_info = SessionWorkspaceInfo {
+            name: ws
+                .map(|w| w.name.clone())
+                .unwrap_or_else(|| "Workspace".into()),
+            root: ws
+                .map(|w| w.root.clone())
+                .unwrap_or_else(|| response.cwd.clone()),
+            repo_root: ws.and_then(|w| w.repo_root.clone()),
+            branch: ws.and_then(|w| w.branch.clone()),
+        };
+        let logging_disabled = ws.is_some_and(|w| w.logging_disabled);
+        let title = pane.map(|p| p.display_title());
+        state.registry.shell_started(
+            &response.pane_id,
+            Some(&response.pane_id),
+            &launch_cmd,
+            &ws_info,
+            &response.cwd,
+            title.as_deref(),
+            logging_disabled,
+            now,
+        );
+    }
+    let _ = app.emit("registry-changed", ());
+
+    Ok(response)
 }
 
 #[tauri::command]
 fn pane_write(state: State<'_, AppState>, pane_id: String, data: String) -> Result<(), String> {
     let host = state.panes.get(&pane_id).map_err(|err| err.to_string())?;
-    host.write(data.as_bytes()).map_err(|err| err.to_string())
+    host.write(data.as_bytes()).map_err(|err| err.to_string())?;
+
+    // Observe typed lines for open agent sessions so the first prompt becomes the session title.
+    if state.registry.agent_session_for_pane(&pane_id).is_some() {
+        let mut completed_lines = Vec::new();
+        {
+            let mut buffers = state.input_buffers.lock().expect("input_buffers poisoned");
+            let buf = buffers.entry(pane_id.clone()).or_default();
+            for ch in data.chars() {
+                match ch {
+                    '\r' | '\n' => {
+                        if !buf.is_empty() {
+                            completed_lines.push(std::mem::take(buf));
+                        }
+                    }
+                    '\x08' | '\x7f' => {
+                        buf.pop();
+                    }
+                    '\x03' | '\x15' => {
+                        buf.clear();
+                    }
+                    c if !c.is_control() && buf.len() < 512 => {
+                        buf.push(c);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for line in completed_lines {
+            state.registry.input_observed(&pane_id, &line);
+        }
+    }
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -144,7 +348,18 @@ fn pane_ack_output(
 
 #[tauri::command]
 fn pane_close(state: State<'_, AppState>, pane_id: String) -> Result<bool, String> {
-    state.monitor.forget_pane(&pane_id);
+    let section_id = state
+        .sessions
+        .snapshot()
+        .session
+        .workspace_for_pane(&pane_id)
+        .map(|w| w.id.clone());
+    state.monitor.forget_pane(&pane_id, section_id.as_deref());
+    state
+        .input_buffers
+        .lock()
+        .expect("input_buffers poisoned")
+        .remove(&pane_id);
     Ok(state.panes.close(&pane_id))
 }
 
@@ -278,10 +493,22 @@ fn session_remove_section(
     state: State<'_, AppState>,
     section_id: String,
     move_tabs_to: Option<String>,
+    delete_saved_commands: Option<bool>,
 ) -> SessionStatePayload {
     let payload = state
         .sessions
         .mutate(|m| m.remove_section(&section_id, move_tabs_to.as_deref()));
+    if delete_saved_commands.unwrap_or(false) {
+        state
+            .registry
+            .saved_commands()
+            .delete_section_entries(&section_id);
+    } else {
+        state
+            .registry
+            .saved_commands()
+            .move_section_entries_to_all(&section_id);
+    }
     close_removed_panes(&state, &payload);
     payload
 }
@@ -634,6 +861,26 @@ pub fn run() {
             session_arrange_grid,
             session_toggle_sidebar,
             session_toggle_inspector,
+            registry_commands::commands_for_pane,
+            registry_commands::commands_search,
+            registry_commands::saved_commands_list,
+            registry_commands::saved_command_save,
+            registry_commands::saved_command_delete,
+            registry_commands::saved_command_delete_by_source,
+            registry_commands::saved_command_move,
+            registry_commands::saved_command_reorder,
+            registry_commands::saved_command_run,
+            registry_commands::selection_to_command,
+            registry_commands::section_saved_command_count,
+            registry_commands::session_set_section_logging_disabled,
+            registry_commands::registry_list_sessions,
+            registry_commands::registry_recent_sessions,
+            registry_commands::registry_pane_session,
+            registry_commands::registry_rename_session,
+            registry_commands::registry_relocate_session,
+            registry_commands::registry_forget_session,
+            registry_commands::registry_resume_session,
+            registry_commands::open_sessions_window,
         ])
         .build(tauri::generate_context!())
         .expect("error while building AtlasTerm");
@@ -642,6 +889,7 @@ pub fn run() {
         if let RunEvent::Exit = event {
             let state = app_handle.state::<AppState>();
             state.monitor.stop();
+            state.registry.app_will_terminate(unix_now_secs());
             state.sessions.flush();
             state.panes.close_all();
         }

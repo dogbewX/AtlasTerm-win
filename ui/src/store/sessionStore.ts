@@ -15,8 +15,12 @@ import {
   type Axis,
   type Direction,
   type GridOrientation,
+  type PickSlotTarget,
+  type SavedCommandScope,
   type Session,
+  type SessionRecord,
   type SessionStatePayload,
+  type SessionsWindowParams,
   type SidebarEntry,
   type StopSignal,
   type Tab,
@@ -51,6 +55,24 @@ export interface PendingAutoCommand {
   initialPrompt?: string;
 }
 
+export type InspectorTab = "info" | "commands";
+
+export interface SavedEditorDraft {
+  name: string;
+  text: string;
+  scope: SavedCommandScope;
+}
+
+function readStoredInspectorTab(): InspectorTab {
+  try {
+    return window.localStorage.getItem("atlas.inspectorTab") === "commands"
+      ? "commands"
+      : "info";
+  } catch {
+    return "info";
+  }
+}
+
 interface SessionStore {
   initialized: boolean;
   bootstrap: BootstrapInfo | null;
@@ -69,6 +91,10 @@ interface SessionStore {
   contextMenu: PaneContextMenuState | null;
   paneStatusLines: Record<string, PaneStatusLineState>;
   pendingAutoCommands: Record<string, PendingAutoCommand>;
+  inspectorTab: InspectorTab;
+  savedEditorDraft: SavedEditorDraft | null;
+  registryVersion: number;
+  recentSessions: SessionRecord[];
 
   initialize(): Promise<void>;
   applyPayload(payload: SessionStatePayload): void;
@@ -108,6 +134,18 @@ interface SessionStore {
   ): Promise<void>;
   restartAgentInPane(paneId: string, kindId: string): Promise<void>;
   dismissPaneStatus(paneId: string): void;
+  showPaneStatusToast(paneId: string, message: string, durationMs?: number): void;
+
+  // Phase 4: Commands tab, Saved commands & Session Registry
+  setInspectorTab(tab: InspectorTab): void;
+  openCommandsTab(): Promise<void>;
+  saveSelectionAsCommand(paneId: string): Promise<void>;
+  clearSavedEditorDraft(): void;
+  setSectionLoggingDisabled(sectionId: string, disabled: boolean): Promise<void>;
+  refreshRecentSessions(): Promise<void>;
+  resumeSession(id: string, pickTarget?: PickSlotTarget | null): Promise<void>;
+  runSavedCommandInNewTab(text: string, cwd?: string): Promise<void>;
+  openSessionsWindow(params?: SessionsWindowParams): Promise<void>;
 
   // Session intents (delegated to Rust)
   createSection(name: string, defaultFolder?: string): Promise<void>;
@@ -243,6 +281,10 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   contextMenu: null,
   paneStatusLines: {},
   pendingAutoCommands: {},
+  inspectorTab: readStoredInspectorTab(),
+  savedEditorDraft: null,
+  registryVersion: 0,
+  recentSessions: [],
 
   async initialize() {
     if (get().initialized) {
@@ -292,7 +334,24 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       void listen<SessionStatePayload>("session-updated", (event) => {
         get().applyPayload(event.payload);
       });
+      void listen("registry-changed", () => {
+        set((state) => ({ registryVersion: state.registryVersion + 1 }));
+        void get().refreshRecentSessions();
+      });
+      void listen<{ paneId: string; command: string }>(
+        "resume-pane-command",
+        (event) => {
+          const { paneId, command } = event.payload;
+          set((state) => ({
+            pendingAutoCommands: {
+              ...state.pendingAutoCommands,
+              [paneId]: { command },
+            },
+          }));
+        },
+      );
     }
+    void get().refreshRecentSessions();
   },
 
   applyPayload(payload) {
@@ -823,5 +882,120 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   async toggleInspector() {
     const payload = await sessionClient.toggleInspector();
     get().applyPayload(payload);
+  },
+
+  showPaneStatusToast(paneId, message, durationMs = 4000) {
+    set((state) => ({
+      paneStatusLines: {
+        ...state.paneStatusLines,
+        [paneId]: { kind: "done", message },
+      },
+    }));
+    setTimeout(() => {
+      const current = get().paneStatusLines[paneId];
+      if (current?.message === message) {
+        get().dismissPaneStatus(paneId);
+      }
+    }, durationMs);
+  },
+
+  setInspectorTab(tab) {
+    try {
+      window.localStorage.setItem("atlas.inspectorTab", tab);
+    } catch {
+      // Ignore storage errors.
+    }
+    set({ inspectorTab: tab });
+  },
+
+  async openCommandsTab() {
+    get().setInspectorTab("commands");
+    if (get().session && !get().session?.inspectorVisible) {
+      await get().toggleInspector();
+    }
+  },
+
+  async saveSelectionAsCommand(paneId) {
+    const raw = terminalManager.getSelection(paneId);
+    if (!raw.trim()) {
+      return;
+    }
+    const cleaned = await sessionClient.selectionToCommand(raw);
+    if (!cleaned.text.trim()) {
+      return;
+    }
+    set({
+      savedEditorDraft: {
+        name: cleaned.defaultName,
+        text: cleaned.text,
+        scope: "all",
+      },
+    });
+    await get().openCommandsTab();
+  },
+
+  clearSavedEditorDraft() {
+    set({ savedEditorDraft: null });
+  },
+
+  async setSectionLoggingDisabled(sectionId, disabled) {
+    const payload = await sessionClient.setSectionLoggingDisabled(
+      sectionId,
+      disabled,
+    );
+    get().applyPayload(payload);
+  },
+
+  async refreshRecentSessions() {
+    try {
+      const recent = await sessionClient.recentRegistrySessions(5);
+      set({ recentSessions: recent });
+    } catch {
+      // Ignore if backend unavailable.
+    }
+  },
+
+  async resumeSession(id, pickTarget) {
+    const res = await sessionClient.resumeRegistrySession(id, pickTarget ?? null);
+    if (res.sessionPayload) {
+      get().applyPayload(res.sessionPayload);
+    }
+    if (res.paneId && res.resumeLine) {
+      set((state) => ({
+        pendingAutoCommands: {
+          ...state.pendingAutoCommands,
+          [res.paneId!]: { command: res.resumeLine! },
+        },
+      }));
+    }
+    if (res.paneId) {
+      requestAnimationFrame(() => terminalManager.focus(res.paneId!));
+    }
+  },
+
+  async runSavedCommandInNewTab(text, cwd) {
+    const section = getFocusedSection(get().session);
+    const payload = await sessionClient.addTab({
+      sectionId: section?.id,
+      cwd: cwd ?? section?.root,
+      shellId: get().lastShellId ?? undefined,
+    });
+    const newPaneId = payload.secondaryId;
+    if (newPaneId) {
+      set((state) => ({
+        pendingAutoCommands: {
+          ...state.pendingAutoCommands,
+          [newPaneId]: { command: text },
+        },
+      }));
+    }
+    get().applyPayload(payload);
+  },
+
+  async openSessionsWindow(params) {
+    await sessionClient.openSessionsWindow({
+      ...params,
+      theme: get().theme,
+    });
   },
 }));

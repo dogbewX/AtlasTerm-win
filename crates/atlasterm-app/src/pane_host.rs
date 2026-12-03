@@ -2,6 +2,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use atlasterm_core::agents::ScreenProvider;
+use atlasterm_core::command_log::{CommandLogEvent, CommandLogParser};
 use atlasterm_core::terminal::{PaneSize, ScreenText};
 use atlasterm_win::conpty::{ConPtyConfig, ConPtyHandle, ConPtySession, ConPtyWaiter};
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,12 @@ const READ_BUFFER_BYTES: usize = 16 * 1024;
 
 /// Callback delivering encoded binary frames to the frontend (Tauri `Channel` in production).
 pub type FrameSink = Arc<dyn Fn(Vec<u8>) -> bool + Send + Sync>;
+
+/// Callback receiving parsed OSC 133/9133/7 command-log events from a pane's raw PTY stream.
+pub type CommandLogSink = Arc<dyn Fn(&str, CommandLogEvent) + Send + Sync>;
+
+/// Callback notified when a pane's shell exits naturally.
+pub type PaneExitSink = Arc<dyn Fn(&str, i32) + Send + Sync>;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -125,6 +132,17 @@ impl PaneRegistry {
         sink: FrameSink,
         runtime: &tokio::runtime::Handle,
     ) -> Result<PaneSpawnResponse> {
+        self.spawn_with_hooks(request, sink, runtime, None, None)
+    }
+
+    pub fn spawn_with_hooks(
+        &self,
+        request: PaneSpawnRequest,
+        sink: FrameSink,
+        runtime: &tokio::runtime::Handle,
+        command_sink: Option<CommandLogSink>,
+        exit_sink: Option<PaneExitSink>,
+    ) -> Result<PaneSpawnResponse> {
         let pane_id = request
             .pane_id
             .filter(|id| !id.trim().is_empty())
@@ -169,7 +187,7 @@ impl PaneRegistry {
             exit_tx,
         );
 
-        // 3. Async output batcher + headless VT shadow + credit/ACK flow control.
+        // 3. Async output batcher + headless VT shadow + command-log tap + credit/ACK flow control.
         runtime.spawn(run_output_pipeline(
             pane_id.clone(),
             raw_rx,
@@ -178,6 +196,8 @@ impl PaneRegistry {
             Arc::clone(&credit),
             Arc::clone(&shutdown),
             sink,
+            command_sink,
+            exit_sink,
         ));
 
         // 4. Async debounced resize coordinator (50 ms) keeping ConPTY & vt100 in sync.
@@ -323,6 +343,7 @@ fn spawn_exit_waiter_thread(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_output_pipeline(
     pane_id: String,
     mut raw_rx: mpsc::Receiver<Vec<u8>>,
@@ -331,11 +352,14 @@ async fn run_output_pipeline(
     credit: Arc<InFlightCredit>,
     shutdown: Arc<AtomicBool>,
     sink: FrameSink,
+    command_sink: Option<CommandLogSink>,
+    exit_sink: Option<PaneExitSink>,
 ) {
     let mut seq: u32 = 0;
     let mut batch: Vec<u8> = Vec::with_capacity(BATCH_MAX_BYTES);
     let mut last_title = String::new();
     let mut channel_open = true;
+    let mut cmd_parser = CommandLogParser::default();
 
     let flush_sleep = tokio::time::sleep(BATCH_FLUSH_INTERVAL);
     tokio::pin!(flush_sleep);
@@ -346,6 +370,12 @@ async fn run_output_pipeline(
             maybe_chunk = raw_rx.recv() => {
                 match maybe_chunk {
                     Some(chunk) => {
+                        if let Some(ref on_cmd) = command_sink {
+                            for event in cmd_parser.feed(&chunk) {
+                                on_cmd(&pane_id, event);
+                            }
+                        }
+
                         let new_title = {
                             let mut parser = screen.lock().expect("vt100 mutex poisoned");
                             parser.process(&chunk);
@@ -395,12 +425,17 @@ async fn run_output_pipeline(
         }
     }
 
-    if !shutdown.load(Ordering::SeqCst) && channel_open {
+    if !shutdown.load(Ordering::SeqCst) {
         let exit_code = match tokio::time::timeout(Duration::from_secs(2), exit_rx).await {
             Ok(Ok(code)) => code,
             _ => 0,
         };
-        let _ = sink(encode_exited(exit_code));
+        if let Some(ref on_exit) = exit_sink {
+            on_exit(&pane_id, exit_code);
+        }
+        if channel_open {
+            let _ = sink(encode_exited(exit_code));
+        }
         debug!(pane_id = %pane_id, exit_code, "pane output pipeline exited");
     }
 }

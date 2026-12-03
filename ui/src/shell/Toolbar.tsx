@@ -1,5 +1,6 @@
 import {
   IconExpand,
+  IconHistory,
   IconLayout2Cols,
   IconLayout2Stacked,
   IconLayout3Cols,
@@ -26,6 +27,7 @@ export function Toolbar() {
   const setLayout = useSessionStore((s) => s.setLayout);
   const expandSession = useSessionStore((s) => s.expandSession);
   const focusNextBlocked = useSessionStore((s) => s.focusNextBlocked);
+  const openSessionsWindow = useSessionStore((s) => s.openSessionsWindow);
 
   const section = getFocusedSection(session);
   const tab = getSelectedTab(session);
@@ -76,6 +78,16 @@ export function Toolbar() {
           aria-label="New Agent"
         >
           <IconSparkles />
+        </button>
+
+        <button
+          type="button"
+          className="atlas-icon-btn"
+          onClick={() => void openSessionsWindow({ tab: "sessions" })}
+          title="Sessions & Command History (Ctrl+Alt+H)"
+          aria-label="Sessions History"
+        >
+          <IconHistory />
         </button>
 
         <div className="atlas-control-group" role="group" aria-label="Layout">

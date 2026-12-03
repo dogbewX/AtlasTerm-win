@@ -1,13 +1,18 @@
-//! Background AgentMonitor polling live ConPTY panes (headless vt100 + Toolhelp32/PEB)
-//! and whole-tree Stop Process execution.
+//! Background AgentMonitor polling live ConPTY panes (headless vt100 + Toolhelp32/PEB),
+//! syncing agent lifecycles into `SessionRegistry`, and executing whole-tree Stop Process.
 
 use atlasterm_core::agents::{
-    compiled_bundled_manifests, AgentDetector, AgentExplanation, AgentManifest, ProcessStop,
-    ProcessTreeProvider, StopResult, StopSignal, StopTargets,
+    compiled_bundled_manifests, split_command_tokens, AgentDetector, AgentExplanation,
+    AgentManifest, ProcessStop, ProcessTreeProvider, StopResult, StopSignal, StopTargets,
+};
+use atlasterm_core::registry::{
+    unix_now_secs, SessionEndReason, SessionRegistry, SessionWorkspaceInfo,
 };
 use atlasterm_core::session::MutationOutcome;
 use atlasterm_win::process_stop::WindowsProcessSignaler;
 use atlasterm_win::process_tree::WindowsProcessTree;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -30,11 +35,19 @@ pub struct AgentMonitorService {
     tree: Arc<WindowsProcessTree>,
     panes: Arc<PaneRegistry>,
     sessions: Arc<SessionManager>,
+    registry: Arc<SessionRegistry>,
+    active_kinds: Arc<Mutex<HashMap<String, String>>>,
+    seeded_kinds: Arc<Mutex<HashSet<String>>>,
+    seeded_path: PathBuf,
     stopped: Arc<AtomicBool>,
 }
 
 impl AgentMonitorService {
-    pub fn new(panes: Arc<PaneRegistry>, sessions: Arc<SessionManager>) -> Self {
+    pub fn new(
+        panes: Arc<PaneRegistry>,
+        sessions: Arc<SessionManager>,
+        registry: Arc<SessionRegistry>,
+    ) -> Self {
         let tree = Arc::new(WindowsProcessTree::new());
         let manifests = compiled_bundled_manifests();
         let detector = AgentDetector::new(
@@ -42,11 +55,17 @@ impl AgentMonitorService {
             Arc::clone(&tree) as Arc<dyn ProcessTreeProvider>,
             Arc::new(epoch_ms_now),
         );
+        let seeded_path = atlasterm_win::data_dir().join("seeded-agents.json");
+        let seeded_kinds = load_seeded_kinds(&seeded_path);
         Self {
             detector: Arc::new(Mutex::new(detector)),
             tree,
             panes,
             sessions,
+            registry,
+            active_kinds: Arc::new(Mutex::new(HashMap::new())),
+            seeded_kinds: Arc::new(Mutex::new(seeded_kinds)),
+            seeded_path,
             stopped: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -61,7 +80,7 @@ impl AgentMonitorService {
             .collect()
     }
 
-    /// Starts the 1-second background monitor emitting `"session-updated"` when agent state changes.
+    /// Starts the 1-second background monitor emitting `"session-updated"` and `"registry-changed"`.
     pub fn start(self: &Arc<Self>, app_handle: tauri::AppHandle) {
         let service = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
@@ -72,12 +91,19 @@ impl AgentMonitorService {
                     break;
                 }
                 let svc = Arc::clone(&service);
-                let maybe_payload = tokio::task::spawn_blocking(move || svc.poll_once())
-                    .await
-                    .ok()
-                    .flatten();
-                if let Some(payload) = maybe_payload {
-                    let _ = app_handle.emit("session-updated", payload);
+                let tick = tokio::task::spawn_blocking(move || {
+                    svc.registry.command_log().flush();
+                    svc.poll_once()
+                })
+                .await
+                .ok();
+                if let Some((maybe_payload, registry_changed)) = tick {
+                    if let Some(payload) = maybe_payload {
+                        let _ = app_handle.emit("session-updated", payload);
+                    }
+                    if registry_changed {
+                        let _ = app_handle.emit("registry-changed", ());
+                    }
                 }
             }
         });
@@ -87,10 +113,10 @@ impl AgentMonitorService {
         self.stopped.store(true, Ordering::SeqCst);
     }
 
-    pub fn poll_once(&self) -> Option<SessionStatePayload> {
+    pub fn poll_once(&self) -> (Option<SessionStatePayload>, bool) {
         let live = self.panes.live_panes();
         if live.is_empty() {
-            return None;
+            return (None, false);
         }
 
         let mut observations = Vec::with_capacity(live.len());
@@ -115,11 +141,72 @@ impl AgentMonitorService {
             }
         });
 
-        if changed {
-            Some(payload)
-        } else {
-            None
+        let now = unix_now_secs();
+        let manifests = self.bundled_manifests();
+        let mut registry_changed = false;
+        let mut active = self.active_kinds.lock().expect("active_kinds poisoned");
+
+        for (pane_id, obs) in &observations {
+            match obs {
+                Some(obs) => {
+                    let prev_kind = active.get(pane_id).cloned();
+                    let ws_opt = payload.session.workspace_for_pane(pane_id);
+                    let pane_opt = payload.session.find_pane(pane_id);
+
+                    if prev_kind.as_deref() != Some(obs.kind_id.as_str()) {
+                        let ws_info = SessionWorkspaceInfo {
+                            name: ws_opt
+                                .map(|w| w.name.clone())
+                                .unwrap_or_else(|| "Workspace".into()),
+                            root: ws_opt
+                                .map(|w| w.root.clone())
+                                .or_else(|| pane_opt.map(|p| p.cwd.clone()))
+                                .unwrap_or_default(),
+                            repo_root: ws_opt.and_then(|w| w.repo_root.clone()),
+                            branch: ws_opt.and_then(|w| w.branch.clone()),
+                        };
+                        let cwd = pane_opt
+                            .map(|p| p.cwd.clone())
+                            .unwrap_or_else(|| ws_info.root.clone());
+                        let launch_tokens = split_command_tokens(&obs.command_line);
+                        self.registry.agent_started(
+                            pane_id,
+                            Some(pane_id),
+                            &obs.kind_id,
+                            &launch_tokens,
+                            &ws_info,
+                            &cwd,
+                            now,
+                        );
+                        active.insert(pane_id.clone(), obs.kind_id.clone());
+                        registry_changed = true;
+
+                        // Seed manifest / built-in saved commands once per agent kind.
+                        let mut seeded = self.seeded_kinds.lock().expect("seeded poisoned");
+                        let newly = self.registry.saved_commands().seed_if_needed(
+                            &obs.kind_id,
+                            &manifests,
+                            &mut seeded,
+                        );
+                        if !newly.is_empty() || seeded.contains(&obs.kind_id) {
+                            save_seeded_kinds(&self.seeded_path, &seeded);
+                        }
+                    }
+
+                    let branch = ws_opt.and_then(|w| w.branch.clone());
+                    self.registry.state_changed(pane_id, obs.state, branch, now);
+                }
+                None => {
+                    if active.remove(pane_id).is_some() {
+                        self.registry
+                            .agent_ended(pane_id, SessionEndReason::Exited, now);
+                        registry_changed = true;
+                    }
+                }
+            }
         }
+
+        (changed.then_some(payload), registry_changed || changed)
     }
 
     pub fn explain(&self, pane_id: &str) -> Option<AgentExplanation> {
@@ -150,11 +237,20 @@ impl AgentMonitorService {
         payload
     }
 
-    pub fn forget_pane(&self, pane_id: &str) {
+    pub fn forget_pane(&self, pane_id: &str, section_id: Option<&str>) {
         self.detector
             .lock()
             .expect("detector mutex poisoned")
             .forget_pane(pane_id);
+        self.active_kinds
+            .lock()
+            .expect("active_kinds poisoned")
+            .remove(pane_id);
+        let now = unix_now_secs();
+        self.registry
+            .agent_ended(pane_id, SessionEndReason::PaneClosed, now);
+        self.registry
+            .shell_ended(pane_id, SessionEndReason::PaneClosed, now, section_id);
     }
 
     /// Computes live foreground process targets for Stop Process using a fresh snapshot.
@@ -176,7 +272,6 @@ impl AgentMonitorService {
             .pid()
             .ok_or_else(|| "pane shell PID is unavailable".to_string())?;
 
-        // Re-read fresh snapshot right before signaling (Spec 30).
         let _ = self.tree.fresh_snapshot();
 
         let panes_for_interrupt = Arc::clone(&self.panes);
@@ -203,5 +298,21 @@ impl AgentMonitorService {
             .copied()
             .filter(|&pid| self.tree.is_alive(pid))
             .collect()
+    }
+}
+
+fn load_seeded_kinds(path: &PathBuf) -> HashSet<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_seeded_kinds(path: &PathBuf, kinds: &HashSet<String>) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(kinds) {
+        let _ = std::fs::write(path, json);
     }
 }
