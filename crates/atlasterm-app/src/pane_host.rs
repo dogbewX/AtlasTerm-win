@@ -1,0 +1,586 @@
+//! Live ConPTY pane registry, batched output pipeline, debounced resize, and headless VT shadow.
+
+use anyhow::{anyhow, Context, Result};
+use atlasterm_core::terminal::{PaneSize, ScreenText};
+use atlasterm_win::conpty::{ConPtyConfig, ConPtyHandle, ConPtySession, ConPtyWaiter};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot, watch};
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+use crate::pty_protocol::{
+    encode_exited, encode_output, encode_title, InFlightCredit, BATCH_FLUSH_INTERVAL,
+    BATCH_MAX_BYTES, MAX_IN_FLIGHT_BYTES, RESIZE_DEBOUNCE_INTERVAL,
+};
+
+const VT_SCROLLBACK_LINES: usize = 1000;
+const RAW_CHANNEL_CAPACITY: usize = 32;
+const READ_BUFFER_BYTES: usize = 16 * 1024;
+
+/// Callback delivering encoded binary frames to the frontend (Tauri `Channel` in production).
+pub type FrameSink = Arc<dyn Fn(Vec<u8>) -> bool + Send + Sync>;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaneSpawnRequest {
+    pub pane_id: Option<String>,
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub args: Option<Vec<String>>,
+    pub cwd: Option<String>,
+    pub cols: u16,
+    pub rows: u16,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaneSpawnResponse {
+    pub pane_id: String,
+    pub pid: Option<u32>,
+    pub shell: String,
+    pub cwd: String,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// Live server-side state for a single ConPTY terminal pane.
+pub struct PaneHost {
+    handle: Arc<ConPtyHandle>,
+    screen: Arc<Mutex<vt100::Parser>>,
+    credit: Arc<InFlightCredit>,
+    resize_tx: watch::Sender<PaneSize>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl PaneHost {
+    pub fn write(&self, bytes: &[u8]) -> Result<()> {
+        self.handle.write_all(bytes)
+    }
+
+    pub fn request_resize(&self, size: PaneSize) {
+        let clamped = PaneSize::clamped(size.cols, size.rows);
+        let _ = self.resize_tx.send(clamped);
+    }
+
+    pub fn ack_output(&self, bytes: usize) {
+        self.credit.ack(bytes);
+    }
+
+    pub fn read_screen(&self, last_lines: usize) -> Vec<String> {
+        let parser = self.screen.lock().expect("vt100 mutex poisoned");
+        let screen = parser.screen();
+        let rows = screen.size().0;
+        let mut lines = Vec::with_capacity(usize::from(rows));
+        for row in 0..rows {
+            lines.push(screen.rows(0, screen.size().1).nth(usize::from(row)).unwrap_or_default());
+        }
+        ScreenText::tail(&lines, last_lines)
+    }
+
+    pub fn current_size(&self) -> PaneSize {
+        self.handle.current_size()
+    }
+
+    pub fn close(&self) {
+        if !self.shutdown.swap(true, Ordering::SeqCst) {
+            self.credit.close();
+            self.handle.kill();
+        }
+    }
+}
+
+impl Drop for PaneHost {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Thread-safe registry owning all live [`PaneHost`] instances for the application.
+#[derive(Default)]
+pub struct PaneRegistry {
+    panes: Mutex<HashMap<String, Arc<PaneHost>>>,
+}
+
+impl PaneRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn spawn(
+        &self,
+        request: PaneSpawnRequest,
+        sink: FrameSink,
+        runtime: &tokio::runtime::Handle,
+    ) -> Result<PaneSpawnResponse> {
+        let pane_id = request
+            .pane_id
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        {
+            let guard = self.panes.lock().expect("panes mutex poisoned");
+            if guard.contains_key(&pane_id) {
+                return Err(anyhow!("pane '{pane_id}' already exists"));
+            }
+        }
+
+        let size = PaneSize::clamped(request.cols, request.rows);
+        let mut config = ConPtyConfig::new(pane_id.clone(), size);
+        config.shell = request.shell.filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+        config.args = request.args;
+        config.cwd = request.cwd.filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+        config.env = request.env;
+
+        let spawned = ConPtySession::spawn(config).context("failed to start ConPTY session")?;
+        let handle = Arc::new(spawned.handle);
+        let screen = Arc::new(Mutex::new(vt100::Parser::new(
+            size.rows,
+            size.cols,
+            VT_SCROLLBACK_LINES,
+        )));
+        let credit = Arc::new(InFlightCredit::new(MAX_IN_FLIGHT_BYTES));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (resize_tx, resize_rx) = watch::channel(size);
+
+        let (raw_tx, raw_rx) = mpsc::channel::<Vec<u8>>(RAW_CHANNEL_CAPACITY);
+        let (exit_tx, exit_rx) = oneshot::channel::<i32>();
+
+        // 1. Dedicated OS thread reading raw bytes from ConPTY output pipe.
+        spawn_reader_thread(pane_id.clone(), spawned.reader, raw_tx);
+
+        // 2. Dedicated OS thread awaiting child exit and releasing ConPTY cleanly.
+        spawn_exit_waiter_thread(
+            pane_id.clone(),
+            spawned.waiter,
+            Arc::clone(&handle),
+            exit_tx,
+        );
+
+        // 3. Async output batcher + headless VT shadow + credit/ACK flow control.
+        runtime.spawn(run_output_pipeline(
+            pane_id.clone(),
+            raw_rx,
+            exit_rx,
+            Arc::clone(&screen),
+            Arc::clone(&credit),
+            Arc::clone(&shutdown),
+            sink,
+        ));
+
+        // 4. Async debounced resize coordinator (50 ms) keeping ConPTY & vt100 in sync.
+        runtime.spawn(run_resize_pipeline(
+            pane_id.clone(),
+            resize_rx,
+            Arc::clone(&handle),
+            Arc::clone(&screen),
+            Arc::clone(&shutdown),
+        ));
+
+        let response = PaneSpawnResponse {
+            pane_id: pane_id.clone(),
+            pid: handle.pid(),
+            shell: handle.shell().display().to_string(),
+            cwd: handle.cwd().display().to_string(),
+            cols: size.cols,
+            rows: size.rows,
+        };
+
+        let host = Arc::new(PaneHost {
+            handle,
+            screen,
+            credit,
+            resize_tx,
+            shutdown,
+        });
+
+        self.panes
+            .lock()
+            .expect("panes mutex poisoned")
+            .insert(pane_id, host);
+
+        Ok(response)
+    }
+
+    pub fn get(&self, pane_id: &str) -> Result<Arc<PaneHost>> {
+        self.panes
+            .lock()
+            .expect("panes mutex poisoned")
+            .get(pane_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown pane '{pane_id}'"))
+    }
+
+    pub fn close(&self, pane_id: &str) -> bool {
+        let removed = self
+            .panes
+            .lock()
+            .expect("panes mutex poisoned")
+            .remove(pane_id);
+        if let Some(host) = removed {
+            host.close();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn close_all(&self) {
+        let drained: Vec<Arc<PaneHost>> = self
+            .panes
+            .lock()
+            .expect("panes mutex poisoned")
+            .drain()
+            .map(|(_, host)| host)
+            .collect();
+        for host in drained {
+            host.close();
+        }
+    }
+}
+
+impl Drop for PaneRegistry {
+    fn drop(&mut self) {
+        self.close_all();
+    }
+}
+
+fn spawn_reader_thread(
+    pane_id: String,
+    mut reader: Box<dyn Read + Send>,
+    raw_tx: mpsc::Sender<Vec<u8>>,
+) {
+    let builder = std::thread::Builder::new().name(format!("conpty-read-{}", short_id(&pane_id)));
+    let _ = builder.spawn(move || {
+        let mut buf = vec![0u8; READ_BUFFER_BYTES];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if raw_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    debug!(pane_id = %pane_id, error = %err, "ConPTY reader closed");
+                    break;
+                }
+            }
+        }
+    });
+}
+
+fn spawn_exit_waiter_thread(
+    pane_id: String,
+    waiter: ConPtyWaiter,
+    handle: Arc<ConPtyHandle>,
+    exit_tx: oneshot::Sender<i32>,
+) {
+    let builder = std::thread::Builder::new().name(format!("conpty-wait-{}", short_id(&pane_id)));
+    let _ = builder.spawn(move || {
+        let exit_code = match waiter.wait() {
+            Ok(code) => code,
+            Err(err) => {
+                warn!(pane_id = %pane_id, error = %err, "failed awaiting ConPTY child");
+                -1
+            }
+        };
+        let _ = exit_tx.send(exit_code);
+        // Allow buffered output to flush through ConPTY before closing HPCON.
+        std::thread::sleep(Duration::from_millis(80));
+        handle.close_pty();
+    });
+}
+
+async fn run_output_pipeline(
+    pane_id: String,
+    mut raw_rx: mpsc::Receiver<Vec<u8>>,
+    exit_rx: oneshot::Receiver<i32>,
+    screen: Arc<Mutex<vt100::Parser>>,
+    credit: Arc<InFlightCredit>,
+    shutdown: Arc<AtomicBool>,
+    sink: FrameSink,
+) {
+    let mut seq: u32 = 0;
+    let mut batch: Vec<u8> = Vec::with_capacity(BATCH_MAX_BYTES);
+    let mut last_title = String::new();
+    let mut channel_open = true;
+
+    let flush_sleep = tokio::time::sleep(BATCH_FLUSH_INTERVAL);
+    tokio::pin!(flush_sleep);
+    let mut flush_armed = false;
+
+    loop {
+        tokio::select! {
+            maybe_chunk = raw_rx.recv() => {
+                match maybe_chunk {
+                    Some(chunk) => {
+                        let new_title = {
+                            let mut parser = screen.lock().expect("vt100 mutex poisoned");
+                            parser.process(&chunk);
+                            let current = parser.screen().title().to_string();
+                            if current != last_title {
+                                last_title = current.clone();
+                                Some(current)
+                            } else {
+                                None
+                            }
+                        };
+
+                        if let Some(title) = new_title {
+                            if channel_open && !sink(encode_title(&title)) {
+                                channel_open = false;
+                            }
+                        }
+
+                        batch.extend_from_slice(&chunk);
+                        if batch.len() >= BATCH_MAX_BYTES {
+                            if !flush_batch(&mut batch, &mut seq, &credit, &sink, &mut channel_open).await {
+                                break;
+                            }
+                            flush_armed = false;
+                        } else if !flush_armed {
+                            flush_sleep.as_mut().reset(tokio::time::Instant::now() + BATCH_FLUSH_INTERVAL);
+                            flush_armed = true;
+                        }
+                    }
+                    None => {
+                        // Reader hit EOF; flush remaining output before emitting exit frame.
+                        if !batch.is_empty() {
+                            let _ = flush_batch(&mut batch, &mut seq, &credit, &sink, &mut channel_open).await;
+                        }
+                        break;
+                    }
+                }
+            }
+            () = &mut flush_sleep, if flush_armed => {
+                flush_armed = false;
+                if !batch.is_empty()
+                    && !flush_batch(&mut batch, &mut seq, &credit, &sink, &mut channel_open).await
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    if !shutdown.load(Ordering::SeqCst) && channel_open {
+        let exit_code = match tokio::time::timeout(Duration::from_secs(2), exit_rx).await {
+            Ok(Ok(code)) => code,
+            _ => 0,
+        };
+        let _ = sink(encode_exited(exit_code));
+        debug!(pane_id = %pane_id, exit_code, "pane output pipeline exited");
+    }
+}
+
+async fn flush_batch(
+    batch: &mut Vec<u8>,
+    seq: &mut u32,
+    credit: &InFlightCredit,
+    sink: &FrameSink,
+    channel_open: &mut bool,
+) -> bool {
+    if batch.is_empty() {
+        return true;
+    }
+    if !*channel_open {
+        batch.clear();
+        return true;
+    }
+
+    let len = batch.len();
+    if !credit.acquire(len).await {
+        batch.clear();
+        return false;
+    }
+
+    *seq = seq.wrapping_add(1);
+    let frame = encode_output(*seq, batch);
+    batch.clear();
+
+    if !sink(frame) {
+        *channel_open = false;
+        credit.ack(len);
+    }
+    true
+}
+
+async fn run_resize_pipeline(
+    pane_id: String,
+    mut resize_rx: watch::Receiver<PaneSize>,
+    handle: Arc<ConPtyHandle>,
+    screen: Arc<Mutex<vt100::Parser>>,
+    shutdown: Arc<AtomicBool>,
+) {
+    while resize_rx.changed().await.is_ok() {
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+
+        // Debounce rapid resize events (50 ms quiet window) before touching ConPTY.
+        let mut latest = *resize_rx.borrow_and_update();
+        let sleep = tokio::time::sleep(RESIZE_DEBOUNCE_INTERVAL);
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                changed = resize_rx.changed() => {
+                    match changed {
+                        Ok(()) => {
+                            latest = *resize_rx.borrow_and_update();
+                            sleep.as_mut().reset(tokio::time::Instant::now() + RESIZE_DEBOUNCE_INTERVAL);
+                        }
+                        Err(_) => return,
+                    }
+                }
+                () = &mut sleep => break,
+            }
+        }
+
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+
+        let handle_for_resize = Arc::clone(&handle);
+        let resize_res = tokio::task::spawn_blocking(move || handle_for_resize.resize(latest)).await;
+        match resize_res {
+            Ok(Ok(true)) => {
+                screen
+                    .lock()
+                    .expect("vt100 mutex poisoned")
+                    .set_size(latest.rows, latest.cols);
+                debug!(pane_id = %pane_id, cols = latest.cols, rows = latest.rows, "resized pane");
+            }
+            Ok(Ok(false)) => {}
+            Ok(Err(err)) => {
+                warn!(pane_id = %pane_id, error = %err, "failed to resize ConPTY");
+            }
+            Err(err) => {
+                warn!(pane_id = %pane_id, error = %err, "resize blocking task panicked");
+            }
+        }
+    }
+}
+
+fn short_id(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pty_protocol::{FRAME_EXITED, FRAME_OUTPUT};
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn pane_registry_streams_batched_output_updates_vt_shadow_and_emits_exit() {
+        let registry = PaneRegistry::new();
+        let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let sink: FrameSink = Arc::new(move |frame| frame_tx.send(frame).is_ok());
+
+        let resp = registry
+            .spawn(
+                PaneSpawnRequest {
+                    pane_id: Some("e2e-pane".to_string()),
+                    shell: None,
+                    args: None,
+                    cwd: None,
+                    cols: 100,
+                    rows: 30,
+                    env: BTreeMap::new(),
+                },
+                sink,
+                &tokio::runtime::Handle::current(),
+            )
+            .expect("spawn should succeed");
+
+        assert_eq!(resp.pane_id, "e2e-pane");
+        let host = registry.get("e2e-pane").expect("pane should be registered");
+        host.write(b"Write-Output 'PANE_HOST_E2E_OK'; exit 0\r\n")
+            .expect("write should succeed");
+
+        let mut received_bytes = Vec::new();
+        let mut exit_code: Option<i32> = None;
+
+        let collect = async {
+            while let Some(frame) = frame_rx.recv().await {
+                match frame.first().copied() {
+                    Some(FRAME_OUTPUT) if frame.len() >= 5 => {
+                        let payload = &frame[5..];
+                        received_bytes.extend_from_slice(payload);
+                        host.ack_output(payload.len());
+                    }
+                    Some(FRAME_EXITED) if frame.len() == 5 => {
+                        exit_code = Some(i32::from_be_bytes([
+                            frame[1], frame[2], frame[3], frame[4],
+                        ]));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        timeout(Duration::from_secs(15), collect)
+            .await
+            .expect("pane should output and exit within 15s");
+
+        let raw_text = String::from_utf8_lossy(&received_bytes);
+        assert_eq!(exit_code, Some(0), "expected clean exit 0; raw:\n{raw_text}");
+        assert!(
+            raw_text.contains("PANE_HOST_E2E_OK"),
+            "expected marker in streamed frames:\n{raw_text}"
+        );
+
+        let screen_lines = host.read_screen(30);
+        let screen_joined = screen_lines.join("\n");
+        assert!(
+            screen_joined.contains("PANE_HOST_E2E_OK"),
+            "headless vt100 shadow should contain marker:\n{screen_joined}"
+        );
+
+        assert!(registry.close("e2e-pane"));
+    }
+
+    #[tokio::test]
+    async fn pane_registry_debounces_rapid_resizes() {
+        let registry = PaneRegistry::new();
+        let sink: FrameSink = Arc::new(|_| true);
+
+        registry
+            .spawn(
+                PaneSpawnRequest {
+                    pane_id: Some("resize-pane".to_string()),
+                    shell: None,
+                    args: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    env: BTreeMap::new(),
+                },
+                sink,
+                &tokio::runtime::Handle::current(),
+            )
+            .expect("spawn should succeed");
+
+        let host = registry.get("resize-pane").expect("pane exists");
+        host.request_resize(PaneSize::clamped(90, 28));
+        host.request_resize(PaneSize::clamped(100, 32));
+        host.request_resize(PaneSize::clamped(115, 42));
+
+        // Immediately after burst, debounce hasn't fired yet.
+        assert_eq!(host.current_size(), PaneSize { cols: 80, rows: 24 });
+
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert_eq!(host.current_size(), PaneSize { cols: 115, rows: 42 });
+
+        registry.close_all();
+    }
+}

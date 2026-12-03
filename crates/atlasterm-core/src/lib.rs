@@ -5,6 +5,9 @@
 //! parsing, themes, and update policy.
 
 pub mod agents;
+pub mod git;
+pub mod session;
+pub mod terminal;
 pub mod theme;
 
 pub const APP_NAME: &str = "AtlasTerm";

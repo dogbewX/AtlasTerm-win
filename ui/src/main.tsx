@@ -1,6 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "@xterm/xterm/css/xterm.css";
+import "./styles/atlas-tokens.css";
 import "./styles/app.css";
 import { App } from "./App";
 

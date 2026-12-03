@@ -4,6 +4,10 @@
 //! descendant process stop, Named Pipe IPC, Windows path conventions, and user
 //! `PATH` registration.
 
+pub mod conpty;
+pub mod git_probe;
+pub mod shells;
+
 use std::path::PathBuf;
 
 /// Returns `%LOCALAPPDATA%\AtlasTerm` (or a fallback under `%USERPROFILE%`).
@@ -19,6 +23,17 @@ pub fn data_dir() -> PathBuf {
         }
     }
     PathBuf::from(".").join("AtlasTerm")
+}
+
+/// Returns the default working directory for new shells (`%USERPROFILE%` when valid).
+pub fn default_cwd() -> PathBuf {
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        let path = PathBuf::from(home.trim());
+        if path.is_dir() {
+            return path;
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 /// Returns the default Windows Named Pipe path for local IPC, honouring

@@ -1,0 +1,112 @@
+/*
+ * AtlasSuite / AtlasKit Design Tokens — generated from ui/src/design/tokens.json (v1).
+ * Shared across AtlasTerm, AtlasImage, and AtlasMDV.
+ */
+
+:root,
+:root[data-theme="dark"] {
+  /* Color tokens — Dark */
+  --atlas-surface: #0d1117;
+  --atlas-surface-muted: #151b23;
+  --atlas-chrome: #26272b;
+  --atlas-chrome-bar: #323232;
+  --atlas-control: #1e1e1e;
+  --atlas-control-hover: rgba(255, 255, 255, 0.08);
+  --atlas-border: #3d444d;
+  --atlas-border-subtle: rgba(255, 255, 255, 0.09);
+  --atlas-ink: #e6edf3;
+  --atlas-ink-muted: #9198a1;
+  --atlas-ink-tertiary: rgba(145, 152, 161, 0.65);
+  --atlas-accent: #0a84ff;
+  --atlas-on-accent: #ffffff;
+  --atlas-selection: #264f78;
+  --atlas-row-selected: rgba(10, 132, 255, 0.15);
+  --atlas-row-active: rgba(10, 132, 255, 0.25);
+  --atlas-key-badge-bg: rgba(255, 255, 255, 0.1);
+
+  /* Status palette — Dark */
+  --atlas-state-working: #58a6ff;
+  --atlas-state-blocked: #f5a524;
+  --atlas-state-done: #3fb950;
+  --atlas-state-idle: var(--atlas-ink-muted);
+  --atlas-danger: #ff453a;
+
+  /* Typography */
+  --atlas-font-sans: "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --atlas-font-mono: "Cascadia Mono", ui-monospace, "SF Mono", Consolas, monospace;
+
+  /* Spacing scale */
+  --atlas-space-2: 2px;
+  --atlas-space-4: 4px;
+  --atlas-space-6: 6px;
+  --atlas-space-8: 8px;
+  --atlas-space-10: 10px;
+  --atlas-space-12: 12px;
+  --atlas-space-16: 16px;
+  --atlas-space-20: 20px;
+  --atlas-space-24: 24px;
+
+  /* Radii */
+  --atlas-radius-xs: 3px;
+  --atlas-radius-sm: 4px;
+  --atlas-radius-md: 6px;
+  --atlas-radius-lg: 10px;
+  --atlas-radius-xl: 14px;
+  --atlas-radius-pill: 9999px;
+
+  /* Fixed shell metrics */
+  --atlas-toolbar-height: 44px;
+  --atlas-bar-height: 28px;
+  --atlas-pane-header-height: 20px;
+  --atlas-sidebar-width: 220px;
+  --atlas-inspector-width: 300px;
+  --atlas-sheet-width: 460px;
+  --atlas-status-dot: 7px;
+  --atlas-unread-dot: 6px;
+  --atlas-focus-stroke: 1px;
+  --atlas-indicator-stroke: 2px;
+
+  /* Opacity */
+  --atlas-opacity-unknown: 0.6;
+
+  /* Shadows */
+  --atlas-shadow-hud: 0 20px 48px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --atlas-shadow-menu: 0 10px 28px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.08);
+
+  font-family: var(--atlas-font-sans);
+  color-scheme: dark;
+}
+
+:root[data-theme="light"] {
+  /* Color tokens — Light */
+  --atlas-surface: #ffffff;
+  --atlas-surface-muted: #f6f8fa;
+  --atlas-chrome: #f3f3f3;
+  --atlas-chrome-bar: #ececec;
+  --atlas-control: #ffffff;
+  --atlas-control-hover: rgba(0, 0, 0, 0.06);
+  --atlas-border: #d1d9e0;
+  --atlas-border-subtle: rgba(0, 0, 0, 0.08);
+  --atlas-ink: #1f2328;
+  --atlas-ink-muted: #59636e;
+  --atlas-ink-tertiary: rgba(89, 99, 110, 0.65);
+  --atlas-accent: #007aff;
+  --atlas-on-accent: #ffffff;
+  --atlas-selection: #add6ff;
+  --atlas-row-selected: rgba(0, 122, 255, 0.15);
+  --atlas-row-active: rgba(0, 122, 255, 0.25);
+  --atlas-key-badge-bg: rgba(0, 0, 0, 0.07);
+
+  /* Status palette — Light */
+  --atlas-state-working: #0969da;
+  --atlas-state-blocked: #9a6700;
+  --atlas-state-done: #1a7f37;
+  --atlas-state-idle: var(--atlas-ink-muted);
+  --atlas-danger: #ff3b30;
+
+  /* Shadows */
+  --atlas-shadow-hud: 0 18px 42px rgba(0, 0, 0, 0.18), 0 0 0 1px rgba(0, 0, 0, 0.08);
+  --atlas-shadow-menu: 0 10px 24px rgba(0, 0, 0, 0.14), 0 0 0 1px rgba(0, 0, 0, 0.08);
+
+  color-scheme: light;
+}

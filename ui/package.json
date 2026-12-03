@@ -8,8 +8,8 @@
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "tauri:dev": "tauri dev --config ../crates/atlasterm-app/tauri.conf.json",
-    "tauri:build": "tauri build --config ../crates/atlasterm-app/tauri.conf.json"
+    "tauri:dev": "cd ../crates/atlasterm-app && tauri dev",
+    "tauri:build": "cd ../crates/atlasterm-app && tauri build"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.2.0",
