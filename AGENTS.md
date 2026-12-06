@@ -24,3 +24,27 @@ A native Windows desktop terminal for running many AI coding agents at once, bui
 6. **Windows path & shell safety.** Always normalize `\` vs `/`, drive letters (`C:\...`), `.exe`/`.cmd`/`.bat` extensions, `;`-delimited `PATH`, and shell-specific quoting (PowerShell 5.1/7, Git Bash, CMD, WSL).
 7. **UI copy & shortcuts.** Terse developer-tool copy, no emoji in UI chrome. Every shortcut follows the Windows keymap in `docs/ARCHITECTURE.md` so terminal `Ctrl` chords (`Ctrl+C`, `Ctrl+W`, `Ctrl+R`, etc.) are never hijacked.
 8. **Commit messages:** Imperative, one line, stating what and why.
+
+<!-- aifactory:start -->
+## Submitting work to aiFactory
+
+This project is registered with aiFactory as `atlasterm-win`.
+
+- Check the Line first: `factory status` (don't queue duplicates)
+- Submit work: `node ~/aiFactory/dist/cli.js add atlasterm-win "<request>"`
+- Or backlog: append `- [ ] <request>` to `~/aiFactory/data/backlog/atlasterm-win.md`
+- Dashboard: http://localhost:4400
+- Rules: never edit factory files directly; don't leave uncommitted changes while jobs merge (or resolve with resolve-dirty if blocked)
+- Guide: see `~/aiFactory/skills/aifactory/SKILL.md`
+
+### Run a command
+
+- Run something in this project's folder: inbox kind `run_command` with `"project": "atlasterm-win"` and exactly one of `command`, `script` or `ask` (plain English)
+- The result file `data/inbox/done/<id>.result.json` carries the run id; read it with `factory run show <run-id>` and `factory run log <run-id>`
+- Risky commands (sudo, deletes outside the folder, forced git, system changes, secrets) wait for the owner to approve; agents cannot approve runs
+
+### Fix me
+
+- When the owner asks for it, add the word fixme in square brackets anywhere in the request (`node ~/aiFactory/dist/cli.js add atlasterm-win "<request> [fixme]"`), or send `factory fixme <job-id> [on|off]` (inbox kind `fixme`)
+- The Doctor then resolves and approves every stop on that job (at most 12 actions); deletions with no undo path, secrets and accounts, and money still stop for the owner; agent runs cannot send `fixme`
+<!-- aifactory:end -->
