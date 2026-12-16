@@ -4,6 +4,7 @@ pub mod detector;
 pub mod manifest;
 pub mod process;
 pub mod resume;
+pub mod user_manifests;
 
 pub use detector::{
     AgentDetector, AgentExplanation, AgentObservation, AgentRuleEvaluation, AgentTransitionRecord,
@@ -19,3 +20,4 @@ pub use process::{
     StopTargets,
 };
 pub use resume::{build_launch_command, build_resume_command, format_command, quote_arg, ShellQuotingStyle};
+pub use user_manifests::{load_user_manifests, merge_manifests, ManifestLoadError};

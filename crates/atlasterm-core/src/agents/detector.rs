@@ -110,6 +110,17 @@ impl AgentDetector {
         &self.manifests
     }
 
+    /// Replaces the manifest set (user manifest reload) and drops cached per-pane state whose
+    /// detected kind no longer exists.
+    pub fn set_manifests(&mut self, manifests: Vec<CompiledManifest>) {
+        self.manifests = manifests;
+        let manifests = &self.manifests;
+        self.panes.retain(|_, state| match &state.reported {
+            Some(obs) => manifests.iter().any(|m| m.manifest.id == obs.kind_id),
+            None => true,
+        });
+    }
+
     /// Pure stateless screen evaluation against a named manifest (used by fixture harness & `explain`).
     pub fn evaluate_screen(
         manifests: &[CompiledManifest],

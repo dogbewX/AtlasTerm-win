@@ -6,7 +6,7 @@ pub mod split_node;
 pub mod store;
 pub mod types;
 
-pub use model::{MutationOutcome, SessionModel};
+pub use model::{MutationOutcome, SessionModel, TabMove};
 pub use sidebar::{build_sidebar_entries, SidebarEntry};
 pub use split_node::{Axis, Direction, GridCell, GridOrientation, SplitNode};
 pub use store::{SessionStore, SessionStoreError};
