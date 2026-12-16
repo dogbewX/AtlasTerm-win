@@ -76,6 +76,7 @@ mod tests {
 
     #[test]
     fn terminates_child_process_without_affecting_parent() {
+        let _serial = crate::lock_child_process_tests();
         let mut child = Command::new("powershell.exe")
             .args(["-NoLogo", "-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
             .creation_flags(CREATE_NO_WINDOW)

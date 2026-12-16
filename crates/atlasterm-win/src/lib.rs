@@ -89,3 +89,13 @@ mod tests {
         assert!(pipe.starts_with(r"\\.\pipe\atlasterm-") || std::env::var("ATLASTERM_SOCKET").is_ok());
     }
 }
+
+/// Serializes tests that spawn child processes: the process-stop test terminates every
+/// descendant of the test process, which would otherwise kill siblings' children.
+#[cfg(test)]
+pub(crate) static CHILD_PROCESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn lock_child_process_tests() -> std::sync::MutexGuard<'static, ()> {
+    CHILD_PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
