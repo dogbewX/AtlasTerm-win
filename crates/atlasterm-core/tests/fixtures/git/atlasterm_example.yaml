@@ -1,0 +1,9 @@
+# Worktree bootstrap for this repo.
+worktree:
+  copy:  [".env", ".env.local", "config/local.json"]   # files copied per worktree
+  link:
+    - node_modules      # shared, never copied
+    - 'target'
+    - ".build"
+  setup: "npm ci"
+  env:   { ATLASTERM_WORKTREE: "1", MODE: 'dev' }
