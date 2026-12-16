@@ -149,7 +149,7 @@ pub fn default_folder_set(
         .update(|cfg| cfg.default_folder = Some(folder.clone()))
         .map_err(|err| err.to_string())?;
 
-    let mut payload = state.sessions.set_default_folder(&folder);
+    let mut payload = state.sessions.set_default_folder(folder.clone());
     let first_launch = {
         let mut flags = state.launch.lock().unwrap_or_else(|e| e.into_inner());
         let first = flags.started_fresh && !flags.folder_prompt_answered;
@@ -157,7 +157,7 @@ pub fn default_folder_set(
         first
     };
     if first_launch {
-        payload = state.sessions.apply_first_launch_folder(&folder);
+        payload = state.sessions.apply_first_launch_folder(folder);
     }
     let _ = app.emit("session-updated", payload);
     emit_config(&app, &cfg);
@@ -186,7 +186,7 @@ pub fn config_update(
         .map_err(|err| err.to_string())?;
 
     if cfg.default_shell_id != before.default_shell_id {
-        state
+        let _ = state
             .sessions
             .set_default_shell_id(cfg.default_shell_id.clone());
     }

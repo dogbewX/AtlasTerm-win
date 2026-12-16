@@ -120,12 +120,20 @@ impl SessionManager {
     }
 
     /// Makes the discovered shell with `id` the default. `None` or an unknown id keeps the
-    /// discovery order's default.
-    pub fn set_default_shell_id(&self, id: Option<String>) {
+    /// discovery order's default. Returns whether `id` names a discovered shell.
+    pub fn set_default_shell_id(&self, id: Option<String>) -> bool {
+        let matched = id.as_deref().is_some_and(|id| {
+            self.shells
+                .lock()
+                .expect("shells mutex poisoned")
+                .iter()
+                .any(|s| s.id == id)
+        });
         *self
             .default_shell_id
             .lock()
             .expect("default_shell_id mutex poisoned") = id;
+        matched
     }
 
     fn current_default_shell_id(&self) -> Option<String> {
@@ -136,21 +144,21 @@ impl SessionManager {
     }
 
     /// Sets the session-wide default folder used by new sections.
-    pub fn set_default_folder(&self, folder: &str) -> SessionStatePayload {
+    pub fn set_default_folder(&self, folder: String) -> SessionStatePayload {
         self.mutate(|m| MutationOutcome {
-            changed: m.set_default_folder(folder),
+            changed: m.set_default_folder(&folder),
             ..MutationOutcome::default()
         })
     }
 
     /// On a fresh session, points the session default, the first section root and the starter
     /// pane at `folder`. A restored session is left untouched.
-    pub fn apply_first_launch_folder(&self, folder: &str) -> SessionStatePayload {
+    pub fn apply_first_launch_folder(&self, folder: String) -> SessionStatePayload {
         if !self.started_fresh {
             return self.snapshot();
         }
         self.mutate(|m| {
-            let mut changed = m.set_default_folder(folder);
+            let mut changed = m.set_default_folder(&folder);
             let first = m.session().workspaces.first().map(|ws| {
                 (
                     ws.id.clone(),
@@ -161,9 +169,9 @@ impl SessionManager {
                 )
             });
             if let Some((section_id, pane_id)) = first {
-                changed |= m.set_section_default_folder(&section_id, folder);
+                changed |= m.set_section_default_folder(&section_id, &folder);
                 if let Some(pane_id) = pane_id {
-                    changed |= m.update_pane(&pane_id, None, Some(folder), None);
+                    changed |= m.update_pane(&pane_id, None, Some(&folder), None);
                 }
             }
             MutationOutcome {
@@ -515,7 +523,7 @@ mod tests {
             Arc::new(NoopGitProbe),
             two_shells(),
         );
-        let payload = sm.apply_first_launch_folder("C:\\Chosen");
+        let payload = sm.apply_first_launch_folder("C:\\Chosen".to_string());
         let ws = &payload.session.workspaces[0];
         assert_eq!(ws.root, "C:\\Chosen");
         let pane = ws.tabs[0].layout.first_pane().expect("starter pane");
@@ -536,19 +544,19 @@ mod tests {
             Arc::new(NoopGitProbe),
             two_shells(),
         );
-        sm.set_default_shell_id(Some("git-bash".to_string()));
+        assert!(sm.set_default_shell_id(Some("git-bash".to_string())));
         let spec = sm.resolve_shell_spec(None, None);
         assert_eq!(spec.label.as_deref(), Some("Git Bash"));
         let shells = sm.available_shells();
         assert_eq!(shells.iter().filter(|s| s.is_default).count(), 1);
         assert!(shells.iter().any(|s| s.id == "git-bash" && s.is_default));
 
-        sm.set_default_shell_id(Some("unknown".to_string()));
+        assert!(!sm.set_default_shell_id(Some("unknown".to_string())));
         assert_eq!(
             sm.resolve_shell_spec(None, None).label.as_deref(),
             Some("PowerShell 7")
         );
-        sm.set_default_shell_id(None);
+        assert!(!sm.set_default_shell_id(None));
         assert_eq!(
             sm.resolve_shell_spec(None, None).label.as_deref(),
             Some("PowerShell 7")
