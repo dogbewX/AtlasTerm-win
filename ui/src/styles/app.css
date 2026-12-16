@@ -2114,3 +2114,64 @@ body,
   background: var(--atlas-surface);
   border: 1px solid var(--atlas-border-subtle);
 }
+
+.atlas-cmd-row:focus-visible,
+.atlas-saved-row:focus-visible {
+  outline: 1px solid var(--atlas-accent);
+  outline-offset: -1px;
+}
+
+.atlas-saved-remove {
+  border: none;
+  background: transparent;
+  color: var(--atlas-accent);
+  cursor: pointer;
+  padding: 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.atlas-cmd-count {
+  font-size: 10px;
+  color: var(--atlas-ink-muted);
+  flex-shrink: 0;
+}
+
+.atlas-cmd-line.is-tail {
+  direction: rtl;
+  text-align: left;
+}
+
+.atlas-recent-scroll {
+  max-height: 150px;
+  overflow-y: auto;
+}
+
+.atlas-undo-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--atlas-space-6);
+  padding: 4px var(--atlas-space-6);
+  margin-bottom: 4px;
+  border-radius: var(--atlas-radius-sm);
+  background: var(--atlas-control-hover);
+  font-size: 11px;
+  color: var(--atlas-ink);
+}
+
+.atlas-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.atlas-filter-chip-x {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 2px;
+}

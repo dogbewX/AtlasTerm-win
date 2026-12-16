@@ -59,6 +59,7 @@ export interface ProcessInfoRecord {
   name: string;
   commandLine: string;
   startTimeMs: number;
+  envAgentHint?: string | null;
 }
 
 export interface StopTargets {
@@ -412,6 +413,12 @@ export interface ShellCommandWithSession extends ShellCommandRecord {
   workspaceName: string | null;
 }
 
+export interface RankedCommand {
+  command: string;
+  count: number;
+  lastRun: ShellCommandRecord;
+}
+
 export type SavedCommandScope = "session" | "section" | "all";
 
 export interface SavedCommand {
@@ -457,6 +464,7 @@ export interface PickSlotTarget {
 export interface SessionsWindowParams {
   tab?: "sessions" | "commands";
   search?: string;
+  sessionId?: string;
   pickTarget?: PickSlotTarget | null;
   theme?: "dark" | "light";
 }
