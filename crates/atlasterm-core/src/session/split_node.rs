@@ -141,6 +141,18 @@ impl SplitNode {
         out
     }
 
+    /// Visits every pane mutably in layout order.
+    pub fn for_each_pane_mut(&mut self, f: &mut dyn FnMut(&mut Pane)) {
+        match self {
+            Self::Pane { pane } => f(pane),
+            Self::Empty { .. } => {}
+            Self::Split { first, second, .. } => {
+                first.for_each_pane_mut(f);
+                second.for_each_pane_mut(f);
+            }
+        }
+    }
+
     fn collect_panes<'a>(&'a self, out: &mut Vec<&'a Pane>) {
         match self {
             Self::Pane { pane } => out.push(pane),

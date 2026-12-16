@@ -26,6 +26,11 @@ pub struct SessionModel {
     git_probe: Arc<dyn GitProbe>,
 }
 
+fn clear_tab_numbers(tab: &mut Tab) {
+    tab.number = None;
+    tab.layout.for_each_pane_mut(&mut |p| p.number = None);
+}
+
 impl SessionModel {
     /// Creates a fresh session with one default section and one starter shell pane.
     pub fn fresh(
@@ -54,6 +59,7 @@ impl SessionModel {
             is_grid: false,
             grid_shape: None,
             grid_orientation: GridOrientation::Horizontal,
+            number: None,
         };
 
         let workspace = Workspace {
@@ -68,6 +74,9 @@ impl SessionModel {
             collapsed_in_sidebar: false,
             pinned: true,
             logging_disabled: false,
+            number: None,
+            next_tab_number: None,
+            next_pane_number: None,
         };
 
         let session = Session {
@@ -77,8 +86,11 @@ impl SessionModel {
             sidebar_visible: true,
             inspector_visible: true,
             default_folder: Some(root),
+            next_workspace_number: None,
         };
 
+        let mut session = session;
+        session.assign_missing_public_ids();
         Self { session, git_probe }
     }
 
@@ -103,6 +115,7 @@ impl SessionModel {
         {
             session.focused_workspace_id = session.workspaces.first().map(|w| w.id.clone());
         }
+        session.assign_missing_public_ids();
         Self { session, git_probe }
     }
 
@@ -221,9 +234,13 @@ impl SessionModel {
             collapsed_in_sidebar: false,
             pinned: true,
             logging_disabled: false,
+            number: None,
+            next_tab_number: None,
+            next_pane_number: None,
         };
         self.session.workspaces.push(section);
         self.session.focused_workspace_id = Some(id.clone());
+        self.session.assign_missing_public_ids();
 
         MutationOutcome {
             created_id: Some(id),
@@ -318,7 +335,9 @@ impl SessionModel {
                 .find(|w| w.id == dst_id)
             {
                 let first_moved = removed.tabs.first().map(|t| t.id.clone());
-                dst.tabs.extend(removed.tabs);
+                let mut moved = removed.tabs;
+                moved.iter_mut().for_each(clear_tab_numbers);
+                dst.tabs.extend(moved);
                 if dst.selected_tab_id.is_none() {
                     dst.selected_tab_id = first_moved;
                 }
@@ -328,6 +347,8 @@ impl SessionModel {
                 closed_pane_ids.extend(tab.layout.panes().into_iter().map(|p| p.id.clone()));
             }
         }
+
+        self.session.assign_missing_public_ids();
 
         if self.session.focused_workspace_id.as_deref() == Some(section_id) {
             let fallback_idx = idx.min(self.session.workspaces.len().saturating_sub(1));
@@ -424,11 +445,13 @@ impl SessionModel {
             is_grid: false,
             grid_shape: None,
             grid_orientation: GridOrientation::Horizontal,
+            number: None,
         };
 
         ws.tabs.push(tab);
         ws.selected_tab_id = Some(tab_id.clone());
         self.session.focused_workspace_id = Some(ws_id);
+        self.session.assign_missing_public_ids();
 
         MutationOutcome {
             created_id: Some(tab_id),
@@ -559,11 +582,14 @@ impl SessionModel {
             };
         }
 
+        let mut tab = tab;
+        clear_tab_numbers(&mut tab);
         let moved_id = tab.id.clone();
         let dst_ws = &mut self.session.workspaces[dst_ws_idx];
         dst_ws.tabs.push(tab);
         dst_ws.selected_tab_id = Some(moved_id);
         self.session.focused_workspace_id = Some(dst_ws.id.clone());
+        self.session.assign_missing_public_ids();
         true
     }
 
@@ -627,6 +653,7 @@ impl SessionModel {
 
         ws.selected_tab_id = Some(tab.id.clone());
         self.session.focused_workspace_id = Some(ws.id.clone());
+        self.session.assign_missing_public_ids();
 
         MutationOutcome {
             created_id: Some(new_pane_id),
@@ -876,11 +903,13 @@ impl SessionModel {
                         is_grid: false,
                         grid_shape: None,
                         grid_orientation: GridOrientation::Horizontal,
+                        number: None,
                     };
                     ws.tabs.insert(idx + 1 + offset, new_tab);
                 }
 
                 self.session.focused_workspace_id = Some(ws_id);
+                self.session.assign_missing_public_ids();
                 return MutationOutcome {
                     created_id: Some(tab_id),
                     secondary_id: None,
@@ -906,12 +935,14 @@ impl SessionModel {
             is_grid: true,
             grid_shape: Some(shape),
             grid_orientation: orientation,
+            number: None,
         };
 
         let insert_at = selected_idx.map(|i| i + 1).unwrap_or(ws.tabs.len());
         ws.tabs.insert(insert_at, new_tab);
         ws.selected_tab_id = Some(tab_id.clone());
         self.session.focused_workspace_id = Some(ws_id);
+        self.session.assign_missing_public_ids();
 
         MutationOutcome {
             created_id: Some(tab_id),
@@ -1043,6 +1074,7 @@ impl SessionModel {
         tab.focused_pane_id = Some(pane_id.clone());
         ws.selected_tab_id = Some(tab.id.clone());
         self.session.focused_workspace_id = Some(ws.id.clone());
+        self.session.assign_missing_public_ids();
 
         MutationOutcome {
             created_id: Some(pane_id),
@@ -1091,8 +1123,10 @@ impl SessionModel {
             is_grid: false,
             grid_shape: None,
             grid_orientation: GridOrientation::Horizontal,
+            number: None,
         };
         ws.tabs.insert(tab_idx + 1, new_tab);
+        self.session.assign_missing_public_ids();
         Some(new_tab_id)
     }
 
@@ -1177,11 +1211,13 @@ impl SessionModel {
                     is_grid: false,
                     grid_shape: None,
                     grid_orientation: GridOrientation::Horizontal,
+                    number: None,
                 },
             );
             created_tab_ids.push(new_tab_id);
         }
 
+        self.session.assign_missing_public_ids();
         created_tab_ids
     }
 
@@ -1257,6 +1293,7 @@ impl SessionModel {
         ws.tabs = retained_tabs;
         ws.selected_tab_id = Some(grid_tab_id.clone());
         self.session.focused_workspace_id = Some(ws.id.clone());
+        self.session.assign_missing_public_ids();
         Some(grid_tab_id)
     }
 
@@ -1418,6 +1455,79 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn strip_numbers(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(m) => {
+                for k in ["number", "nextWorkspaceNumber", "nextTabNumber", "nextPaneNumber"] {
+                    m.remove(k);
+                }
+                m.values_mut().for_each(strip_numbers);
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(strip_numbers),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn public_id_numberless_session_gets_numbered_on_load() {
+        let mut model = SessionModel::fresh(
+            r"C:\Workspace\AtlasTerm",
+            PaneShellSpec::default(),
+            Arc::new(FakeGitProbe),
+        );
+        model.create_section("Two", None);
+        model.add_tab(None, None, PaneShellSpec::default());
+        let mut v = serde_json::to_value(model.session()).unwrap();
+        strip_numbers(&mut v);
+        let session: Session = serde_json::from_value(v).unwrap();
+        assert!(session.workspaces.iter().all(|w| w.number.is_none()));
+
+        let loaded = SessionModel::from_session(session, Arc::new(FakeGitProbe));
+        let s = loaded.session();
+        assert_eq!(s.next_workspace_number, Some(s.workspaces.len() as u32 + 1));
+        for (i, ws) in s.workspaces.iter().enumerate() {
+            assert_eq!(ws.number, Some(i as u32 + 1));
+            assert_eq!(ws.next_tab_number, Some(ws.tabs.len() as u32 + 1));
+            let mut panes = 0;
+            for (j, tab) in ws.tabs.iter().enumerate() {
+                assert_eq!(tab.number, Some(j as u32 + 1));
+                for p in tab.layout.panes() {
+                    assert!(p.number.is_some());
+                    panes += 1;
+                }
+            }
+            assert_eq!(ws.next_pane_number, Some(panes + 1));
+        }
+        let tab = &s.workspaces[0].tabs[0];
+        assert_eq!(s.public_id_of_tab(&tab.id).as_deref(), Some("w1:t1"));
+        assert_eq!(s.tab_by_public_id("w1:t1").map(|t| t.id.clone()), Some(tab.id.clone()));
+    }
+
+    #[test]
+    fn public_id_not_reused_after_close_and_renumbered_on_move() {
+        let mut model = SessionModel::fresh(
+            r"C:\Workspace\AtlasTerm",
+            PaneShellSpec::default(),
+            Arc::new(FakeGitProbe),
+        );
+        let w1 = model.session().workspaces[0].id.clone();
+        let t2 = model
+            .add_tab(Some(&w1), None, PaneShellSpec::default())
+            .created_id
+            .unwrap();
+        assert_eq!(model.session().public_id_of_tab(&t2).as_deref(), Some("w1:t2"));
+        model.close_tab(&t2);
+        let t3 = model
+            .add_tab(Some(&w1), None, PaneShellSpec::default())
+            .created_id
+            .unwrap();
+        assert_eq!(model.session().public_id_of_tab(&t3).as_deref(), Some("w1:t3"));
+
+        let w2 = model.create_section("Two", None).created_id.unwrap();
+        assert!(model.move_tab(&t3, &w2));
+        assert_eq!(model.session().public_id_of_tab(&t3).as_deref(), Some("w2:t1"));
     }
 
     #[test]
