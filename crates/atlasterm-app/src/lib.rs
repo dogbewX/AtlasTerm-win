@@ -220,7 +220,6 @@ async fn pane_spawn(
     mut request: PaneSpawnRequest,
     on_event: Channel<InvokeResponseBody>,
 ) -> Result<PaneSpawnResponse, String> {
-    let pipe_path = atlasterm_win::default_pipe_path();
     let pane_id_opt = request
         .pane_id
         .as_deref()
@@ -228,13 +227,16 @@ async fn pane_spawn(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     if let Some(ref pane_id) = pane_id_opt {
-        let snapshot = state.sessions.snapshot();
-        request.env =
-            api_host::build_pane_spawn_env(&snapshot.session, pane_id, &pipe_path, &request.env);
-    } else if !pipe_path.trim().is_empty() {
-        request
-            .env
-            .insert("ATLASTERM_SOCKET".to_string(), pipe_path);
+        for (key, value) in api_host::pane_spawn_env(&state.sessions, pane_id) {
+            request.env.insert(key, value);
+        }
+    } else {
+        let pipe_path = atlasterm_win::default_pipe_path();
+        if !pipe_path.trim().is_empty() {
+            request
+                .env
+                .insert("ATLASTERM_SOCKET".to_string(), pipe_path);
+        }
     }
 
     let resolved_shell = request

@@ -39,6 +39,15 @@ pub struct ApiNotificationEvent {
     pub source: String,
 }
 
+/// Builds the `ATLASTERM_*` environment entries for a spawned pane by looking up its short
+/// public ID from `SessionManager::snapshot()` (falling back to `pane_id` when unknown) and
+/// pairing it with `atlasterm_win::default_pipe_path()`.
+pub fn pane_spawn_env(sessions: &SessionManager, pane_id: &str) -> BTreeMap<String, String> {
+    let snapshot = sessions.snapshot();
+    let pipe_path = atlasterm_win::default_pipe_path();
+    build_pane_spawn_env(&snapshot.session, pane_id, &pipe_path, &BTreeMap::new())
+}
+
 /// Builds the per-pane environment overrides injected at ConPTY spawn time.
 ///
 /// Sets `ATLASTERM_PANE` to the pane's short public ID (e.g. `w1:p1`), falling back to

@@ -144,20 +144,20 @@ impl AgentMonitorService {
             return (None, false);
         }
 
-        let mut observations = Vec::with_capacity(live.len());
+        let mut entries = Vec::with_capacity(live.len());
         {
             let mut detector = self.detector.lock().expect("detector mutex poisoned");
             for (pane_id, shell_pid) in live {
                 if self.is_detection_allowed(&pane_id) {
                     let obs = detector.observe(&pane_id, shell_pid, self.panes.as_ref());
-                    observations.push((pane_id, obs));
+                    entries.push((pane_id, true, obs));
                 } else {
-                    observations.push((pane_id, None));
+                    entries.push((pane_id, false, None));
                 }
             }
         }
 
-        self.apply_observations(observations)
+        self.apply_observations_with_flags(entries)
     }
 
     /// Applies detected observations while respecting `ReportPrecedence` and syncing `SessionRegistry`.
@@ -165,18 +165,27 @@ impl AgentMonitorService {
         &self,
         observations: Vec<(String, Option<AgentObservation>)>,
     ) -> (Option<SessionStatePayload>, bool) {
+        let entries = observations
+            .into_iter()
+            .map(|(pane_id, obs)| {
+                let allowed = self.is_detection_allowed(&pane_id);
+                (pane_id, allowed, obs)
+            })
+            .collect();
+        self.apply_observations_with_flags(entries)
+    }
+
+    fn apply_observations_with_flags(
+        &self,
+        observations: Vec<(String, bool, Option<AgentObservation>)>,
+    ) -> (Option<SessionStatePayload>, bool) {
         if observations.is_empty() {
             return (None, false);
         }
 
-        let allowed_flags: Vec<bool> = observations
-            .iter()
-            .map(|(pane_id, _)| self.is_detection_allowed(pane_id))
-            .collect();
-
         let (payload, changed) = self.sessions.mutate_ephemeral(|model| {
             let mut any_changed = false;
-            for ((pane_id, obs), &allowed) in observations.iter().zip(&allowed_flags) {
+            for (pane_id, allowed, obs) in &observations {
                 if !allowed {
                     continue;
                 }
@@ -195,8 +204,8 @@ impl AgentMonitorService {
         let mut registry_changed = false;
         let mut active = self.active_kinds.lock().expect("active_kinds poisoned");
 
-        for ((pane_id, obs), &allowed) in observations.iter().zip(&allowed_flags) {
-            let effective: Option<(String, atlasterm_core::agents::AgentState, String)> = if allowed
+        for (pane_id, allowed, obs) in &observations {
+            let effective: Option<(String, atlasterm_core::agents::AgentState, String)> = if *allowed
             {
                 obs.as_ref()
                     .map(|o| (o.kind_id.clone(), o.state, o.command_line.clone()))
@@ -259,7 +268,7 @@ impl AgentMonitorService {
                     self.registry.state_changed(pane_id, state, branch, now);
                 }
                 None => {
-                    if allowed && active.remove(pane_id).is_some() {
+                    if *allowed && active.remove(pane_id).is_some() {
                         self.registry
                             .agent_ended(pane_id, SessionEndReason::Exited, now);
                         registry_changed = true;
