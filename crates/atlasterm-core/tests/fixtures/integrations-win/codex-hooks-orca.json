@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [ { "type": "command", "command": "C:\\Users\\t\\.orca\\hooks\\orca-hook.cmd codex", "timeout": 10 } ] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [ { "type": "command", "command": "C:\\Users\\t\\.orca\\hooks\\orca-hook.cmd codex", "timeout": 10 } ] }
+    ]
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "herdr": {
+    "PreInvocation": [
+      { "type": "command", "command": "C:\\Users\\t\\.config\\herdr\\hook.cmd", "timeout": 10 }
+    ]
+  },
+  "orca-status": {
+    "PreInvocation": [
+      { "type": "command", "command": "C:\\Users\\t\\.orca\\hooks\\orca-hook.cmd agy", "timeout": 10 }
+    ],
+    "PostInvocation": [
+      { "type": "command", "command": "C:\\Users\\t\\.orca\\hooks\\orca-hook.cmd agy", "timeout": 10 }
+    ]
+  }
+}
