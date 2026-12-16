@@ -8,6 +8,7 @@ pub mod agents;
 pub mod api;
 pub mod command_log;
 pub mod git;
+pub mod integrations;
 pub mod registry;
 pub mod session;
 pub mod terminal;
