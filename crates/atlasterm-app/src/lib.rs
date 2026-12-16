@@ -863,6 +863,7 @@ pub fn run() {
             session_toggle_inspector,
             registry_commands::commands_for_pane,
             registry_commands::commands_search,
+            registry_commands::registry_ranked_commands,
             registry_commands::saved_commands_list,
             registry_commands::saved_command_save,
             registry_commands::saved_command_delete,
