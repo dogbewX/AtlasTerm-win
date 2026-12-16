@@ -12,7 +12,7 @@ A native Windows desktop terminal for running many AI coding agents at once, bui
 ## Where Things Go
 - `crates/atlasterm-core/` — **pure Rust, OS/UI-agnostic** domain library: session & layout models, persistence schemas, 17 agent JSON manifests, state detection, resume quoting, `CommandLogParser` (OSC 133/9133/7), SQLite `sessions.db` registry/command log/saved commands, JSON-RPC `APIRouter`, `CLIParser`, themes, and update manifest policy. Everything touching Win32, processes, filesystems, or clocks must be trait-injected so unit tests run headlessly.
 - `crates/atlasterm-win/` — Windows OS implementations of `atlasterm-core` traits: ConPTY, Toolhelp32 + PEB process-tree snapshots, foreground/descendant stop (`Interrupt`/`Terminate`/`Force Kill`), Named Pipe IPC server/client, `%LOCALAPPDATA%\AtlasTerm` paths, and `HKCU\Environment` `PATH` registration.
-- `crates/atlas-cli/` — thin `atlas.exe` CLI binary (`atlasterm-core` + `atlasterm-win` client only; no Tauri/WebView dependencies). Must remain fast-starting (~5 ms) because agent hooks invoke it on every session start.
+- `crates/atlas-cli/` — thin `atlas.exe` CLI binary (`atlasterm-core` + `atlasterm-win` client only; no Tauri/WebView dependencies). Must remain fast-starting (~5 ms) because agent hooks invoke it on every session start. See [docs/agent-skill/ATLASTERM.md](docs/agent-skill/ATLASTERM.md) for agent CLI usage.
 - `crates/atlasterm-app/` — Tauri v2 host: wires `atlasterm-core` + `atlasterm-win` to Tauri commands, binary PTY channels (credit/ACK backpressure), system tray, Windows Toast notifications, and multi-window lifecycle (`Main`, `Sessions`, `Settings`).
 - `ui/` — React 19 + TypeScript + Vite frontend.
 
