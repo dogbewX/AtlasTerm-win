@@ -1,0 +1,17 @@
+worktree C:/Users/a b/repo
+HEAD 1111111111111111111111111111111111111111
+branch refs/heads/main
+
+worktree C:/Users/a b/wt/repo/feat-x
+HEAD 2222222222222222222222222222222222222222
+branch refs/heads/feat/x
+locked
+
+worktree C:/Users/a b/wt/repo/detached
+HEAD 3333333333333333333333333333333333333333
+detached
+prunable gitdir file points to non-existent location
+
+worktree D:/mirrors/bare.git
+bare
+

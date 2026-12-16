@@ -228,9 +228,14 @@ pub fn load_config<F: BootstrapFs + ?Sized>(
 }
 
 /// Parses a config document; `Ok(None)` when it has no `worktree:` section.
+/// Only the top-level `worktree:` block is parsed; every other top-level block is
+/// opaque, so unrelated YAML outside the MiniYAML subset never fails the load.
 pub fn parse_config(text: &str, source: &Path) -> Result<Option<BootstrapConfig>, BootstrapError> {
     let path = display(source);
-    let doc = mini_yaml::parse(text).map_err(|source| BootstrapError::Yaml {
+    let Some(block) = worktree_block(text) else {
+        return Ok(None);
+    };
+    let doc = mini_yaml::parse(&block).map_err(|source| BootstrapError::Yaml {
         path: path.clone(),
         source,
     })?;
@@ -286,6 +291,41 @@ pub fn parse_config(text: &str, source: &Path) -> Result<Option<BootstrapConfig>
         }
     }
     Ok(Some(config))
+}
+
+/// True for a column-0 line whose key is `worktree` (plain or quoted).
+fn is_worktree_key(line: &str) -> bool {
+    ["worktree", "\"worktree\"", "'worktree'"].iter().any(|key| {
+        line.strip_prefix(key)
+            .is_some_and(|rest| rest.trim_start().starts_with(':'))
+    })
+}
+
+/// Lines of every top-level `worktree:` block (a repeated key stays in so the
+/// parser reports it as a duplicate). A block ends at the next column-0 line
+/// that is not blank, a comment or a `- ` list item. `None` without the key.
+fn worktree_block(text: &str) -> Option<String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut out = String::new();
+    let mut inside = false;
+    let mut found = false;
+    for raw in text.lines() {
+        let line = raw.trim_end_matches('\r');
+        let top_level = !line.is_empty()
+            && !line.starts_with([' ', '\t', '#'])
+            && line != "-"
+            && !line.starts_with("- ");
+        if top_level {
+            inside = is_worktree_key(line);
+            found |= inside;
+        }
+        // Blank out lines of other blocks so parser line numbers stay accurate.
+        if inside {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    found.then_some(out)
 }
 
 fn string_list(value: &YamlValue) -> Option<Vec<String>> {
@@ -346,11 +386,14 @@ pub fn plan<F: BootstrapFs + ?Sized>(
                 actions.push(skip(rel, SkipReason::SourceMissing));
                 continue;
             }
-            if let (Some(root), Ok(resolved)) = (&repo_canonical, fs.canonicalize(&src)) {
-                if !is_within(&resolved, root) {
-                    actions.push(skip(rel, SkipReason::EscapesRepo));
-                    continue;
-                }
+            // Fail closed: an unresolvable repo root or source counts as escaping.
+            let contained = match (&repo_canonical, fs.canonicalize(&src)) {
+                (Some(root), Ok(resolved)) => is_within(&resolved, root),
+                _ => false,
+            };
+            if !contained {
+                actions.push(skip(rel, SkipReason::EscapesRepo));
+                continue;
             }
             if fs.exists(&dst) {
                 actions.push(skip(rel, SkipReason::DestinationExists));
