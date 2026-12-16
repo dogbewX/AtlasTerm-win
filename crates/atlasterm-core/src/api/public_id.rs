@@ -88,3 +88,34 @@ impl<'de> Deserialize<'de> for PublicId {
         Self::parse(&s).map_err(serde::de::Error::custom)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_id_round_trips() {
+        for s in ["w1", "w12:t3", "w2:p10"] {
+            let id = PublicId::parse(s).unwrap();
+            assert_eq!(id.to_string(), s);
+            assert_eq!(s.parse::<PublicId>().unwrap(), id);
+        }
+        assert_eq!(PublicId::parse(" w1:t2 ").unwrap(), PublicId::Tab { w: 1, t: 2 });
+        assert_eq!(PublicId::parse("w2:p10").unwrap(), PublicId::Pane { w: 2, p: 10 });
+    }
+
+    #[test]
+    fn public_id_rejects_invalid() {
+        for s in ["", "w", "x1", "w1:q2", "w1:t", "w1:p2:p3", "w1:", "w-1", "1"] {
+            assert!(PublicId::parse(s).is_err(), "{s} should be rejected");
+        }
+    }
+
+    #[test]
+    fn public_id_error_message() {
+        assert_eq!(
+            PublicId::parse("bogus").unwrap_err().to_string(),
+            "Invalid public id format: 'bogus' (expected w<N>, w<N>:t<M>, or w<N>:p<K>)"
+        );
+    }
+}

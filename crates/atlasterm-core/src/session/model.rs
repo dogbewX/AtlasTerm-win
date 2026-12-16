@@ -1457,6 +1457,79 @@ mod tests {
         }
     }
 
+    fn strip_numbers(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(m) => {
+                for k in ["number", "nextWorkspaceNumber", "nextTabNumber", "nextPaneNumber"] {
+                    m.remove(k);
+                }
+                m.values_mut().for_each(strip_numbers);
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(strip_numbers),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn public_id_numberless_session_gets_numbered_on_load() {
+        let mut model = SessionModel::fresh(
+            r"C:\Workspace\AtlasTerm",
+            PaneShellSpec::default(),
+            Arc::new(FakeGitProbe),
+        );
+        model.create_section("Two", None);
+        model.add_tab(None, None, PaneShellSpec::default());
+        let mut v = serde_json::to_value(model.session()).unwrap();
+        strip_numbers(&mut v);
+        let session: Session = serde_json::from_value(v).unwrap();
+        assert!(session.workspaces.iter().all(|w| w.number.is_none()));
+
+        let loaded = SessionModel::from_session(session, Arc::new(FakeGitProbe));
+        let s = loaded.session();
+        assert_eq!(s.next_workspace_number, Some(s.workspaces.len() as u32 + 1));
+        for (i, ws) in s.workspaces.iter().enumerate() {
+            assert_eq!(ws.number, Some(i as u32 + 1));
+            assert_eq!(ws.next_tab_number, Some(ws.tabs.len() as u32 + 1));
+            let mut panes = 0;
+            for (j, tab) in ws.tabs.iter().enumerate() {
+                assert_eq!(tab.number, Some(j as u32 + 1));
+                for p in tab.layout.panes() {
+                    assert!(p.number.is_some());
+                    panes += 1;
+                }
+            }
+            assert_eq!(ws.next_pane_number, Some(panes + 1));
+        }
+        let tab = &s.workspaces[0].tabs[0];
+        assert_eq!(s.public_id_of_tab(&tab.id).as_deref(), Some("w1:t1"));
+        assert_eq!(s.tab_by_public_id("w1:t1").map(|t| t.id.clone()), Some(tab.id.clone()));
+    }
+
+    #[test]
+    fn public_id_not_reused_after_close_and_renumbered_on_move() {
+        let mut model = SessionModel::fresh(
+            r"C:\Workspace\AtlasTerm",
+            PaneShellSpec::default(),
+            Arc::new(FakeGitProbe),
+        );
+        let w1 = model.session().workspaces[0].id.clone();
+        let t2 = model
+            .add_tab(Some(&w1), None, PaneShellSpec::default())
+            .created_id
+            .unwrap();
+        assert_eq!(model.session().public_id_of_tab(&t2).as_deref(), Some("w1:t2"));
+        model.close_tab(&t2);
+        let t3 = model
+            .add_tab(Some(&w1), None, PaneShellSpec::default())
+            .created_id
+            .unwrap();
+        assert_eq!(model.session().public_id_of_tab(&t3).as_deref(), Some("w1:t3"));
+
+        let w2 = model.create_section("Two", None).created_id.unwrap();
+        assert!(model.move_tab(&t3, &w2));
+        assert_eq!(model.session().public_id_of_tab(&t3).as_deref(), Some("w2:t1"));
+    }
+
     #[test]
     fn sections_create_dedupe_move_tab_and_refuse_last_remove() {
         let mut model = SessionModel::fresh(
