@@ -1363,6 +1363,40 @@ body,
   word-break: break-all;
 }
 
+.atlas-integration-offer {
+  width: 460px;
+}
+
+.atlas-integration-offer-body {
+  margin: 0;
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--atlas-ink-muted);
+}
+
+.atlas-integration-offer-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--atlas-space-2);
+}
+
+.atlas-integration-offer-path {
+  padding-left: 20px;
+  font-family: var(--atlas-font-mono);
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--atlas-ink-muted);
+  user-select: text;
+  word-break: break-all;
+}
+
+.atlas-integration-offer-error {
+  padding-left: 20px;
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--atlas-danger);
+}
+
 .atlas-checkbox-row {
   display: flex;
   align-items: center;

@@ -163,7 +163,16 @@ AtlasTerm-win/
 - **Local IPC:** Windows Named Pipe `\\.\pipe\atlasterm-<username>` (configurable via `ATLASTERM_SOCKET`), carrying newline-delimited JSON-RPC + `events.subscribe` streaming.
 - **Agent Hooks on Windows:**
   - Resolve `%USERPROFILE%` (and env overrides `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`).
-  - Invoke `"<path-to-atlas.exe>" pane report-agent-session --agent <kind> --stdin-json` directly (`atlas.exe` silently exits `0` when `ATLASTERM_PANE` is unset).
+  - Targets (`atlasterm-core::integrations`): `claude` (`settings.json`, `hooks.SessionStart`), `codex` (`hooks.json`, `hooks.SessionStart`), `antigravity` (`.gemini\config\hooks.json`, `atlasterm.PreInvocation`), `copilot` (`hooks\atlasterm.json`, `hooks.sessionStart`).
+  - Every hook runs the installed copy `%LOCALAPPDATA%\AtlasTerm\bin\atlas.exe` directly, with no `/bin/sh` syntax. The `cmd.exe`/Git Bash form (used for `command` and Copilot's `bash` key):
+    `"<atlas_path>" pane report-agent-session --agent <kind> --stdin-json --hook-marker atlasterm-integration:<kind>:v1`
+  - Copilot's `powershell` key needs the call operator:
+    `& "<atlas_path>" pane report-agent-session --agent <kind> --stdin-json --hook-marker atlasterm-integration:<kind>:v1`
+  - `--hook-marker` identifies our entry for refresh and uninstall; `atlas.exe` ignores it. In hook mode `atlas.exe` exits `0` silently when `ATLASTERM_PANE` is unset and on any error, and reads at most 64 KB of stdin for 2 s.
+  - Before the first edit of an existing agent config, the installer copies it once to `<file>.atlasterm-bak`; invalid JSON is left unchanged. `uninstall --restore-backup` copies the backup back.
+  - First-launch offer: kinds already offered are kept in the `offered_integrations` array of `%LOCALAPPDATA%\AtlasTerm\config.json` (other keys are preserved). The main window's `Resume agent sessions later` modal lists detected agents without a hook, and can also add `atlas` to the user `PATH`.
+  - On startup the app refreshes an outdated installed `atlas.exe` and rewrites stale hook commands in the background.
+  - CLI (works with the GUI closed): `atlas integration status [--json]`, `atlas integration install <kind>|--detected [--yes] [--json]`, `atlas integration uninstall <kind> [--restore-backup] [--json]`.
 
 ### 4.5 Windows Keyboard Shortcut Map
 Because Windows terminals consume `Ctrl+C`, `Ctrl+W`, `Ctrl+R`, `Ctrl+D`, etc., app chords use `Ctrl+Shift` / `Alt` / `Ctrl+Alt`:

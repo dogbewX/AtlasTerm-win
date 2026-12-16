@@ -2,6 +2,7 @@
 
 pub mod agent_monitor;
 pub mod api_host;
+pub mod integration_commands;
 pub mod pane_host;
 pub mod pty_protocol;
 pub mod registry_commands;
@@ -871,6 +872,7 @@ pub fn run() {
             let handle = app.handle().clone();
             state.monitor.start(handle.clone());
             api_host::start_pipe_server(&state, handle);
+            integration_commands::spawn_startup_refresh();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -942,6 +944,13 @@ pub fn run() {
             registry_commands::registry_forget_session,
             registry_commands::registry_resume_session,
             registry_commands::open_sessions_window,
+            integration_commands::integrations_status,
+            integration_commands::integrations_pending_offer,
+            integration_commands::integrations_install,
+            integration_commands::integrations_uninstall,
+            integration_commands::atlas_path_status,
+            integration_commands::atlas_path_install,
+            integration_commands::integrations_mark_offered,
         ])
         .build(tauri::generate_context!())
         .expect("error while building AtlasTerm");

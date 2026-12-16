@@ -23,6 +23,11 @@ import type {
   StopSignal,
   StopTargets,
 } from "./sessionTypes";
+import type {
+  AtlasPathStatus,
+  IntegrationActionResult,
+  IntegrationStatus,
+} from "./integrationTypes";
 
 function fallbackSessionPayload(): SessionStatePayload {
   const sectionId = "browser-section-1";
@@ -338,5 +343,30 @@ export const sessionClient = {
   openSessionsWindow: (params?: SessionsWindowParams): Promise<void> =>
     isTauriRuntime()
       ? invoke<void>("open_sessions_window", { params: params ?? null })
+      : Promise.resolve(),
+};
+
+export const integrationClient = {
+  status: (): Promise<IntegrationStatus[]> =>
+    isTauriRuntime() ? invoke<IntegrationStatus[]>("integrations_status") : Promise.resolve([]),
+  pendingOffer: (): Promise<IntegrationStatus[]> =>
+    isTauriRuntime()
+      ? invoke<IntegrationStatus[]>("integrations_pending_offer")
+      : Promise.resolve([]),
+  install: (kinds: string[]): Promise<IntegrationActionResult[]> =>
+    isTauriRuntime()
+      ? invoke<IntegrationActionResult[]>("integrations_install", { kinds })
+      : Promise.resolve([]),
+  uninstall: (kind: string, restoreBackup: boolean): Promise<IntegrationActionResult> =>
+    isTauriRuntime()
+      ? invoke<IntegrationActionResult>("integrations_uninstall", { kind, restoreBackup })
+      : Promise.resolve({ kind, ok: true, message: "" }),
+  pathStatus: (): Promise<AtlasPathStatus | null> =>
+    isTauriRuntime() ? invoke<AtlasPathStatus>("atlas_path_status") : Promise.resolve(null),
+  pathInstall: (): Promise<AtlasPathStatus | null> =>
+    isTauriRuntime() ? invoke<AtlasPathStatus>("atlas_path_install") : Promise.resolve(null),
+  markOffered: (kinds: string[]): Promise<void> =>
+    isTauriRuntime()
+      ? invoke<void>("integrations_mark_offered", { kinds })
       : Promise.resolve(),
 };
