@@ -128,6 +128,15 @@ pub fn escape_like(text: &str) -> String {
         .replace('_', "\\_")
 }
 
+/// A trimmed command grouped across all sessions, with its run count and newest run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RankedCommand {
+    pub command: String,
+    pub count: usize,
+    pub last_run: ShellCommandRecord,
+}
+
 /// One row of `shell_commands`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

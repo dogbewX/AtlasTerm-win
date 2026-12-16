@@ -3,10 +3,11 @@
 A native Windows desktop terminal for running many AI coding agents at once, built as a **Rust + Tauri v2 + React/TypeScript + `xterm.js`** workspace. Read `README.md`, `docs/ARCHITECTURE.md`, and `docs/SPEC-MAPPING.md` first.
 
 ## Setup and Checks
-- Rust checks (when `cargo` is installed): `cargo test --workspace` and `cargo clippy --workspace --all-targets` must pass.
+- Unified check script: `pwsh -NoProfile -File scripts/check.ps1` (or `-Quick` for fast typecheck).
+- Rust checks: `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` must pass.
 - Frontend checks: `npm --prefix ui run typecheck`, `npm --prefix ui run test`, and `npm --prefix ui run build` must succeed.
 - Never leave a running GUI process behind from a build, check, or review step — verification is automated tests and builds, not launching the desktop window interactively.
-- Do not modify the sibling macOS repository (`C:\Workspace\AtlasTerm`); treat it as a read-only reference for specs and fixtures.
+- Do not modify the sibling macOS repository (`C:\workspaces\AtlasTerm`); treat it as a read-only reference for specs and fixtures.
 
 ## Where Things Go
 - `crates/atlasterm-core/` — **pure Rust, OS/UI-agnostic** domain library: session & layout models, persistence schemas, 17 agent JSON manifests, state detection, resume quoting, `CommandLogParser` (OSC 133/9133/7), SQLite `sessions.db` registry/command log/saved commands, JSON-RPC `APIRouter`, `CLIParser`, themes, and update manifest policy. Everything touching Win32, processes, filesystems, or clocks must be trait-injected so unit tests run headlessly.

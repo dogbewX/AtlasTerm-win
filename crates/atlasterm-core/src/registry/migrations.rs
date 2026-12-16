@@ -1,9 +1,9 @@
-//! SQLite schema migrations v1..v4 for `sessions.db` (specs 16, 27, 29, 30).
+//! SQLite schema migrations v1..v5 for `sessions.db` (specs 16, 27, 29, 30).
 
 use rusqlite::{params, Connection, Result};
 use std::collections::HashSet;
 
-pub const LATEST_VERSION: i32 = 4;
+pub const LATEST_VERSION: i32 = 5;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE agent_sessions (
@@ -68,6 +68,8 @@ CREATE TABLE saved_commands (
 CREATE INDEX saved_commands_scope_owner_sort ON saved_commands (scope, owner, sort);
 "#;
 
+const MIGRATION_V5: &str = "CREATE INDEX shell_commands_trimmed_command_started ON shell_commands (TRIM(command), started_at DESC);";
+
 /// Configures WAL mode / busy timeout and applies any migrations above `PRAGMA user_version`.
 pub fn run_migrations(conn: &mut Connection, enable_wal: bool) -> Result<()> {
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -87,6 +89,7 @@ pub fn run_migrations(conn: &mut Connection, enable_wal: bool) -> Result<()> {
             2 => tx.execute_batch(MIGRATION_V2)?,
             3 => tx.execute_batch(MIGRATION_V3)?,
             4 => migrate_saved_commands_to_all(&tx)?,
+            5 => tx.execute_batch(MIGRATION_V5)?,
             _ => {}
         }
         tx.pragma_update(None, "user_version", version)?;

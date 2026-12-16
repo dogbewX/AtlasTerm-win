@@ -79,7 +79,7 @@ AtlasTerm-win/
 │   │       ├── session/           # Session, Section/Workspace, Tab, Pane, SplitNode, Grid, Store
 │   │       ├── agents/            # Manifests, AgentDetector, AgentMonitor, Resume, ProcessStop traits
 │   │       ├── command_log/       # OSC 133/9133/7 parser, ANSIStripper, SecretRedactor, SelectionToCommand
-│   │       ├── registry/          # SQLite WAL DB, Migrations v1..v4, Sessions, Commands, SavedCommands
+│   │       ├── registry/          # SQLite WAL DB, Migrations v1..v5, Sessions, Commands, SavedCommands
 │   │       ├── api/               # WireCodec, LineFramer, APIRouter, APIEventHub, CLIParser, Formatter
 │   │       ├── integrations/      # Hook targets (Windows), CLI locator, PATH installer, ShellIntegration
 │   │       ├── git/               # Worktree & branch probe (Windows path-safe)
@@ -156,7 +156,7 @@ AtlasTerm-win/
 ### 4.4 Persistence, Paths & IPC
 - **Data directory:** `%LOCALAPPDATA%\AtlasTerm\`
   - `session.json` + `session-snapshots/` + `session-backups/`
-  - `sessions.db` (SQLite WAL, exact 4-migration schema parity: `agent_sessions`, `shell_commands`, `saved_commands`)
+  - `sessions.db` (SQLite WAL, exact 5-migration schema parity: `agent_sessions`, `shell_commands`, `saved_commands`)
   - `config.json` (replaces macOS `UserDefaults` + bookmarks)
   - `shell-integration/` (generated shims)
   - `bin\atlas.exe` (added to User `PATH` via `HKCU\Environment`)
@@ -201,7 +201,7 @@ Because Windows terminals consume `Ctrl+C`, `Ctrl+W`, `Ctrl+R`, `Ctrl+D`, etc., 
 
 ### Phase 2 — Core Domain Model, Persistence & Shell UI
 - `Session`, Sections/Workspaces, `Tab`, `Pane`, `SplitNode`, 2/3/4 layout grids, `SidebarTree`, Windows-safe `GitProbe`, `SessionStore` (`session.json` + snapshots/backups), `DefaultFolder`.
-- React shell UI: Toolbar, collapsible Sections Sidebar (worktree grouping, inline rename, name-on-create, drag-and-drop), Tab bar, draggable SplitTree, 2/3/4 empty-slot Grids, Windows keymap, Mouse preferences, multiline paste modal.
+- React shell UI: Toolbar, collapsible Sections Sidebar (worktree grouping, press-and-hold (3 s), Enter, or context-menu rename; name-on-create, drag-and-drop), Tab bar, draggable SplitTree, 2/3/4 empty-slot Grids, Windows keymap, Mouse preferences, multiline paste modal.
 - **Done when:** Layout persists across restarts and all ported session/split/grid tests pass.
 
 ### Phase 3 — Agent Detection, Process Engine & Stop Process
@@ -212,9 +212,9 @@ Because Windows terminals consume `Ctrl+C`, `Ctrl+W`, `Ctrl+R`, `Ctrl+D`, etc., 
 - **Done when:** Ported screen fixtures pass and live Claude/Codex/Gemini detection & Stop Process work on Windows.
 
 ### Phase 4 — SQLite Registry, Command Log & Saved Commands
-- SQLite WAL (`rusqlite`), Migrations v1–v4, `SessionRegistry`, `CommandLogStore`, `SavedCommandStore`.
+- SQLite WAL (`rusqlite`), Migrations v1–v5, `SessionRegistry`, `CommandLogStore`, `SavedCommandStore`.
 - PowerShell 5.1 & 7 integration shim (`atlasterm.ps1`) + Git Bash/WSL support; `CommandLogParser`, `ANSIStripper`, `SecretRedactor`, `SelectionToCommand`.
-- Inspector `Commands` tab (`Recent in this session`, `Saved`, searchable `History`), secondary **Sessions window** (`Sessions` + `Commands` tabs + slot pick mode), and Sidebar `Recent` panel.
+- Inspector `Commands` tab (`Saved`, `Recent in this session`, global ranked searchable `History`), secondary **Sessions window** (`Sessions` + `Commands` tabs + slot pick mode), and Sidebar `Recent` panel.
 - **Done when:** End-to-end command logging, saved commands, and session resume work in PowerShell and Git Bash.
 
 ### Phase 5 — Local IPC Server, `atlas.exe` CLI & Agent Hooks

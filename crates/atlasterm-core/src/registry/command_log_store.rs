@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::command_log::{CommandLogEvent, SecretRedactor};
 use crate::registry::types::{
-    escape_like, CommandLogLimits, ShellCommandRecord, ShellCommandWithSession,
+    escape_like, CommandLogLimits, RankedCommand, ShellCommandRecord, ShellCommandWithSession,
 };
 
 enum PendingOp {
@@ -313,44 +313,95 @@ impl CommandLogStore {
         rows.filter_map(Result::ok).collect()
     }
 
+    /// Groups commands from all sessions by trimmed text and ranks them (macOS `rankedUniqueCommands`).
+    ///
+    /// Order: `MIN(count, 10)` descending, then the newest run's `started_at`/`id` descending.
+    /// `matching` keeps groups where any run's command or output contains the text; `count` and
+    /// `last_run` still describe the whole group.
+    pub fn ranked_unique_commands(
+        &self,
+        limit: usize,
+        matching: Option<&str>,
+    ) -> Vec<RankedCommand> {
+        self.flush();
+        let conn = self.conn.lock().expect("sqlite connection poisoned");
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        let mut filter = String::new();
+        if let Some(text) = matching.map(str::trim).filter(|s| !s.is_empty()) {
+            filter = " AND g.key IN (SELECT TRIM(command) FROM shell_commands
+                                     WHERE TRIM(command) LIKE ?1 ESCAPE '\\' OR output LIKE ?1 ESCAPE '\\')"
+                .to_string();
+            values.push(rusqlite::types::Value::Text(format!("%{}%", escape_like(text))));
+        }
+        let limit_idx = values.len() + 1;
+        values.push(rusqlite::types::Value::Integer(limit as i64));
+        let sql = format!(
+            "WITH g AS (
+                 SELECT id, TRIM(command) AS key,
+                        ROW_NUMBER() OVER (PARTITION BY TRIM(command) ORDER BY started_at DESC, id DESC) AS rn,
+                        COUNT(*) OVER (PARTITION BY TRIM(command)) AS cnt
+                 FROM shell_commands
+                 WHERE TRIM(command) != ''
+             )
+             SELECT c.id, c.session_id, c.seq, c.started_at, c.ended_at, c.cwd, c.command,
+                    c.exit_code, c.output, c.output_bytes, c.truncated, g.key, g.cnt
+             FROM g JOIN shell_commands c ON c.id = g.id
+             WHERE g.rn = 1{filter}
+             ORDER BY MIN(g.cnt, 10) DESC, c.started_at DESC, c.id DESC
+             LIMIT ?{limit_idx}"
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(values), |row| {
+            Ok(RankedCommand {
+                last_run: row_to_command(row)?,
+                command: row.get(11)?,
+                count: row.get::<_, i64>(12)?.max(0) as usize,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
     /// Searches across all sessions' commands (command line or captured output), newest first.
     pub fn search(&self, text: &str, limit: usize) -> Vec<ShellCommandWithSession> {
+        self.search_filtered(text, None, limit)
+    }
+
+    /// Like [`search`](Self::search), optionally restricted to one `session_id`.
+    pub fn search_filtered(
+        &self,
+        text: &str,
+        session_id: Option<&str>,
+        limit: usize,
+    ) -> Vec<ShellCommandWithSession> {
         self.flush();
         let conn = self.conn.lock().expect("sqlite connection poisoned");
         let trimmed = text.trim();
-        let (sql, values): (String, Vec<rusqlite::types::Value>) = if trimmed.is_empty() {
-            (
-                "SELECT c.id, c.session_id, c.seq, c.started_at, c.ended_at, c.cwd, c.command,
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        let mut sql = "SELECT c.id, c.session_id, c.seq, c.started_at, c.ended_at, c.cwd, c.command,
                         c.exit_code, c.output, c.output_bytes, c.truncated,
                         s.title, s.agent_kind, s.workspace_name
                  FROM shell_commands c
                  LEFT JOIN agent_sessions s ON s.id = c.session_id
-                 WHERE c.command != ''
-                 ORDER BY c.started_at DESC, c.id DESC
-                 LIMIT ?1"
-                    .to_string(),
-                vec![rusqlite::types::Value::Integer(limit as i64)],
-            )
-        } else {
+                 WHERE c.command != ''"
+            .to_string();
+        if !trimmed.is_empty() {
             let pattern = format!("%{}%", escape_like(trimmed));
-            (
-                "SELECT c.id, c.session_id, c.seq, c.started_at, c.ended_at, c.cwd, c.command,
-                        c.exit_code, c.output, c.output_bytes, c.truncated,
-                        s.title, s.agent_kind, s.workspace_name
-                 FROM shell_commands c
-                 LEFT JOIN agent_sessions s ON s.id = c.session_id
-                 WHERE c.command != ''
-                   AND (c.command LIKE ?1 ESCAPE '\\' OR c.output LIKE ?2 ESCAPE '\\')
-                 ORDER BY c.started_at DESC, c.id DESC
-                 LIMIT ?3"
-                    .to_string(),
-                vec![
-                    rusqlite::types::Value::Text(pattern.clone()),
-                    rusqlite::types::Value::Text(pattern),
-                    rusqlite::types::Value::Integer(limit as i64),
-                ],
-            )
-        };
+            values.push(rusqlite::types::Value::Text(pattern));
+            sql.push_str(" AND (c.command LIKE ?1 ESCAPE '\\' OR c.output LIKE ?1 ESCAPE '\\')");
+        }
+        if let Some(id) = session_id {
+            values.push(rusqlite::types::Value::Text(id.to_string()));
+            sql.push_str(&format!(" AND c.session_id = ?{}", values.len()));
+        }
+        values.push(rusqlite::types::Value::Integer(limit as i64));
+        sql.push_str(&format!(
+            " ORDER BY c.started_at DESC, c.id DESC LIMIT ?{}",
+            values.len()
+        ));
 
         let Ok(mut stmt) = conn.prepare(&sql) else {
             return Vec::new();

@@ -19,7 +19,7 @@ Maps the original macOS [AtlasTerm](https://github.com/dogbewX/AtlasTerm) specif
 | 13 | Detection & restore hardening | Phase 2–3 | Child-tree foreground heuristic (no `tcgetpgrp`), snapshots/backups, OSC 7 CWD |
 | 14 | Native agent resume via integrations | Phase 3–5 | PowerShell/CMD/Bash argument quoting + Windows hook commands |
 | 15 | Appearance (System / Light / Dark) | Phase 1 & 6 | Windows system theme detection + Atlas Dark / Atlas Light CSS & xterm themes |
-| 16 | Session registry (`sessions.db`) | Phase 4 | Identical SQLite WAL schema & v1–v4 migrations via `rusqlite` |
+| 16 | Session registry (`sessions.db`) | Phase 4 | Identical SQLite WAL schema & v1–v5 migrations via `rusqlite` |
 | 17 | Sessions screen & Recent sidebar | Phase 4 | Secondary Tauri `Sessions` window + TanStack Table + slot pick mode |
 | 18 | Hook-reported agent state | Phase 5 | `atlas.exe` hook stdin mode (no `/bin/sh` wrapper required) |
 | 19 | Worktree bootstrap (`.atlasterm.yaml`) | Follow-up | Copy/junction/setup scripts on Windows |
