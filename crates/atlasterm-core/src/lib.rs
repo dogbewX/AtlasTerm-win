@@ -5,6 +5,7 @@
 //! parsing, themes, and update policy.
 
 pub mod agents;
+pub mod api;
 pub mod command_log;
 pub mod git;
 pub mod registry;

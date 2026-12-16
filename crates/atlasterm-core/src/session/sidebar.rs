@@ -96,6 +96,9 @@ mod tests {
             collapsed_in_sidebar: false,
             pinned: true,
             logging_disabled: false,
+            number: None,
+            next_tab_number: None,
+            next_pane_number: None,
         }
     }
 
