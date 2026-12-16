@@ -84,6 +84,7 @@ mod tests {
 
     #[test]
     fn terminates_child_process_without_affecting_parent() {
+        let _serial = crate::lock_child_process_tests();
         // Spawn our own parent shell + child descendant so ProcessStop only
         // targets this test's subtree and never terminates sibling tests' children.
         let parent = Command::new("cmd.exe")

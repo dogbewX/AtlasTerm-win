@@ -514,7 +514,14 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn reads_atlasterm_agent_from_child_peb_environment() {
+        let _serial = crate::lock_child_process_tests();
+        use std::os::windows::process::CommandExt;
+        // Own console + process group so console control events sent by sibling tests
+        // (Interrupt/Terminate) cannot kill this child.
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let child = std::process::Command::new("cmd.exe")
+            .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
             .args(["/d", "/c", "ping -n 30 127.0.0.1 >NUL"])
             .env("ATLASTERM_AGENT", "claude")
             .stdin(std::process::Stdio::null())
