@@ -1,0 +1,25 @@
+.atlas-sb-section-row,
+.atlas-sb-item,
+.atlas-sb-slot-pane {
+  position: relative;
+}
+
+.is-holding::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 0;
+  background: var(--atlas-selection-tint, rgba(120, 160, 255, 0.22));
+  pointer-events: none;
+  border-radius: inherit;
+  animation: atlas-sb-hold-fill 2850ms linear forwards;
+}
+
+@keyframes atlas-sb-hold-fill {
+  from {
+    width: 0;
+  }
+  to {
+    width: 100%;
+  }
+}

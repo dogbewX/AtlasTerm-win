@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import {
   IconBranch,
   IconChevronRight,
@@ -10,6 +10,8 @@ import {
 } from "../design/AtlasIcons";
 import { CollapsibleSection, StatusDot } from "../design/AtlasPrimitives";
 import { useSessionStore } from "../store/sessionStore";
+import { createPressHold, type PressHold } from "./pressHold";
+import "../styles/sidebar-hold.css";
 import {
   collectCells,
   collectPanes,
@@ -24,6 +26,13 @@ import {
   type Workspace,
 } from "../store/sessionTypes";
 
+type RowKind = "section" | "layout" | "session" | "pane";
+interface RowRef {
+  kind: RowKind;
+  id: string;
+}
+const rowKey = (r: RowRef) => `${r.kind}:${r.id}`;
+
 export function Sidebar({ width }: { width?: number }) {
   const session = useSessionStore((s) => s.session);
   const sidebar = useSessionStore((s) => s.sidebar);
@@ -31,6 +40,8 @@ export function Sidebar({ width }: { width?: number }) {
   const focusSection = useSessionStore((s) => s.focusSection);
   const setSectionCollapsed = useSessionStore((s) => s.setSectionCollapsed);
   const renameSection = useSessionStore((s) => s.renameSection);
+  const renameTab = useSessionStore((s) => s.renameTab);
+  const renamePane = useSessionStore((s) => s.renamePane);
   const removeSection = useSessionStore((s) => s.removeSection);
   const selectTab = useSessionStore((s) => s.selectTab);
   const focusPane = useSessionStore((s) => s.focusPane);
@@ -41,8 +52,13 @@ export function Sidebar({ width }: { width?: number }) {
   const resumeSession = useSessionStore((s) => s.resumeSession);
   const openSessionsWindow = useSessionStore((s) => s.openSessionsWindow);
 
-  const [editingSectionId, setEditingSectionId] = useState<string | null>(null);
+  const [editing, setEditing] = useState<RowRef | null>(null);
   const [editingName, setEditingName] = useState("");
+  const [holdingKey, setHoldingKey] = useState<string | null>(null);
+  const [lastClicked, setLastClicked] = useState<RowRef | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; row: RowRef } | null>(null);
+  const holdersRef = useRef(new Map<string, PressHold>());
+  const startRenameRef = useRef<(row: RowRef) => void>(() => {});
   const [dragOverSectionId, setDragOverSectionId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -50,6 +66,20 @@ export function Sidebar({ width }: { width?: number }) {
   useEffect(() => {
     const id = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    if (!menu) return;
+    const close = () => setMenu(null);
+    window.addEventListener("mousedown", close);
+    return () => window.removeEventListener("mousedown", close);
+  }, [menu]);
+
+  useEffect(() => {
+    const holders = holdersRef.current;
+    return () => {
+      for (const h of holders.values()) h.cancel();
+    };
   }, []);
 
   if (!session || !session.sidebarVisible) {
@@ -61,18 +91,112 @@ export function Sidebar({ width }: { width?: number }) {
     sectionById.set(ws.id, ws);
   }
 
-  const startRename = (section: Workspace) => {
-    setEditingSectionId(section.id);
-    setEditingName(section.name);
+  const titleForRow = (row: RowRef): string | null => {
+    for (const ws of session.workspaces) {
+      if (row.kind === "section" && ws.id === row.id) return ws.name;
+      for (const tab of ws.tabs) {
+        if (row.kind === "layout" && tab.id === row.id) return tabDisplayTitle(tab);
+        const panes = collectPanes(tab.layout);
+        if (row.kind === "session" && tab.id === row.id) {
+          const pane = panes[0];
+          return pane ? tab.title?.trim() || paneDisplayTitle(pane) : null;
+        }
+        if (row.kind === "pane") {
+          const pane = panes.find((p) => p.id === row.id);
+          if (pane) return paneDisplayTitle(pane);
+        }
+      }
+    }
+    return null;
   };
 
-  const commitRename = (sectionId: string) => {
+  const startRename = (row: RowRef) => {
+    const title = titleForRow(row);
+    if (title === null) return;
+    setMenu(null);
+    setHoldingKey(null);
+    setEditing(row);
+    setEditingName(title);
+  };
+  startRenameRef.current = startRename;
+
+  const commitRename = () => {
+    const row = editing;
+    if (!row) return;
     const trimmed = editingName.trim();
-    setEditingSectionId(null);
-    if (trimmed) {
-      void renameSection(sectionId, trimmed);
+    setEditing(null);
+    if (row.kind === "section") {
+      if (trimmed) void renameSection(row.id, trimmed);
+    } else if (row.kind === "pane") {
+      void renamePane(row.id, trimmed);
+    } else {
+      void renameTab(row.id, trimmed || null);
     }
   };
+
+  const isEditing = (row: RowRef) => editing !== null && rowKey(editing) === rowKey(row);
+
+  const holderFor = (row: RowRef): PressHold => {
+    const key = rowKey(row);
+    let h = holdersRef.current.get(key);
+    if (!h) {
+      h = createPressHold({
+        onShowProgress: () => setHoldingKey(key),
+        onFire: () => startRenameRef.current(row),
+        onCancel: () => setHoldingKey((k) => (k === key ? null : k)),
+      });
+      holdersRef.current.set(key, h);
+    }
+    return h;
+  };
+
+  /** Pointer/click/context-menu props shared by all renamable rows. */
+  const rowProps = (row: RowRef, onActivate: () => void) => ({
+    onPointerDown: (e: ReactPointerEvent<HTMLElement>) => {
+      if (e.button !== 0 || isEditing(row)) return;
+      if ((e.target as HTMLElement).closest("button, input")) return;
+      holderFor(row).down(e.clientX, e.clientY);
+    },
+    onPointerMove: (e: ReactPointerEvent<HTMLElement>) =>
+      holdersRef.current.get(rowKey(row))?.move(e.clientX, e.clientY),
+    onPointerUp: () => holdersRef.current.get(rowKey(row))?.up(),
+    onPointerLeave: () => holdersRef.current.get(rowKey(row))?.cancel(),
+    onPointerCancel: () => holdersRef.current.get(rowKey(row))?.cancel(),
+    onClick: () => {
+      if (holdersRef.current.get(rowKey(row))?.consumeClick()) return;
+      setLastClicked(row);
+      onActivate();
+    },
+    onContextMenu: (e: React.MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      holdersRef.current.get(rowKey(row))?.cancel();
+      setLastClicked(row);
+      setMenu({ x: e.clientX, y: e.clientY, row });
+    },
+  });
+
+  const holdClass = (row: RowRef) => (holdingKey === rowKey(row) ? " is-holding" : "");
+
+  const renameInput = (autoFocusLabel: string) => (
+    <input
+      type="text"
+      className="atlas-inline-input"
+      value={editingName}
+      aria-label={autoFocusLabel}
+      autoFocus
+      onClick={(e) => e.stopPropagation()}
+      onChange={(e) => setEditingName(e.target.value)}
+      onBlur={commitRename}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          commitRename();
+        } else if (e.key === "Escape") {
+          setEditing(null);
+        }
+      }}
+    />
+  );
 
   const renderSection = (section: Workspace, nested = false) => {
     const isFocusedSection = session.focusedWorkspaceId === section.id;
@@ -83,6 +207,7 @@ export function Sidebar({ width }: { width?: number }) {
     const isDropTarget = dragOverSectionId === section.id;
     const rollup = sectionAgentRollup(section);
     const blockedCount = sectionBlockedCount(section);
+    const sectionRow: RowRef = { kind: "section", id: section.id };
 
     return (
       <div
@@ -111,9 +236,8 @@ export function Sidebar({ width }: { width?: number }) {
         }}
       >
         <div
-          className={`atlas-sb-section-row${isFocusedSection ? " is-focused" : ""}`}
-          onClick={() => void focusSection(section.id)}
-          onDoubleClick={() => startRename(section)}
+          className={`atlas-sb-section-row${isFocusedSection ? " is-focused" : ""}${holdClass(sectionRow)}`}
+          {...rowProps(sectionRow, () => void focusSection(section.id))}
         >
           <button
             type="button"
@@ -135,23 +259,8 @@ export function Sidebar({ width }: { width?: number }) {
             {section.isWorktree ? <IconBranch size={12} /> : <IconFolder size={12} />}
           </span>
 
-          {editingSectionId === section.id ? (
-            <input
-              type="text"
-              className="atlas-inline-input"
-              value={editingName}
-              autoFocus
-              onClick={(e) => e.stopPropagation()}
-              onChange={(e) => setEditingName(e.target.value)}
-              onBlur={() => commitRename(section.id)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  commitRename(section.id);
-                } else if (e.key === "Escape") {
-                  setEditingSectionId(null);
-                }
-              }}
-            />
+          {isEditing(sectionRow) ? (
+            renameInput("Rename section")
           ) : (
             <span className="atlas-sb-section-name" title={section.root}>
               {section.name}
@@ -242,16 +351,18 @@ export function Sidebar({ width }: { width?: number }) {
                     : unread
                       ? "working"
                       : "idle";
+                  const sessionRow: RowRef = { kind: "session", id: tab.id };
                   return (
                     <div
                       key={tab.id}
-                      className={`atlas-sb-item${isSelectedTab ? " is-selected" : ""}`}
-                      draggable
+                      className={`atlas-sb-item${isSelectedTab ? " is-selected" : ""}${holdClass(sessionRow)}`}
+                      draggable={!isEditing(sessionRow)}
                       onDragStart={(e) => {
+                        holdersRef.current.get(rowKey(sessionRow))?.cancel();
                         e.dataTransfer.setData("application/x-atlasterm-tab", tab.id);
                         e.dataTransfer.setData("application/x-atlasterm-pane", pane.id);
                       }}
-                      onClick={() => void focusPane(pane.id)}
+                      {...rowProps(sessionRow, () => void focusPane(pane.id))}
                       title={
                         agent
                           ? `${agent.displayName} (${agent.state}) · ${pane.cwd}`
@@ -259,9 +370,13 @@ export function Sidebar({ width }: { width?: number }) {
                       }
                     >
                       <StatusDot status={dotStatus} />
-                      <span className="atlas-sb-item-title">
-                        {tab.title?.trim() || paneDisplayTitle(pane)}
-                      </span>
+                      {isEditing(sessionRow) ? (
+                        renameInput("Rename session")
+                      ) : (
+                        <span className="atlas-sb-item-title">
+                          {tab.title?.trim() || paneDisplayTitle(pane)}
+                        </span>
+                      )}
                       {agent ? (
                         <span
                           className={`atlas-elapsed is-${agent.state}`}
@@ -278,22 +393,28 @@ export function Sidebar({ width }: { width?: number }) {
                   );
                 }
 
+                const layoutRow: RowRef = { kind: "layout", id: tab.id };
                 return (
                   <div key={tab.id} className="atlas-sb-layout-group">
                     <div
-                      className={`atlas-sb-item${isSelectedTab ? " is-selected" : ""}`}
-                      draggable
+                      className={`atlas-sb-item${isSelectedTab ? " is-selected" : ""}${holdClass(layoutRow)}`}
+                      draggable={!isEditing(layoutRow)}
                       onDragStart={(e) => {
+                        holdersRef.current.get(rowKey(layoutRow))?.cancel();
                         e.dataTransfer.setData("application/x-atlasterm-tab", tab.id);
                       }}
-                      onClick={() => void selectTab(tab.id)}
+                      {...rowProps(layoutRow, () => void selectTab(tab.id))}
                     >
                       <span className="atlas-sb-kind-icon">
                         <IconLayout4Grid size={12} />
                       </span>
-                      <span className="atlas-sb-item-title">
-                        {tabDisplayTitle(tab)}
-                      </span>
+                      {isEditing(layoutRow) ? (
+                        renameInput("Rename layout")
+                      ) : (
+                        <span className="atlas-sb-item-title">
+                          {tabDisplayTitle(tab)}
+                        </span>
+                      )}
                     </div>
                     <div className="atlas-sb-slot-list">
                       {cells.map((cell, idx) =>
@@ -308,8 +429,11 @@ export function Sidebar({ width }: { width?: number }) {
                               isSelectedTab && tab.focusedPaneId === cell.pane.id
                                 ? " is-focused"
                                 : ""
-                            }`}
-                            onClick={() => void focusPane(cell.pane.id)}
+                            }${holdClass({ kind: "pane", id: cell.pane.id })}`}
+                            {...rowProps(
+                              { kind: "pane", id: cell.pane.id },
+                              () => void focusPane(cell.pane.id),
+                            )}
                             title={
                               cell.pane.agent
                                 ? `${cell.pane.agent.displayName} (${cell.pane.agent.state}) · slot ${idx + 1}`
@@ -325,9 +449,13 @@ export function Sidebar({ width }: { width?: number }) {
                                     : "idle"
                               }
                             />
-                            <span className="atlas-sb-item-title">
-                              {paneDisplayTitle(cell.pane)}
-                            </span>
+                            {isEditing({ kind: "pane", id: cell.pane.id }) ? (
+                              renameInput("Rename pane")
+                            ) : (
+                              <span className="atlas-sb-item-title">
+                                {paneDisplayTitle(cell.pane)}
+                              </span>
+                            )}
                             {cell.pane.agent && (
                               <span
                                 className={`atlas-elapsed is-${cell.pane.agent.state}`}
@@ -350,7 +478,26 @@ export function Sidebar({ width }: { width?: number }) {
   };
 
   return (
-    <aside className="atlas-sidebar" style={width ? { width } : undefined}>
+    <aside
+      className="atlas-sidebar"
+      style={width ? { width } : undefined}
+      tabIndex={-1}
+      onKeyDown={(e) => {
+        if (e.key !== "Enter" || editing) return;
+        const t = e.target as HTMLElement;
+        if (t.closest("input, textarea")) return;
+        const fallbackId = session.focusedWorkspaceId;
+        const row: RowRef | null =
+          lastClicked && titleForRow(lastClicked) !== null
+            ? lastClicked
+            : fallbackId
+              ? { kind: "section", id: fallbackId }
+              : null;
+        if (!row) return;
+        e.preventDefault();
+        startRename(row);
+      }}
+    >
       <div className="atlas-sb-scroll">
         <CollapsibleSection
           title="SECTIONS"
@@ -430,6 +577,21 @@ export function Sidebar({ width }: { width?: number }) {
           </div>
         )}
       </div>
+      {menu && (
+        <div
+          className="atlas-context-menu"
+          style={{ position: "fixed", left: menu.x, top: menu.y }}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="atlas-menu-item"
+            onClick={() => startRename(menu.row)}
+          >
+            Rename…
+          </button>
+        </div>
+      )}
     </aside>
   );
 }
