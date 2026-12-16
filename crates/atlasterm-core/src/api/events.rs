@@ -88,3 +88,50 @@ impl ApiEventHub {
         self.lock().get(&conn_id).is_none_or(|s| s.closed)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn ev(name: &str) -> ApiEvent {
+        ApiEvent::new(name, json!({}))
+    }
+
+    #[test]
+    fn events_lost_after_1000_undrained() {
+        let hub = ApiEventHub::new();
+        hub.subscribe(1, vec![]);
+        for i in 0..=MAX_QUEUE_CAPACITY {
+            hub.publish(ApiEvent::new("tab.created", json!({"i": i})));
+        }
+        assert!(hub.is_closed(1));
+        // Later publishes are dropped.
+        hub.publish(ev("tab.created"));
+        let drained = hub.drain(1);
+        assert_eq!(drained.len(), MAX_QUEUE_CAPACITY + 1);
+        assert!(drained[..MAX_QUEUE_CAPACITY]
+            .iter()
+            .all(|e| e.event == "tab.created"));
+        assert_eq!(drained[MAX_QUEUE_CAPACITY].event, "events_lost");
+    }
+
+    #[test]
+    fn events_lost_filters_exact_prefix_and_all() {
+        let hub = ApiEventHub::new();
+        hub.subscribe(1, vec!["tab.*".into()]);
+        hub.subscribe(2, vec!["pane.focused".into()]);
+        hub.subscribe(3, vec![]);
+        for n in ["tab.created", "tab.moved", "pane.focused", "pane.created", "tabs.x"] {
+            hub.publish(ev(n));
+        }
+        let names = |id| hub.drain(id).into_iter().map(|e| e.event).collect::<Vec<_>>();
+        assert_eq!(names(1), vec!["tab.created", "tab.moved"]);
+        assert_eq!(names(2), vec!["pane.focused"]);
+        assert_eq!(names(3).len(), 5);
+        assert!(!hub.is_closed(1));
+        hub.unsubscribe(1);
+        assert!(hub.is_closed(1));
+    }
+}

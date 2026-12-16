@@ -140,6 +140,8 @@ pub enum WireMessage {
 #[derive(Debug, Default)]
 pub struct LineFramer {
     buf: Vec<u8>,
+    /// True while skipping the remainder of an over-limit line.
+    discarding: bool,
 }
 
 impl LineFramer {
@@ -147,13 +149,19 @@ impl LineFramer {
         Self::default()
     }
 
-    /// Feeds a chunk and returns every complete line (without terminator).
-    /// Empty lines are skipped and a trailing `\r` is stripped. A line over
-    /// [`MAX_LINE_BYTES`] yields `invalid_params` and is discarded.
-    pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<String>, ApiError> {
-        let mut lines = Vec::new();
+    /// Feeds a chunk and returns one result per complete line (without
+    /// terminator). Empty lines are skipped and a trailing `\r` is stripped.
+    /// A line over [`MAX_LINE_BYTES`] yields one `invalid_params` error and
+    /// its remaining bytes are skipped up to the next `\n`. A non-UTF-8 line
+    /// yields `invalid_params`; other lines in the chunk are unaffected.
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<Result<String, ApiError>> {
+        let mut out = Vec::new();
         for &b in chunk {
             if b == b'\n' {
+                if std::mem::take(&mut self.discarding) {
+                    self.buf.clear();
+                    continue;
+                }
                 let mut line = std::mem::take(&mut self.buf);
                 if line.last() == Some(&b'\r') {
                     line.pop();
@@ -161,18 +169,20 @@ impl LineFramer {
                 if line.is_empty() {
                     continue;
                 }
-                let s = String::from_utf8(line)
-                    .map_err(|_| ApiError::invalid_params("line is not valid UTF-8"))?;
-                lines.push(s);
-            } else {
+                out.push(
+                    String::from_utf8(line)
+                        .map_err(|_| ApiError::invalid_params("line is not valid UTF-8")),
+                );
+            } else if !self.discarding {
                 self.buf.push(b);
                 if self.buf.len() > MAX_LINE_BYTES {
                     self.buf.clear();
-                    return Err(ApiError::invalid_params("line exceeds 1 MiB limit"));
+                    self.discarding = true;
+                    out.push(Err(ApiError::invalid_params("line exceeds 1 MiB limit")));
                 }
             }
         }
-        Ok(lines)
+        out
     }
 }
 
@@ -205,6 +215,121 @@ impl WireCodec {
             serde_json::from_value(v)
                 .map(WireMessage::Response)
                 .map_err(bad)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok(v: Vec<Result<String, ApiError>>) -> Vec<String> {
+        v.into_iter().map(|r| r.unwrap()).collect()
+    }
+
+    #[test]
+    fn line_framer_split_and_joined_chunks() {
+        let mut f = LineFramer::new();
+        assert!(f.push(b"{\"a\":").is_empty());
+        assert_eq!(
+            ok(f.push(b"1}\n{\"b\":2}\n{\"c")),
+            vec!["{\"a\":1}", "{\"b\":2}"]
+        );
+        assert_eq!(ok(f.push(b"\":3}\n")), vec!["{\"c\":3}"]);
+    }
+
+    #[test]
+    fn line_framer_crlf_and_empty_lines() {
+        let mut f = LineFramer::new();
+        assert_eq!(ok(f.push(b"one\r\n\r\n\ntwo\n")), vec!["one", "two"]);
+    }
+
+    #[test]
+    fn line_framer_over_limit_reports_once_and_resyncs() {
+        let mut f = LineFramer::new();
+        let mut chunk = b"before\n".to_vec();
+        chunk.extend(std::iter::repeat_n(b'x', MAX_LINE_BYTES + 10));
+        let r = f.push(&chunk);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].as_ref().unwrap(), "before");
+        assert_eq!(r[1].as_ref().unwrap_err().code, ApiErrorCode::InvalidParams);
+        // The rest of the oversized line is dropped; the next line is clean.
+        assert_eq!(ok(f.push(b"yyyy\nafter\n")), vec!["after"]);
+    }
+
+    #[test]
+    fn line_framer_invalid_utf8_keeps_other_lines() {
+        let mut f = LineFramer::new();
+        let r = f.push(b"a\n\xff\xfe\nb\n");
+        assert_eq!(r.len(), 3);
+        assert_eq!(r[0].as_ref().unwrap(), "a");
+        assert_eq!(r[1].as_ref().unwrap_err().code, ApiErrorCode::InvalidParams);
+        assert_eq!(r[2].as_ref().unwrap(), "b");
+    }
+
+    #[test]
+    fn wire_codec_request_ids_and_default_params() {
+        let r = WireCodec::decode_request(r#"{"id":"abc","method":"m"}"#).unwrap();
+        assert_eq!(r.id, RequestId::Str("abc".into()));
+        assert_eq!(r.params, json!({}));
+        let r = WireCodec::decode_request(r#"{"id":7,"method":"m","params":{"x":1}}"#).unwrap();
+        assert_eq!(r.id, RequestId::Int(7));
+        assert_eq!(r.params, json!({"x":1}));
+    }
+
+    #[test]
+    fn wire_codec_unparsable_line_is_invalid_params_with_null_id() {
+        let resp = WireCodec::decode_request("not json").unwrap_err();
+        assert_eq!(resp.id, None);
+        assert!(!resp.ok);
+        assert_eq!(resp.error.unwrap().code, ApiErrorCode::InvalidParams);
+    }
+
+    #[test]
+    fn wire_codec_encodes_success_failure_and_event() {
+        let ok = WireCodec::encode_line(&ApiResponse::success(RequestId::Int(1), json!({"v":1})));
+        assert_eq!(ok, "{\"id\":1,\"ok\":true,\"result\":{\"v\":1}}\n");
+        let fail = WireCodec::encode_line(&ApiResponse::failure(
+            Some(RequestId::Str("a".into())),
+            ApiError::not_found("nope"),
+        ));
+        let v: Value = serde_json::from_str(fail.trim()).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"]["code"], "not_found");
+        assert!(v.get("result").is_none());
+        let ev = WireCodec::encode_line(&ApiEvent::new("tab.created", json!({"tab":"w1:t1"})));
+        let v: Value = serde_json::from_str(ev.trim()).unwrap();
+        assert!(v.get("id").is_none());
+        assert_eq!(v["event"], "tab.created");
+        assert!(ev.ends_with('\n'));
+    }
+
+    #[test]
+    fn wire_codec_decodes_responses_and_events() {
+        match WireCodec::decode_response_or_event(r#"{"event":"x","data":{"a":1}}"#).unwrap() {
+            WireMessage::Event(e) => assert_eq!(e.event, "x"),
+            other => panic!("expected event, got {other:?}"),
+        }
+        match WireCodec::decode_response_or_event(r#"{"id":2,"ok":true,"result":{}}"#).unwrap() {
+            WireMessage::Response(r) => assert_eq!(r.id, Some(RequestId::Int(2))),
+            other => panic!("expected response, got {other:?}"),
+        }
+        assert!(WireCodec::decode_response_or_event("garbage").is_err());
+    }
+
+    #[test]
+    fn wire_codec_error_codes_serialize_exactly() {
+        let all = [
+            (ApiErrorCode::NotFound, "not_found"),
+            (ApiErrorCode::InvalidParams, "invalid_params"),
+            (ApiErrorCode::Unsupported, "unsupported"),
+            (ApiErrorCode::Conflict, "conflict"),
+            (ApiErrorCode::AgentBlocked, "agent_blocked"),
+            (ApiErrorCode::Timeout, "timeout"),
+        ];
+        for (code, name) in all {
+            assert_eq!(serde_json::to_value(code).unwrap(), json!(name));
+            assert_eq!(code.as_str(), name);
         }
     }
 }

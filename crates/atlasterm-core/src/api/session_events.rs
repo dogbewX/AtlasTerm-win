@@ -191,15 +191,10 @@ pub fn diff_session_events(old: &Session, new: &Session) -> Vec<ApiEvent> {
         let Some(op) = old_panes.get(p.id.as_str()) else {
             continue;
         };
-        let (Some(a), name) = (
-            p.agent.as_ref(),
-            match (&op.agent, &p.agent) {
-                (None, Some(_)) => "pane.agent_detected",
-                (Some(x), Some(y)) if x.state != y.state => "pane.agent_status_changed",
-                _ => continue,
-            },
-        ) else {
-            continue;
+        let (a, name) = match (&op.agent, &p.agent) {
+            (None, Some(a)) => (a, "pane.agent_detected"),
+            (Some(x), Some(y)) if x.state != y.state => (y, "pane.agent_status_changed"),
+            _ => continue,
         };
         let state = serde_json::to_value(a.state).unwrap_or(Value::Null);
         push(
@@ -209,4 +204,67 @@ pub fn diff_session_events(old: &Session, new: &Session) -> Vec<ApiEvent> {
         );
     }
     ev
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::git::{GitProbe, GitWorktreeInfo};
+    use crate::session::{PaneShellSpec, SessionModel};
+
+    struct FakeGitProbe;
+    impl GitProbe for FakeGitProbe {
+        fn probe(&self, folder: &str) -> GitWorktreeInfo {
+            GitWorktreeInfo {
+                repo_root: Some(folder.to_string()),
+                is_worktree: false,
+                branch: Some("main".to_string()),
+            }
+        }
+    }
+
+    #[test]
+    fn move_tab_renumbers() {
+        let mut model = SessionModel::fresh(
+            r"C:\Workspace\AtlasTerm",
+            PaneShellSpec::default(),
+            Arc::new(FakeGitProbe),
+        );
+        let w1 = model.session().workspaces[0].id.clone();
+        let tab = model
+            .add_tab(Some(&w1), None, PaneShellSpec::default())
+            .created_id
+            .unwrap();
+        let w2 = model.create_section("Two", None).created_id.unwrap();
+
+        let old = model.snapshot();
+        assert_eq!(old.public_id_of_tab(&tab).as_deref(), Some("w1:t2"));
+        assert!(model.move_tab(&tab, &w2));
+        let new = model.snapshot();
+        assert_eq!(new.public_id_of_tab(&tab).as_deref(), Some("w2:t1"));
+
+        let events = diff_session_events(&old, &new);
+        let moved = events
+            .iter()
+            .find(|e| e.event == "tab.moved")
+            .expect("tab.moved emitted");
+        let ids = |k: &str| -> Vec<String> {
+            moved.data[k]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect()
+        };
+        let (old_ids, new_ids) = (ids("old_ids"), ids("new_ids"));
+        assert_eq!(old_ids.len(), new_ids.len());
+        assert_eq!(old_ids[0], "w1:t2");
+        assert_eq!(new_ids[0], "w2:t1");
+        assert!(old_ids[1..].iter().all(|i| i.starts_with("w1:p")));
+        assert!(new_ids[1..].iter().all(|i| i.starts_with("w2:p")));
+        assert_eq!(moved.data["from"], "w1");
+        assert_eq!(moved.data["to"], "w2");
+    }
 }

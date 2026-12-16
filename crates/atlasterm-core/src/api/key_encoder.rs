@@ -51,3 +51,50 @@ pub fn encode_key(chord: &str) -> Result<Vec<u8>, ApiError> {
         chord.trim()
     )))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::wire::ApiErrorCode;
+
+    #[test]
+    fn key_encoder_named_keys() {
+        let cases: &[(&str, &[u8])] = &[
+            ("enter", b"\r"),
+            ("esc", b"\x1b"),
+            ("tab", b"\t"),
+            ("shift+tab", b"\x1b[Z"),
+            ("backspace", b"\x7f"),
+            ("delete", b"\x1b[3~"),
+            ("up", b"\x1b[A"),
+            ("down", b"\x1b[B"),
+            ("right", b"\x1b[C"),
+            ("left", b"\x1b[D"),
+            ("home", b"\x1b[H"),
+            ("end", b"\x1b[F"),
+            ("pageup", b"\x1b[5~"),
+            ("pagedown", b"\x1b[6~"),
+        ];
+        for (k, v) in cases {
+            assert_eq!(encode_key(k).unwrap(), *v, "{k}");
+        }
+    }
+
+    #[test]
+    fn key_encoder_ctrl_and_alt() {
+        for (i, c) in ('a'..='z').enumerate() {
+            assert_eq!(encode_key(&format!("ctrl+{c}")).unwrap(), vec![i as u8 + 1]);
+        }
+        assert_eq!(encode_key("Ctrl+C").unwrap(), vec![0x03]);
+        assert_eq!(encode_key("alt+x").unwrap(), b"\x1bx");
+        assert_eq!(encode_key("alt+enter").unwrap(), b"\x1b\r");
+    }
+
+    #[test]
+    fn key_encoder_unknown_is_invalid_params() {
+        for k in ["", "ctrl+1", "hyper+x", "alt+nope"] {
+            let e = encode_key(k).unwrap_err();
+            assert_eq!(e.code, ApiErrorCode::InvalidParams, "{k}");
+        }
+    }
+}
