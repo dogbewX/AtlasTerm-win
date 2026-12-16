@@ -57,7 +57,7 @@ impl ConfigStore {
     /// replaced by defaults. The result is always normalized.
     pub fn load(&self) -> AppConfig {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.read_from_disk()
+        self.read_from_disk().unwrap_or_default()
     }
 
     /// Re-reads the file, applies `f`, normalizes and atomically saves. Returns the saved config.
@@ -158,30 +158,33 @@ impl ConfigStore {
         f: impl FnOnce(&mut AppConfig) -> Result<(), E>,
     ) -> Result<AppConfig, E> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut cfg = self.read_from_disk();
+        let mut cfg = self.read_from_disk()?;
         f(&mut cfg)?;
         let cfg = cfg.normalized();
         self.write(&cfg)?;
         Ok(cfg)
     }
 
-    fn read_from_disk(&self) -> AppConfig {
+    /// Only a missing file maps to defaults; any other read error (sharing violation, access
+    /// denied, path is a directory) is returned so writers never overwrite a file they could not read.
+    fn read_from_disk(&self) -> io::Result<AppConfig> {
         let raw = match fs::read(&self.file_path) {
             Ok(raw) => raw,
-            Err(_) => return AppConfig::default(),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(AppConfig::default()),
+            Err(err) => return Err(err),
         };
         let text = String::from_utf8_lossy(&raw);
         let text = text.trim_start_matches('\u{feff}');
         if text.trim().is_empty() {
-            return AppConfig::default();
+            return Ok(AppConfig::default());
         }
-        match serde_json::from_str::<Value>(text) {
+        Ok(match serde_json::from_str::<Value>(text) {
             Ok(Value::Object(obj)) => AppConfig::from_object(&obj).normalized(),
             _ => {
                 let _ = self.backup_corrupt();
                 AppConfig::default()
             }
-        }
+        })
     }
 
     fn write(&self, cfg: &AppConfig) -> io::Result<()> {
@@ -249,6 +252,24 @@ mod tests {
 
     fn patch(json: &str) -> Map<String, Value> {
         serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn unreadable_file_fails_update_without_writing() {
+        let (dir, store) = temp_store("unreadable");
+        fs::create_dir_all(store.path()).unwrap();
+        assert_eq!(store.load(), AppConfig::default());
+        assert!(store.update(|cfg| cfg.eula_accepted_version = 1).is_err());
+        assert!(store
+            .set_launch_override("claude", Some("claude --x"))
+            .is_err());
+        assert!(matches!(
+            store.apply_patch(&patch(r#"{"font_size": 14}"#)),
+            Err(ConfigPatchError::Io(_))
+        ));
+        assert!(store.path().is_dir());
+        assert!(!store.path().with_extension("json.tmp").exists());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
