@@ -123,7 +123,7 @@ export function App() {
           useSessionStore.getState().setIntegrationOffer(offer);
         }
       })
-      .catch(() => undefined);
+      .catch((error: unknown) => console.warn("integrations: pending offer failed", error));
     return () => {
       cancelled = true;
     };

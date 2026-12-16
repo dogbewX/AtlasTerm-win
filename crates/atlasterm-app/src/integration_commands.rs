@@ -182,3 +182,75 @@ pub fn spawn_startup_refresh() {
         warn!(%error, "could not start integration refresh thread");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::io;
+
+    use atlasterm_core::integrations::MemoryFileSystem;
+    use atlasterm_win::path_install::{PathValueKind, UserEnvironment};
+
+    use super::*;
+
+    const BIN: &str = r"C:\Users\me\AppData\Local\AtlasTerm\bin";
+    const BUNDLED: &str = r"C:\Program Files\AtlasTerm\atlas.exe";
+
+    struct NoEnv;
+
+    impl UserEnvironment for NoEnv {
+        fn read_user_path(&self) -> io::Result<Option<(String, PathValueKind)>> {
+            Ok(None)
+        }
+        fn write_user_path(&self, _value: &str) -> io::Result<()> {
+            Ok(())
+        }
+        fn broadcast_environment_change(&self) {}
+    }
+
+    fn setup(bundled: bool) -> (Arc<MemoryFileSystem>, AtlasPathInstaller, IntegrationInstaller) {
+        let fs = Arc::new(MemoryFileSystem::new());
+        if bundled {
+            fs.insert(BUNDLED, b"atlas-cli".to_vec());
+        }
+        let path = AtlasPathInstaller::new(
+            Box::new(NoEnv),
+            fs.clone(),
+            BIN,
+            Some(PathBuf::from(BUNDLED)),
+        );
+        let env = HashMap::from([("USERPROFILE".to_string(), r"C:\Users\me".to_string())]);
+        let installer = IntegrationInstaller::new(fs.clone(), env, path.installed_atlas_path());
+        (fs, path, installer)
+    }
+
+    fn kinds(list: &[&str]) -> Vec<String> {
+        list.iter().map(|kind| kind.to_string()).collect()
+    }
+
+    #[test]
+    fn install_kinds_fails_every_kind_without_touching_configs_when_binary_missing() {
+        let (fs, path, installer) = setup(false);
+        let results = install_kinds(&path, &installer, &kinds(&["claude", "codex"]));
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].kind, "claude");
+        assert_eq!(results[1].kind, "codex");
+        for result in &results {
+            assert!(!result.ok);
+            assert!(result.message.starts_with("could not install atlas.exe"));
+        }
+        assert!(fs.paths().is_empty());
+    }
+
+    #[test]
+    fn install_kinds_installs_binary_then_reports_each_kind_in_request_order() {
+        let (fs, path, installer) = setup(true);
+        let results = install_kinds(&path, &installer, &kinds(&["codex", "nope", "claude"]));
+        let order: Vec<_> = results.iter().map(|r| r.kind.as_str()).collect();
+        assert_eq!(order, ["codex", "nope", "claude"]);
+        assert!(results[0].ok);
+        assert!(!results[1].ok);
+        assert!(results[2].ok);
+        assert!(fs.get(path.installed_atlas_path()).is_some());
+    }
+}

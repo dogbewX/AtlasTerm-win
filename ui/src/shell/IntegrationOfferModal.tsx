@@ -48,7 +48,7 @@ export function IntegrationOfferModal() {
   const offeredKinds = offer.map((status) => status.kind);
   const rows = offerRows(offer, manifests);
 
-  const markOffered = () => integrationClient.markOffered(offeredKinds).catch(() => undefined);
+  const markOffered = () => integrationClient.markOffered(offeredKinds).catch((error: unknown) => console.warn("integrations: mark offered failed", error));
 
   const dismiss = () => {
     if (installing) {
