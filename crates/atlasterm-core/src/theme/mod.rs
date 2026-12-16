@@ -2,9 +2,14 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub mod custom;
+
+pub use custom::{load_custom_themes, CustomTheme, RESERVED_THEME_IDS};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AppearanceMode {
+    #[default]
     System,
     Light,
     Dark,
@@ -168,6 +173,11 @@ impl StatusPalette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appearance_mode_defaults_to_system() {
+        assert_eq!(AppearanceMode::default(), AppearanceMode::System);
+    }
 
     #[test]
     fn hex_parsing_and_formatting_round_trip() {
