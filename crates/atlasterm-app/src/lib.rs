@@ -1,6 +1,7 @@
 //! Tauri v2 desktop backend for AtlasTerm-Win.
 
 pub mod agent_monitor;
+pub mod api_host;
 pub mod pane_host;
 pub mod pty_protocol;
 pub mod registry_commands;
@@ -11,12 +12,14 @@ use atlasterm_core::agents::{
     build_launch_command, AgentExplanation, AgentManifest, ShellQuotingStyle, StopResult,
     StopSignal, StopTargets,
 };
+use atlasterm_core::api::{ApiEventHub, ApiRouter};
 use atlasterm_core::command_log::{CommandLogEvent, MaterializedShims, ShellIntegration};
 use atlasterm_core::registry::{
     unix_now_secs, CommandLogLimits, SessionEndReason, SessionRegistry, SessionWorkspaceInfo,
 };
 use atlasterm_core::session::{Axis, Direction, GridOrientation, MutationOutcome};
 use atlasterm_core::terminal::{PaneSize, ShellKind, ShellProfile};
+use atlasterm_win::pipe_server::PipeServerHandle;
 use pane_host::{
     CommandLogSink, FrameSink, PaneExitSink, PaneRegistry, PaneSpawnRequest, PaneSpawnResponse,
 };
@@ -33,6 +36,9 @@ pub struct AppState {
     pub sessions: Arc<SessionManager>,
     pub registry: Arc<SessionRegistry>,
     pub monitor: Arc<AgentMonitorService>,
+    pub event_hub: Arc<ApiEventHub>,
+    pub api_router: Mutex<Option<Arc<ApiRouter>>>,
+    pub pipe_server: Mutex<Option<PipeServerHandle>>,
     pub shims: Option<MaterializedShims>,
     pub pending_shell_resumes: Arc<Mutex<HashMap<String, String>>>,
     pub input_buffers: Arc<Mutex<HashMap<String, String>>>,
@@ -63,7 +69,8 @@ impl Default for AppState {
             }
         };
         let panes = Arc::new(PaneRegistry::new());
-        let sessions = Arc::new(SessionManager::load_default());
+        let event_hub = Arc::new(ApiEventHub::new());
+        let sessions = Arc::new(SessionManager::load_default().with_event_hub(Arc::clone(&event_hub)));
         let monitor = Arc::new(AgentMonitorService::new(
             Arc::clone(&panes),
             Arc::clone(&sessions),
@@ -74,6 +81,9 @@ impl Default for AppState {
             sessions,
             registry,
             monitor,
+            event_hub,
+            api_router: Mutex::new(None),
+            pipe_server: Mutex::new(None),
             shims,
             pending_shell_resumes: Arc::new(Mutex::new(HashMap::new())),
             input_buffers: Arc::new(Mutex::new(HashMap::new())),
@@ -94,16 +104,73 @@ pub struct AppBootstrapInfo {
     pub available_shells: Vec<ShellProfile>,
 }
 
-fn close_removed_panes(state: &AppState, payload: &SessionStatePayload) {
-    for pane_id in &payload.closed_pane_ids {
-        state.panes.close(pane_id);
-        state.monitor.forget_pane(pane_id, None);
-        state
-            .input_buffers
+pub(crate) fn close_removed_pane_ids(
+    panes: &PaneRegistry,
+    monitor: &AgentMonitorService,
+    input_buffers: &Mutex<HashMap<String, String>>,
+    closed_pane_ids: &[String],
+) {
+    for pane_id in closed_pane_ids {
+        panes.close(pane_id);
+        monitor.forget_pane(pane_id, None);
+        input_buffers
             .lock()
             .expect("input_buffers poisoned")
             .remove(pane_id);
     }
+}
+
+fn close_removed_panes(state: &AppState, payload: &SessionStatePayload) {
+    close_removed_pane_ids(
+        &state.panes,
+        &state.monitor,
+        &state.input_buffers,
+        &payload.closed_pane_ids,
+    );
+}
+
+pub(crate) fn write_pane_input(
+    panes: &PaneRegistry,
+    registry: &SessionRegistry,
+    input_buffers: &Mutex<HashMap<String, String>>,
+    pane_id: &str,
+    data: &str,
+) -> Result<(), String> {
+    let host = panes.get(pane_id).map_err(|err| err.to_string())?;
+    host.write(data.as_bytes()).map_err(|err| err.to_string())?;
+
+    // Observe typed lines for open agent sessions so the first prompt becomes the session title.
+    if registry.agent_session_for_pane(pane_id).is_some() {
+        let mut completed_lines = Vec::new();
+        {
+            let mut buffers = input_buffers.lock().expect("input_buffers poisoned");
+            let buf = buffers.entry(pane_id.to_string()).or_default();
+            for ch in data.chars() {
+                match ch {
+                    '\r' | '\n' => {
+                        if !buf.is_empty() {
+                            completed_lines.push(std::mem::take(buf));
+                        }
+                    }
+                    '\x08' | '\x7f' => {
+                        buf.pop();
+                    }
+                    '\x03' | '\x15' => {
+                        buf.clear();
+                    }
+                    c if !c.is_control() && buf.len() < 512 => {
+                        buf.push(c);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for line in completed_lines {
+            registry.input_observed(pane_id, &line);
+        }
+    }
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -153,6 +220,25 @@ async fn pane_spawn(
     mut request: PaneSpawnRequest,
     on_event: Channel<InvokeResponseBody>,
 ) -> Result<PaneSpawnResponse, String> {
+    let pane_id_opt = request
+        .pane_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref pane_id) = pane_id_opt {
+        for (key, value) in api_host::pane_spawn_env(&state.sessions, pane_id) {
+            request.env.insert(key, value);
+        }
+    } else {
+        let pipe_path = atlasterm_win::default_pipe_path();
+        if !pipe_path.trim().is_empty() {
+            request
+                .env
+                .insert("ATLASTERM_SOCKET".to_string(), pipe_path);
+        }
+    }
+
     let resolved_shell = request
         .shell
         .clone()
@@ -286,41 +372,13 @@ async fn pane_spawn(
 
 #[tauri::command]
 fn pane_write(state: State<'_, AppState>, pane_id: String, data: String) -> Result<(), String> {
-    let host = state.panes.get(&pane_id).map_err(|err| err.to_string())?;
-    host.write(data.as_bytes()).map_err(|err| err.to_string())?;
-
-    // Observe typed lines for open agent sessions so the first prompt becomes the session title.
-    if state.registry.agent_session_for_pane(&pane_id).is_some() {
-        let mut completed_lines = Vec::new();
-        {
-            let mut buffers = state.input_buffers.lock().expect("input_buffers poisoned");
-            let buf = buffers.entry(pane_id.clone()).or_default();
-            for ch in data.chars() {
-                match ch {
-                    '\r' | '\n' => {
-                        if !buf.is_empty() {
-                            completed_lines.push(std::mem::take(buf));
-                        }
-                    }
-                    '\x08' | '\x7f' => {
-                        buf.pop();
-                    }
-                    '\x03' | '\x15' => {
-                        buf.clear();
-                    }
-                    c if !c.is_control() && buf.len() < 512 => {
-                        buf.push(c);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        for line in completed_lines {
-            state.registry.input_observed(&pane_id, &line);
-        }
-    }
-
-    Ok(())
+    write_pane_input(
+        &state.panes,
+        &state.registry,
+        &state.input_buffers,
+        &pane_id,
+        &data,
+    )
 }
 
 #[tauri::command]
@@ -810,7 +868,9 @@ pub fn run() {
         .manage(AppState::default())
         .setup(|app| {
             let state = app.state::<AppState>();
-            state.monitor.start(app.handle().clone());
+            let handle = app.handle().clone();
+            state.monitor.start(handle.clone());
+            api_host::start_pipe_server(&state, handle);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -890,6 +950,14 @@ pub fn run() {
         if let RunEvent::Exit = event {
             let state = app_handle.state::<AppState>();
             state.monitor.stop();
+            if let Some(handle) = state
+                .pipe_server
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                handle.shutdown();
+            }
             state.registry.app_will_terminate(unix_now_secs());
             state.sessions.flush();
             state.panes.close_all();

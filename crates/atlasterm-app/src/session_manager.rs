@@ -1,5 +1,6 @@
 //! Application-owned session state, shell profile resolution, and debounced persistence.
 
+use atlasterm_core::api::{diff_session_events, ApiEventHub};
 use atlasterm_core::git::GitProbe;
 use atlasterm_core::session::{
     build_sidebar_entries, MutationOutcome, PaneShellSpec, Session, SessionModel, SessionStore,
@@ -33,6 +34,7 @@ pub struct SessionManager {
     store: SessionStore,
     shells: Mutex<Vec<ShellProfile>>,
     save_gen: Arc<AtomicU64>,
+    event_hub: Mutex<Option<Arc<ApiEventHub>>>,
 }
 
 impl SessionManager {
@@ -70,7 +72,27 @@ impl SessionManager {
             store,
             shells: Mutex::new(shells),
             save_gen: Arc::new(AtomicU64::new(0)),
+            event_hub: Mutex::new(None),
         }
+    }
+
+    pub fn set_event_hub(&self, hub: Arc<ApiEventHub>) {
+        *self
+            .event_hub
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hub);
+    }
+
+    pub fn with_event_hub(self, hub: Arc<ApiEventHub>) -> Self {
+        self.set_event_hub(hub);
+        self
+    }
+
+    fn current_hub(&self) -> Option<Arc<ApiEventHub>> {
+        self.event_hub
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn available_shells(&self) -> Vec<ShellProfile> {
@@ -124,7 +146,16 @@ impl SessionManager {
     where
         F: FnOnce(&mut SessionModel) -> MutationOutcome,
     {
-        self.mutate_with_persistence(f, true)
+        self.mutate_with_options(f, true, true).0
+    }
+
+    /// Mutates persisted state without publishing to `ApiEventHub`.
+    /// Used by `ApiHost` because `ApiRouter::mutate` publishes `diff_session_events` itself.
+    pub fn mutate_without_events<F>(&self, f: F) -> (SessionStatePayload, bool)
+    where
+        F: FnOnce(&mut SessionModel) -> MutationOutcome,
+    {
+        self.mutate_with_options(f, true, false)
     }
 
     /// Mutates live ephemeral state (such as agent detection ticks) without triggering disk autosave.
@@ -132,13 +163,43 @@ impl SessionManager {
     where
         F: FnOnce(&mut SessionModel) -> MutationOutcome,
     {
-        let (outcome, session) = {
+        self.mutate_with_options(f, false, true)
+    }
+
+    fn mutate_with_options<F>(
+        &self,
+        f: F,
+        persist: bool,
+        publish_events: bool,
+    ) -> (SessionStatePayload, bool)
+    where
+        F: FnOnce(&mut SessionModel) -> MutationOutcome,
+    {
+        let hub = if publish_events {
+            self.current_hub()
+        } else {
+            None
+        };
+        let (before, outcome, session) = {
             let mut guard = self.model.lock().expect("model mutex poisoned");
+            let before = hub.as_ref().map(|_| guard.snapshot());
             let outcome = f(&mut guard);
             let snapshot = guard.snapshot();
-            (outcome, snapshot)
+            (before, outcome, snapshot)
         };
+
         let changed = outcome.changed;
+        if persist && changed {
+            self.schedule_autosave();
+        }
+        if let (Some(hub), Some(before)) = (hub, before) {
+            if changed {
+                for ev in diff_session_events(&before, &session) {
+                    hub.publish(ev);
+                }
+            }
+        }
+
         let sidebar = build_sidebar_entries(&session.workspaces);
         (
             SessionStatePayload {
@@ -150,31 +211,6 @@ impl SessionManager {
             },
             changed,
         )
-    }
-
-    fn mutate_with_persistence<F>(&self, f: F, persist: bool) -> SessionStatePayload
-    where
-        F: FnOnce(&mut SessionModel) -> MutationOutcome,
-    {
-        let (outcome, session) = {
-            let mut guard = self.model.lock().expect("model mutex poisoned");
-            let outcome = f(&mut guard);
-            let snapshot = guard.snapshot();
-            (outcome, snapshot)
-        };
-
-        if persist && outcome.changed {
-            self.schedule_autosave();
-        }
-
-        let sidebar = build_sidebar_entries(&session.workspaces);
-        SessionStatePayload {
-            session,
-            sidebar,
-            created_id: outcome.created_id,
-            secondary_id: outcome.secondary_id,
-            closed_pane_ids: outcome.closed_pane_ids,
-        }
     }
 
     /// Immediately persists the current session snapshot to disk (used on app exit & tests).
