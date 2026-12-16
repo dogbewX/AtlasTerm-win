@@ -243,7 +243,10 @@ fn read_process_meta(
                 command_line: read_peb_command_line(handle).unwrap_or_default(),
                 env_agent_hint: read_peb_env_hint(handle),
             };
-            cmdline_cache.insert(key, read.clone());
+            // A young process may not have its PEB parameters populated yet: retry next snapshot.
+            if !read.command_line.is_empty() {
+                cmdline_cache.insert(key, read.clone());
+            }
             read
         };
 
