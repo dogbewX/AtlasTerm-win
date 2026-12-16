@@ -1,0 +1,7 @@
+We are thinking carefully about the terminal state machine.
+The daemon is running all checks in an isolated environment.
+
+> Note that screen state detection relies on heuristics.
+
+Once the task complete flag is set, the process will exit cleanly.
+Should I run the migration next?

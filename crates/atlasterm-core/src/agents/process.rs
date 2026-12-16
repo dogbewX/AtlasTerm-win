@@ -15,6 +15,9 @@ pub struct ProcessInfoRecord {
     pub command_line: String,
     #[serde(default)]
     pub start_time_ms: u64,
+    /// Value of `ATLASTERM_AGENT` in the process environment, when readable.
+    #[serde(default)]
+    pub env_agent_hint: Option<String>,
 }
 
 /// Platform-injected process-tree provider (Toolhelp32 + PEB on Windows; fake in tests).
@@ -165,10 +168,13 @@ pub fn is_shell_wrapper_name(name: &str) -> bool {
     SHELL_WRAPPERS.contains(&stem.as_str())
 }
 
-/// 4-pass Windows-aware process-to-manifest matcher (Spec 04 + ARCHITECTURE.md 4.2).
+/// 5-pass Windows-aware process-to-manifest matcher (Spec 04 + ARCHITECTURE.md 4.2).
 ///
 /// Handles `.exe`/`.cmd`/`.bat`/`.ps1` extensions, `\` and `/` separators, and
 /// Windows npm/PowerShell shim chains (`cmd.exe /d /s /c ... claude.cmd` -> `node.exe ...\claude\cli.js`).
+///
+/// Pass 0 (rule `"env"`): a trimmed, non-empty `env_agent_hint` equal to a manifest `id` wins
+/// outright; an unknown hint falls through to the passes below.
 pub fn match_process_to_manifest<'a>(
     process: &ProcessInfoRecord,
     manifests: &'a [CompiledManifest],
@@ -176,6 +182,15 @@ pub fn match_process_to_manifest<'a>(
     let proc_stem = normalize_exe_stem(&process.name);
     let tokens = split_command_tokens(&process.command_line);
     let first_stem = tokens.first().map(|t| normalize_exe_stem(t));
+
+    // Pass 0: ATLASTERM_AGENT environment hint.
+    if let Some(hint) = process.env_agent_hint.as_deref().map(str::trim) {
+        if !hint.is_empty() {
+            if let Some(compiled) = manifests.iter().find(|c| c.manifest.id == hint) {
+                return Some((compiled, "env"));
+            }
+        }
+    }
 
     // Pass 1: exact normalized process name.
     for compiled in manifests {
@@ -414,6 +429,7 @@ mod tests {
             name: "agy.exe".to_string(),
             command_line: r#""C:\Users\Gary\AppData\Local\agy\bin\agy.exe""#.to_string(),
             start_time_ms: 1,
+            env_agent_hint: None,
         };
         let (m, rule) = match_process_to_manifest(&agy, &manifests).expect("agy should match");
         assert_eq!(m.manifest.id, "antigravity");
@@ -425,6 +441,7 @@ mod tests {
             name: "node.exe".to_string(),
             command_line: r#""C:\Program Files\nodejs\node.exe" "C:\Users\Gary\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\claude.js""#.to_string(),
             start_time_ms: 2,
+            env_agent_hint: None,
         };
         let (m2, rule2) =
             match_process_to_manifest(&claude_node, &manifests).expect("node claude shim");
@@ -438,6 +455,7 @@ mod tests {
             command_line: r#"cmd.exe /d /s /c "C:\Users\Gary\AppData\Roaming\npm\codex.cmd""#
                 .to_string(),
             start_time_ms: 1,
+            env_agent_hint: None,
         };
         let (m3, _) = match_process_to_manifest(&cmd_shim, &manifests).expect("cmd codex shim");
         assert_eq!(m3.manifest.id, "codex");
@@ -453,6 +471,7 @@ mod tests {
                     name: "pwsh.exe".to_string(),
                     command_line: "pwsh.exe".to_string(),
                     start_time_ms: 1,
+                    env_agent_hint: None,
                 },
                 ProcessInfoRecord {
                     pid: 20,
@@ -460,6 +479,7 @@ mod tests {
                     name: "conhost.exe".to_string(),
                     command_line: "conhost.exe".to_string(),
                     start_time_ms: 2,
+                    env_agent_hint: None,
                 },
                 ProcessInfoRecord {
                     pid: 100,
@@ -467,6 +487,7 @@ mod tests {
                     name: "node.exe".to_string(),
                     command_line: "node.exe aidlc.js".to_string(),
                     start_time_ms: 3,
+                    env_agent_hint: None,
                 },
                 ProcessInfoRecord {
                     pid: 200,
@@ -474,6 +495,7 @@ mod tests {
                     name: "claude.exe".to_string(),
                     command_line: "claude.exe".to_string(),
                     start_time_ms: 4,
+                    env_agent_hint: None,
                 },
                 ProcessInfoRecord {
                     pid: 300,
@@ -481,6 +503,7 @@ mod tests {
                     name: "esbuild.exe".to_string(),
                     command_line: "esbuild.exe".to_string(),
                     start_time_ms: 5,
+                    env_agent_hint: None,
                 },
             ],
             alive: HashSet::new(),
@@ -500,5 +523,30 @@ mod tests {
             *signaler.terminated.lock().unwrap(),
             vec![(300, false), (200, false), (100, false)]
         );
+    }
+
+    #[test]
+    fn env_hint_matches_before_name_and_command_line() {
+        let manifests = compiled_bundled_manifests();
+        let mk = |name: &str, cl: &str, hint: &str| ProcessInfoRecord {
+            pid: 1,
+            ppid: 0,
+            name: name.to_string(),
+            command_line: cl.to_string(),
+            start_time_ms: 1,
+            env_agent_hint: Some(hint.to_string()),
+        };
+
+        let node = mk("node.exe", "node.exe server.js", "claude");
+        let (m, rule) = match_process_to_manifest(&node, &manifests).expect("env match");
+        assert_eq!((m.manifest.id.as_str(), rule), ("claude", "env"));
+
+        let agy = mk("agy.exe", "agy.exe", "codex");
+        let (m, rule) = match_process_to_manifest(&agy, &manifests).expect("env match");
+        assert_eq!((m.manifest.id.as_str(), rule), ("codex", "env"));
+
+        let bogus = mk("agy.exe", "agy.exe", "not-an-agent");
+        let (m, rule) = match_process_to_manifest(&bogus, &manifests).expect("name match");
+        assert_eq!((m.manifest.id.as_str(), rule), ("antigravity", "name"));
     }
 }

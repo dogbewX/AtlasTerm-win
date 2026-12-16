@@ -26,6 +26,7 @@ function parseInitialParams(): {
   tab: WindowTab;
   search: string;
   pickTarget: PickSlotTarget | null;
+  sessionId: string | null;
 } {
   const qs = new URLSearchParams(window.location.search);
   const tab: WindowTab = qs.get("tab") === "commands" ? "commands" : "sessions";
@@ -37,7 +38,7 @@ function parseInitialParams(): {
     sectionId && tabId && slotRaw !== null && Number.isFinite(Number(slotRaw))
       ? { sectionId, tabId, slot: Number(slotRaw) }
       : null;
-  return { tab, search, pickTarget };
+  return { tab, search, pickTarget, sessionId: qs.get("sessionId") || null };
 }
 
 function scopeSinceSeconds(scope: ScopeFilter): number | undefined {
@@ -77,6 +78,9 @@ export function SessionsWindow() {
   const [commandSearch, setCommandSearch] = useState(
     initial.tab === "commands" ? initial.search : "",
   );
+  const [commandSessionId, setCommandSessionId] = useState<string | null>(
+    initial.sessionId,
+  );
   const [commands, setCommands] = useState<ShellCommandWithSession[]>([]);
   const [selectedCommandId, setSelectedCommandId] = useState<number | null>(null);
 
@@ -102,9 +106,13 @@ export function SessionsWindow() {
   }, [agentFilter, workspaceFilter, scope, search, onlyResumable]);
 
   const loadCommands = useCallback(async () => {
-    const rows = await sessionClient.searchCommands(commandSearch, 250);
+    const rows = await sessionClient.searchCommands(
+      commandSearch,
+      250,
+      commandSessionId,
+    );
     setCommands(rows);
-  }, [commandSearch]);
+  }, [commandSearch, commandSessionId]);
 
   useEffect(() => {
     void loadSessions();
@@ -136,6 +144,7 @@ export function SessionsWindow() {
         if (p.tab === "commands" || p.tab === "sessions") {
           setActiveTab(p.tab);
         }
+        if (p.tab === "commands") setCommandSessionId(p.sessionId ?? null);
         if (p.search !== undefined) {
           if (p.tab === "commands") setCommandSearch(p.search);
           else setSearch(p.search);
@@ -587,6 +596,22 @@ export function SessionsWindow() {
                 onChange={(e) => setCommandSearch(e.target.value)}
               />
             </div>
+            {commandSessionId && (
+              <span className="atlas-cmd-chip atlas-filter-chip">
+                Session{" "}
+                {sessions.find((x) => x.id === commandSessionId)?.title ||
+                  commandSessionId.slice(0, 8)}
+                <button
+                  type="button"
+                  className="atlas-filter-chip-x"
+                  title="Clear session filter"
+                  aria-label="Clear session filter"
+                  onClick={() => setCommandSessionId(null)}
+                >
+                  ×
+                </button>
+              </span>
+            )}
           </div>
 
           <div className="atlas-table-wrap">
