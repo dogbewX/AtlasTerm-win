@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { matchWindowsShortcut } from "./keys/keymap";
 import { Inspector } from "./shell/Inspector";
+import { IntegrationOfferModal } from "./shell/IntegrationOfferModal";
 import { MultilinePasteModal } from "./shell/MultilinePasteModal";
 import { NewAgentModal } from "./shell/NewAgentModal";
 import { NewSectionModal } from "./shell/NewSectionModal";
@@ -15,6 +16,7 @@ import {
   getSelectedTab,
   useSessionStore,
 } from "./store/sessionStore";
+import { integrationClient } from "./store/SessionClient";
 import { collectPanes, tabDisplayTitle } from "./store/sessionTypes";
 
 const DEFAULT_SIDEBAR_WIDTH = 220;
@@ -108,6 +110,25 @@ export function App() {
     void initialize();
   }, [initialize]);
 
+  // First-launch integration offer: ask Rust once which agent hooks to offer.
+  useEffect(() => {
+    if (!initialized) {
+      return;
+    }
+    let cancelled = false;
+    integrationClient
+      .pendingOffer()
+      .then((offer) => {
+        if (!cancelled && offer.length > 0) {
+          useSessionStore.getState().setIntegrationOffer(offer);
+        }
+      })
+      .catch((error: unknown) => console.warn("integrations: pending offer failed", error));
+    return () => {
+      cancelled = true;
+    };
+  }, [initialized]);
+
   // Global Windows keyboard shortcut router (docs/ARCHITECTURE.md section 4.5).
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -116,7 +137,8 @@ export function App() {
         state.newSessionTarget ||
         state.newSectionModalOpen ||
         state.newAgentModalOpen ||
-        state.multilinePaste
+        state.multilinePaste ||
+        state.integrationOffer
       ) {
         return;
       }
@@ -323,6 +345,7 @@ export function App() {
       <NewAgentModal />
       <NewSectionModal />
       <MultilinePasteModal />
+      <IntegrationOfferModal />
       <PaneContextMenu />
     </div>
   );

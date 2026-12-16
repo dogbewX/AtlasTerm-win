@@ -7,6 +7,7 @@ import {
   type ShellProfile,
 } from "../terminal/PtyClient";
 import { terminalManager, type ThemeMode } from "../terminal/TerminalManager";
+import type { IntegrationStatus } from "./integrationTypes";
 import { sessionClient } from "./SessionClient";
 import {
   collectPanes,
@@ -88,6 +89,7 @@ interface SessionStore {
   newAgentModalOpen: boolean;
   renamingTabId: string | null;
   multilinePaste: MultilinePastePrompt | null;
+  integrationOffer: IntegrationStatus[] | null;
   contextMenu: PaneContextMenuState | null;
   paneStatusLines: Record<string, PaneStatusLineState>;
   pendingAutoCommands: Record<string, PendingAutoCommand>;
@@ -115,6 +117,7 @@ interface SessionStore {
   setNewAgentModalOpen(open: boolean): void;
   setRenamingTabId(tabId: string | null): void;
   setMultilinePaste(prompt: MultilinePastePrompt | null): void;
+  setIntegrationOffer(offer: IntegrationStatus[] | null): void;
   setContextMenu(menu: PaneContextMenuState | null): void;
 
   // Phase 3: Agent launch, jump, and Stop Process
@@ -279,6 +282,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   newAgentModalOpen: false,
   renamingTabId: null,
   multilinePaste: null,
+  integrationOffer: null,
   contextMenu: null,
   paneStatusLines: {},
   pendingAutoCommands: {},
@@ -476,6 +480,10 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   setRenamingTabId(tabId) {
     set({ renamingTabId: tabId });
+  },
+
+  setIntegrationOffer(offer) {
+    set({ integrationOffer: offer && offer.length > 0 ? offer : null, contextMenu: null });
   },
 
   setMultilinePaste(prompt) {
