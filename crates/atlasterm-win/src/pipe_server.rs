@@ -124,30 +124,34 @@ impl Drop for SecurityDescriptor {
 }
 
 fn current_user_sid_string() -> anyhow::Result<String> {
-    unsafe {
-        let mut token = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
-        let result = (|| -> anyhow::Result<String> {
-            let mut len = 0u32;
-            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
-            let mut buf = vec![0u8; len as usize];
-            GetTokenInformation(
-                token,
-                TokenUser,
-                Some(buf.as_mut_ptr() as *mut c_void),
-                len,
-                &mut len,
-            )?;
-            let user = &*(buf.as_ptr() as *const TOKEN_USER);
-            let mut s = PWSTR::null();
-            ConvertSidToStringSidW(user.User.Sid, &mut s)?;
-            let out = s.to_string();
-            let _ = LocalFree(HLOCAL(s.0 as *mut c_void));
-            Ok(out?)
-        })();
-        let _ = CloseHandle(token);
-        result
-    }
+    unsafe { process_user_sid_string(GetCurrentProcess()) }
+}
+
+/// Returns the string SID (e.g. `S-1-5-21-...`) of the user owning `process`.
+pub(crate) unsafe fn process_user_sid_string(process: HANDLE) -> anyhow::Result<String> {
+    let mut token = HANDLE::default();
+    OpenProcessToken(process, TOKEN_QUERY, &mut token)?;
+    let result = (|| -> anyhow::Result<String> {
+        let mut len = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
+        let words = (len as usize).div_ceil(std::mem::size_of::<u64>()).max(1);
+        let mut buf = vec![0u64; words];
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast::<c_void>()),
+            (buf.len() * std::mem::size_of::<u64>()) as u32,
+            &mut len,
+        )?;
+        let user = &*(buf.as_ptr().cast::<TOKEN_USER>());
+        let mut s = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut s)?;
+        let out = s.to_string();
+        let _ = LocalFree(HLOCAL(s.0 as *mut c_void));
+        Ok(out?)
+    })();
+    let _ = CloseHandle(token);
+    result
 }
 
 fn create_instance(

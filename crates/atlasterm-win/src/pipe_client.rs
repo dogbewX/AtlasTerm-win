@@ -11,9 +11,14 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_SHARE_NONE, OPEN_EXISTING,
+    FILE_SHARE_NONE, OPEN_EXISTING, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
 };
-use windows::Win32::System::Pipes::WaitNamedPipeW;
+use windows::Win32::System::Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+
+use crate::pipe_server::process_user_sid_string;
 
 const BUSY_RETRY_TOTAL: Duration = Duration::from_millis(500);
 
@@ -48,17 +53,23 @@ impl PipeClient {
                     FILE_SHARE_NONE,
                     None,
                     OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL,
+                    FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
                     None,
                 )
             };
             match res {
                 Ok(handle) => {
+                    if let Err(reason) = verify_server_same_user(handle) {
+                        unsafe {
+                            let _ = CloseHandle(handle);
+                        }
+                        return Err(PipeClientError::NotRunning(reason));
+                    }
                     return Ok(Self {
                         handle,
                         framer: LineFramer::new(),
                         pending: Default::default(),
-                    })
+                    });
                 }
                 Err(e) => {
                     let code = unsafe { GetLastError() };
@@ -153,5 +164,26 @@ impl Drop for PipeClient {
         unsafe {
             let _ = CloseHandle(self.handle);
         }
+    }
+}
+
+/// Ensures the named pipe server belongs to the same user SID as this client,
+/// rejecting a squatted pipe created by another local account.
+fn verify_server_same_user(pipe: HANDLE) -> Result<(), String> {
+    unsafe {
+        let mut server_pid = 0u32;
+        GetNamedPipeServerProcessId(pipe, &mut server_pid)
+            .map_err(|e| format!("unable to verify pipe owner: {e}"))?;
+        let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, server_pid)
+            .map_err(|_| "pipe owned by inaccessible process".to_string())?;
+        let server_sid = process_user_sid_string(proc_handle);
+        let _ = CloseHandle(proc_handle);
+        let server_sid = server_sid.map_err(|_| "unable to read pipe owner sid".to_string())?;
+        let caller_sid = process_user_sid_string(GetCurrentProcess())
+            .map_err(|_| "unable to read caller sid".to_string())?;
+        if server_sid != caller_sid {
+            return Err("pipe owned by different user".to_string());
+        }
+        Ok(())
     }
 }
