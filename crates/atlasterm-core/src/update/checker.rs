@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use super::manifest::{UpdateManifest, FEED_URL, SLUG};
+use super::manifest::{UpdateManifest, SLUG};
 use super::policy::UpdatePolicy;
 use super::version::AppVersion;
 
@@ -99,6 +99,7 @@ impl UpdateChecker {
         store: Arc<dyn UpdateStateStore>,
         current_version: impl Into<String>,
         is_debug_build: bool,
+        feed_url: impl Into<String>,
     ) -> Self {
         Self {
             fetcher,
@@ -106,15 +107,10 @@ impl UpdateChecker {
             store,
             current_version: current_version.into(),
             is_debug_build,
-            feed_url: FEED_URL.to_string(),
+            feed_url: feed_url.into(),
             slug: SLUG.to_string(),
             last_failed_attempt: None,
         }
-    }
-
-    pub fn with_feed_url(mut self, feed_url: impl Into<String>) -> Self {
-        self.feed_url = feed_url.into();
-        self
     }
 
     fn is_automatic_check_allowed(&self) -> bool {
@@ -206,6 +202,7 @@ impl UpdateChecker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::update::manifest::FEED_URL;
     use std::sync::Mutex;
 
     const URL: &str =
@@ -274,6 +271,7 @@ mod tests {
             store.clone(),
             current,
             debug,
+            FEED_URL,
         );
         Rig {
             fetcher,

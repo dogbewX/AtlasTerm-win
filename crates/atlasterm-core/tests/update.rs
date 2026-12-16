@@ -269,10 +269,10 @@ mod update {
         }
 
         fn is_dialog(o: &UpdateOutcome, version: &str) -> bool {
-            matches!(o, UpdateOutcome::Dialog(info) if info.version.to_string() == version)
+            matches!(o, UpdateOutcome::Dialog(info) if info.version == version)
         }
         fn is_banner(o: &UpdateOutcome, version: &str) -> bool {
-            matches!(o, UpdateOutcome::Banner(info) if info.version.to_string() == version)
+            matches!(o, UpdateOutcome::Banner(info) if info.version == version)
         }
 
         #[test]
