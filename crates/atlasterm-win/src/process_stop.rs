@@ -69,43 +69,69 @@ mod tests {
     use crate::process_tree::WindowsProcessTree;
     use atlasterm_core::agents::{ProcessStop, ProcessTreeProvider, StopSignal};
     use std::os::windows::process::CommandExt;
-    use std::process::Command;
+    use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+    struct ChildGuard(Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     #[test]
     fn terminates_child_process_without_affecting_parent() {
         let _serial = crate::lock_child_process_tests();
-        let mut child = Command::new("powershell.exe")
-            .args(["-NoLogo", "-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+        // Isolate our own parent->child subtree instead of targeting `std::process::id()`,
+        // so parallel unit tests spawning sibling child processes are never terminated.
+        let parent = Command::new("cmd.exe")
+            .args(["/d", "/k", "ping -n 30 127.0.0.1 >NUL"])
             .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
-            .expect("spawn sleeper child");
-        let child_pid = child.id();
+            .expect("spawn parent shell");
+        let parent_guard = ChildGuard(parent);
+        let parent_pid = parent_guard.0.id();
 
         let tree = WindowsProcessTree::new();
         let signaler = WindowsProcessSignaler::new(Arc::new(|_| Ok(())));
 
-        // Wait briefly for child to register in Toolhelp32.
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline && !tree.is_alive(child_pid) {
+        // Wait for the child (`ping.exe`) to appear under `parent_pid` in Toolhelp32.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut child_pid = None;
+        while Instant::now() < deadline {
+            let _ = tree.fresh_snapshot();
+            if let Some(targets) = ProcessStop::targets(parent_pid, std::process::id(), &tree) {
+                child_pid = Some(targets.leader.pid);
+                break;
+            }
             std::thread::sleep(Duration::from_millis(25));
         }
+        let child_pid = child_pid.expect("parent shell should spawn ping child");
 
         let res = ProcessStop::execute(
             StopSignal::Terminate,
             "test-pane",
+            parent_pid,
             std::process::id(),
-            0,
             &tree,
             &signaler,
         );
-        // Clean up child handle regardless.
-        let _ = child.wait();
 
         let res = res.expect("should discover spawned sleeper descendant");
         assert!(res.target_pids.contains(&child_pid));
+
+        let exit_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < exit_deadline && tree.is_alive(child_pid) {
+            std::thread::sleep(Duration::from_millis(25));
+        }
         assert!(!tree.is_alive(child_pid), "child sleeper should be terminated");
+        assert!(tree.is_alive(parent_pid), "parent shell should remain alive");
     }
 }
