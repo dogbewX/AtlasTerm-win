@@ -23,6 +23,9 @@ Usage: atlas <area> <verb> [positionals...] [--flag value...] [--json]
        atlas commands delete <id>
        atlas commands run <name-or-id> [--pane <id>] [--enter]
        atlas ping
+       atlas integration status [--json]
+       atlas integration install <kind>|--detected [--yes] [--json]
+       atlas integration uninstall <kind> [--restore-backup] [--json]
 
 Areas:
   server        ping, version, schema
