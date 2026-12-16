@@ -2,10 +2,43 @@
 
 use super::wire::ApiError;
 
+const MAX_CHORD_BYTES: usize = 32;
+
 /// Encodes a chord such as `enter`, `ctrl+c` or `alt+x` into PTY bytes.
 pub fn encode_key(chord: &str) -> Result<Vec<u8>, ApiError> {
-    let key = chord.trim().to_lowercase();
-    let named: Option<&[u8]> = match key.as_str() {
+    let trimmed = chord.trim();
+    let unknown = || {
+        ApiError::invalid_params(format!(
+            "unknown key: '{}'",
+            trimmed.chars().take(MAX_CHORD_BYTES).collect::<String>()
+        ))
+    };
+    if trimmed.len() > MAX_CHORD_BYTES {
+        return Err(unknown());
+    }
+    let key = trimmed.to_lowercase();
+    if let Some(b) = base_key(&key) {
+        return Ok(b);
+    }
+    if let Some(rest) = key.strip_prefix("alt+") {
+        let mut chars = rest.chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            let mut out = vec![0x1b];
+            out.extend_from_slice(c.to_string().as_bytes());
+            return Ok(out);
+        }
+        if let Some(mut inner) = base_key(rest) {
+            let mut out = vec![0x1b];
+            out.append(&mut inner);
+            return Ok(out);
+        }
+    }
+    Err(unknown())
+}
+
+/// Non-recursive lookup of named keys and `ctrl+` chords (input already lowercased).
+fn base_key(key: &str) -> Option<Vec<u8>> {
+    let named: Option<&[u8]> = match key {
         "enter" | "return" => Some(b"\r"),
         "esc" | "escape" => Some(b"\x1b"),
         "tab" => Some(b"\t"),
@@ -24,32 +57,16 @@ pub fn encode_key(chord: &str) -> Result<Vec<u8>, ApiError> {
         _ => None,
     };
     if let Some(b) = named {
-        return Ok(b.to_vec());
+        return Some(b.to_vec());
     }
     for sep in ["ctrl+", "ctrl-"] {
         if let Some(rest) = key.strip_prefix(sep) {
             if let [c @ b'a'..=b'z'] = rest.as_bytes() {
-                return Ok(vec![c - b'a' + 1]);
+                return Some(vec![c - b'a' + 1]);
             }
         }
     }
-    if let Some(rest) = key.strip_prefix("alt+") {
-        let mut chars = rest.chars();
-        if let (Some(c), None) = (chars.next(), chars.next()) {
-            let mut out = vec![0x1b];
-            out.extend_from_slice(c.to_string().as_bytes());
-            return Ok(out);
-        }
-        if let Ok(mut inner) = encode_key(rest) {
-            let mut out = vec![0x1b];
-            out.append(&mut inner);
-            return Ok(out);
-        }
-    }
-    Err(ApiError::invalid_params(format!(
-        "unknown key: '{}'",
-        chord.trim()
-    )))
+    None
 }
 
 #[cfg(test)]
@@ -78,6 +95,12 @@ mod tests {
         for (k, v) in cases {
             assert_eq!(encode_key(k).unwrap(), *v, "{k}");
         }
+    }
+
+    #[test]
+    fn key_encoder_rejects_pathological_chord() {
+        let err = encode_key(&"alt+".repeat(100_000)).unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::InvalidParams);
     }
 
     #[test]
