@@ -13,7 +13,7 @@ pub use resume_target::ResumeTargetResolver;
 pub use saved_command_store::SavedCommandStore;
 pub use session_registry::{unix_now_secs, RegistryLookupError, SessionRegistry};
 pub use types::{
-    CommandLogLimits, ResumeTarget, SavedCommand, SavedCommandScope, SessionEndReason,
+    CommandLogLimits, RankedCommand, ResumeTarget, SavedCommand, SavedCommandScope, SessionEndReason,
     SessionQuery, SessionRecord, SessionWorkspaceInfo, ShellCommandRecord,
     ShellCommandWithSession, SHELL_KIND,
 };
@@ -51,6 +51,9 @@ mod tests {
         // Verify v4 re-homing from v3 state.
         let mut conn2 = Connection::open_in_memory().expect("open memory 2");
         run_migrations(&mut conn2, false).expect("init");
+        conn2
+            .execute("DROP INDEX shell_commands_trimmed_command_started", [])
+            .expect("drop v5 index");
         conn2
             .pragma_update(None, "user_version", 3)
             .expect("set v3");
@@ -313,5 +316,146 @@ mod tests {
                 root: ws.root.clone()
             }
         );
+    }
+
+    fn run_cmd(log: &CommandLogStore, session: &str, cmd: &str, output: &str, at: f64) {
+        log.append(
+            &CommandLogEvent::CommandStarted {
+                cmd: Some(cmd.to_string()),
+                cwd: Some("C:\\w".into()),
+                at,
+            },
+            session,
+            true,
+        );
+        log.append(
+            &CommandLogEvent::CommandEnded {
+                exit_code: Some(0),
+                at: at + 0.5,
+                output: CapturedOutput {
+                    text: output.to_string(),
+                    total_bytes: output.len(),
+                    truncated: false,
+                    head_bytes: 64,
+                    tail_bytes: 64,
+                },
+            },
+            session,
+            true,
+        );
+    }
+
+    #[test]
+    fn migrations_v5_adds_trimmed_command_index_and_upgrades_v4() {
+        let index_exists = |conn: &Connection| -> bool {
+            conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='shell_commands_trimmed_command_started'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .expect("sqlite_master")
+                == 1
+        };
+        let version = |conn: &Connection| -> i32 {
+            conn.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version")
+        };
+
+        let mut fresh = Connection::open_in_memory().expect("open");
+        run_migrations(&mut fresh, false).expect("migrate");
+        assert_eq!(version(&fresh), 5);
+        assert!(index_exists(&fresh));
+
+        let mut old = Connection::open_in_memory().expect("open");
+        run_migrations(&mut old, false).expect("migrate");
+        old.execute("DROP INDEX shell_commands_trimmed_command_started", [])
+            .expect("drop index");
+        old.execute(
+            "INSERT INTO shell_commands (session_id, seq, started_at, command) VALUES ('s', 1, 1.0, 'ls')",
+            [],
+        )
+        .expect("insert row");
+        old.pragma_update(None, "user_version", 4).expect("set v4");
+        assert!(!index_exists(&old));
+        run_migrations(&mut old, false).expect("upgrade");
+        assert_eq!(version(&old), 5);
+        assert!(index_exists(&old));
+        let rows: i64 = old
+            .query_row("SELECT COUNT(*) FROM shell_commands", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn ranked_unique_commands_ranks_groups_across_sessions() {
+        let reg = SessionRegistry::in_memory(CommandLogLimits {
+            max_commands: 1000,
+            max_output_bytes: 1 << 20,
+        })
+        .expect("registry");
+        let log = reg.command_log();
+
+        // 12 runs of "cargo test" across two sessions (oldest first), spaced from t=100.
+        for i in 0..12 {
+            let sess = if i % 2 == 0 { "s1" } else { "s2" };
+            let out = if i == 0 { "needle_100% done" } else { "ok" };
+            run_cmd(log, sess, "cargo test", out, 100.0 + i as f64);
+        }
+        // 10 runs of "npm run build", newer than the last cargo run.
+        for i in 0..10 {
+            run_cmd(log, "s1", "npm run build", "ok", 200.0 + i as f64);
+        }
+        // 3 runs of "git status" (padded variant groups with trimmed) and a single "ls".
+        run_cmd(log, "s1", " git status ", "ok", 300.0);
+        run_cmd(log, "s2", "git status", "ok", 301.0);
+        run_cmd(log, "s1", "git status", "ok", 302.0);
+        run_cmd(log, "s1", "ls", "ok", 400.0);
+        run_cmd(log, "s1", "   ", "ok", 401.0);
+
+        let ranked = log.ranked_unique_commands(10, None);
+        let names: Vec<&str> = ranked.iter().map(|r| r.command.as_str()).collect();
+        assert_eq!(names, ["npm run build", "cargo test", "git status", "ls"]);
+        let counts: Vec<usize> = ranked.iter().map(|r| r.count).collect();
+        assert_eq!(counts, [10, 12, 3, 1]);
+        assert_eq!(ranked[1].last_run.started_at, 111.0);
+        assert_eq!(ranked[2].last_run.started_at, 302.0);
+
+        // Group count and newest run survive a match only present in the oldest run's output.
+        let matched = log.ranked_unique_commands(10, Some("needle_100%"));
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].command, "cargo test");
+        assert_eq!(matched[0].count, 12);
+        assert_eq!(matched[0].last_run.started_at, 111.0);
+
+        // `%` and `_` are literal.
+        assert!(log.ranked_unique_commands(10, Some("needle%100")).is_empty());
+        assert!(log.ranked_unique_commands(10, Some("needle 100")).is_empty());
+        assert_eq!(log.ranked_unique_commands(10, Some("  git  ")).len(), 1);
+
+        assert_eq!(log.ranked_unique_commands(2, None).len(), 2);
+    }
+
+    #[test]
+    fn search_filtered_restricts_to_session() {
+        let reg = SessionRegistry::in_memory(CommandLogLimits {
+            max_commands: 1000,
+            max_output_bytes: 1 << 20,
+        })
+        .expect("registry");
+        let log = reg.command_log();
+        run_cmd(log, "s1", "echo one", "hit", 10.0);
+        run_cmd(log, "s2", "echo two", "hit", 20.0);
+        run_cmd(log, "s1", "echo three", "miss", 30.0);
+
+        let only_s1 = log.search_filtered("", Some("s1"), 50);
+        assert_eq!(only_s1.len(), 2);
+        assert!(only_s1.iter().all(|r| r.record.session_id == "s1"));
+        let hit_s2 = log.search_filtered("hit", Some("s2"), 50);
+        assert_eq!(hit_s2.len(), 1);
+        assert_eq!(hit_s2[0].record.command, "echo two");
+
+        let none: Vec<i64> = log.search_filtered("hit", None, 50).iter().map(|r| r.record.id).collect();
+        let plain: Vec<i64> = log.search("hit", 50).iter().map(|r| r.record.id).collect();
+        assert_eq!(none, plain);
+        assert_eq!(none.len(), 2);
     }
 }

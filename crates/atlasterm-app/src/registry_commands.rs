@@ -3,7 +3,7 @@
 use atlasterm_core::agents::{format_command, ShellQuotingStyle};
 use atlasterm_core::command_log::SelectionToCommand;
 use atlasterm_core::registry::{
-    unix_now_secs, ResumeTarget, ResumeTargetResolver, SavedCommand, SavedCommandScope,
+    unix_now_secs, RankedCommand, ResumeTarget, ResumeTargetResolver, SavedCommand, SavedCommandScope,
     SessionQuery, SessionRecord, ShellCommandRecord, ShellCommandWithSession,
 };
 use atlasterm_core::session::MutationOutcome;
@@ -57,6 +57,7 @@ pub struct PickSlotTarget {
 pub struct SessionsWindowParams {
     pub tab: Option<String>,
     pub search: Option<String>,
+    pub session_id: Option<String>,
     pub pick_target: Option<PickSlotTarget>,
     pub theme: Option<String>,
 }
@@ -120,7 +121,7 @@ pub fn commands_for_pane(
     let recent_unique = state
         .registry
         .command_log()
-        .recent_unique_commands(&session_id, 8);
+        .recent_unique_commands(&session_id, 20);
     let saved_ids: HashSet<i64> = state
         .registry
         .saved_commands()
@@ -142,11 +143,25 @@ pub fn commands_search(
     state: State<'_, AppState>,
     text: String,
     limit: Option<usize>,
+    session_id: Option<String>,
 ) -> Vec<ShellCommandWithSession> {
     state
         .registry
         .command_log()
-        .search(&text, limit.unwrap_or(200))
+        .search_filtered(&text, session_id.as_deref(), limit.unwrap_or(200))
+}
+
+/// Global history ranked by run frequency (capped at 10) then recency.
+#[tauri::command]
+pub fn registry_ranked_commands(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+    matching: Option<String>,
+) -> Vec<RankedCommand> {
+    state
+        .registry
+        .command_log()
+        .ranked_unique_commands(limit.unwrap_or(10), matching.as_deref())
 }
 
 #[tauri::command]
@@ -592,6 +607,9 @@ pub fn open_sessions_window(
     }
     if let Some(search) = p.search.as_deref().filter(|s| !s.is_empty()) {
         qs.push(format!("search={}", url_encode(search)));
+    }
+    if let Some(session_id) = p.session_id.as_deref().filter(|s| !s.is_empty()) {
+        qs.push(format!("sessionId={}", url_encode(session_id)));
     }
     if let Some(pick) = &p.pick_target {
         qs.push(format!("pickSectionId={}", url_encode(&pick.section_id)));
