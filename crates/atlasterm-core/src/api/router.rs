@@ -591,10 +591,15 @@ impl ApiRouter {
 
     pub(super) fn pane_id(&self, s: &Session, p: &Value) -> Result<String, ApiError> {
         if let Some(v) = pstr(p, &["pane"]) {
-            return s
-                .pane_by_public_id(v)
-                .map(|x| x.id.clone())
-                .ok_or_else(|| not_found_pane(v));
+            return match s.pane_by_public_id(v) {
+                Some(x) => Ok(x.id.clone()),
+                None if crate::api::PublicId::parse(v).is_err()
+                    && uuid::Uuid::parse_str(v).is_err() =>
+                {
+                    Err(ApiError::invalid_params(format!("Invalid pane id '{v}'")))
+                }
+                None => Err(not_found_pane(v)),
+            };
         }
         let w = self.ws_or_focused(s, &json!({}))?;
         let t = w

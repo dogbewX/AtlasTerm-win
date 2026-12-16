@@ -136,7 +136,7 @@ impl ApiRouter {
     pub(super) fn saved_save(&self, p: &Value) -> ApiResult {
         let reg = self.registry()?;
         let name = req_str(p, &["name"])?.trim().to_string();
-        let text = req_str(p, &["text"])?.to_string();
+        let text = req_str(p, &["text", "command"])?.to_string();
         let scope = match pstr(p, &["scope"]).map(str::to_ascii_lowercase).as_deref() {
             None | Some("all") => SavedCommandScope::All,
             Some("session") => SavedCommandScope::Session,

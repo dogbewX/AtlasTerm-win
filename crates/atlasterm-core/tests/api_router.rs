@@ -13,10 +13,13 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use atlasterm_core::agents::{AgentObservation, AgentState, ProcessInfoRecord, StopSignal, StopTargets};
-use atlasterm_core::api::router::{ApiOutcome, ApiRouter, RouterDeps};
+use atlasterm_core::agents::{
+    AgentExplanation, AgentObservation, AgentState, ProcessInfoRecord, StopResult, StopSignal,
+    StopTargets,
+};
+use atlasterm_core::api::router::{ApiOutcome, ApiRouter};
 use atlasterm_core::api::runtime::{
-    Notifier, PaneRuntime, ReadMode, SessionAccess, SessionResumer, Sleeper,
+    Notifier, PaneRuntime, ReadSource, RouterDeps, SessionAccess, SessionResumer, Sleeper,
 };
 use atlasterm_core::api::{
     ApiError, ApiErrorCode, ApiEventHub, ApiRequest, ApiResponse, Clock, RequestId,
@@ -67,11 +70,11 @@ impl FakePanes {
 }
 
 impl PaneRuntime for FakePanes {
-    fn send_text(&self, pane: &str, text: &str) -> Result<(), ApiError> {
+    fn send_text(&self, pane: &str, text: &str) -> Result<(), String> {
         self.0.lock().unwrap().sent.push((pane.into(), text.into()));
         Ok(())
     }
-    fn read_lines(&self, _pane: &str, _mode: ReadMode, _count: usize) -> Result<Vec<String>, ApiError> {
+    fn read_lines(&self, _pane: &str, _mode: ReadSource, _count: usize) -> Result<Vec<String>, String> {
         Ok(self.0.lock().unwrap().screen.clone())
     }
     fn shell_pid(&self, _pane: &str) -> Option<u32> {
@@ -85,18 +88,26 @@ impl PaneRuntime for FakePanes {
             s.occupant[0]
         }
     }
-    fn process_info(&self, _pane: &str) -> Result<Vec<ProcessInfoRecord>, ApiError> {
-        Ok(vec![])
+    fn process_info(&self, _pane: &str) -> Option<ProcessInfoRecord> {
+        None
     }
-    fn explain(&self, _pane: &str) -> Result<Value, ApiError> {
-        Ok(json!({}))
+    fn explain(&self, _pane: &str) -> Option<AgentExplanation> {
+        None
     }
-    fn stop_targets(&self, _pane: &str) -> Result<Option<StopTargets>, ApiError> {
-        Ok(None)
+    fn stop_targets(&self, _pane: &str) -> Option<StopTargets> {
+        None
     }
-    fn signal(&self, _pane: &str, sig: StopSignal) -> Result<(), ApiError> {
+    fn signal(&self, _pane: &str, sig: StopSignal) -> Result<StopResult, String> {
         self.0.lock().unwrap().signals.push(sig);
-        Ok(())
+        Ok(StopResult {
+            signal: sig,
+            leader_name: String::new(),
+            total_targets: 0,
+            signalled: 0,
+            failed: vec![],
+            target_pids: vec![],
+            running_pids: vec![],
+        })
     }
     fn has_live_pty(&self, _pane: &str) -> bool {
         self.0.lock().unwrap().live
@@ -113,7 +124,7 @@ impl Notifier for NullNotifier {
 
 struct NullResumer;
 impl SessionResumer for NullResumer {
-    fn resume(&self, _session_id: &str) -> Result<Value, ApiError> {
+    fn resume(&self, _session_id: &str, _params: &Value) -> Result<Value, ApiError> {
         Ok(json!({}))
     }
 }
@@ -147,7 +158,7 @@ fn harness_with(with_registry: bool) -> Harness {
     let registry = with_registry
         .then(|| Arc::new(SessionRegistry::in_memory(CommandLogLimits::default()).unwrap()));
     let router = ApiRouter::new(RouterDeps {
-        sessions: sessions.clone(),
+        session: sessions.clone(),
         panes: panes.clone(),
         notifier: Arc::new(NullNotifier),
         clock: clock.clone(),
@@ -187,7 +198,7 @@ fn err_code(h: &Harness, method: &str, params: Value) -> ApiErrorCode {
 fn set_agent(h: &Harness, state: AgentState, pid: u32) {
     let pane_id = h.sessions.snapshot().workspaces[0].tabs[0]
         .layout
-        .all_panes()[0]
+        .panes()[0]
         .id
         .clone();
     h.sessions.mutate(Box::new(move |m| {
