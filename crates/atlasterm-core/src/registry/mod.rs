@@ -282,11 +282,15 @@ mod tests {
                 collapsed_in_sidebar: false,
                 pinned: true,
                 logging_disabled: false,
+                number: None,
+                next_tab_number: None,
+                next_pane_number: None,
             }],
             focused_workspace_id: Some("ws-1".into()),
             sidebar_visible: true,
             inspector_visible: true,
             default_folder: Some(ws.root.clone()),
+            next_workspace_number: None,
         };
         let ended_rec = reg.get(&id).expect("ended");
         assert_eq!(
