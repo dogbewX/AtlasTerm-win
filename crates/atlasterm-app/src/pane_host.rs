@@ -46,6 +46,9 @@ pub struct PaneSpawnRequest {
     pub rows: u16,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Per-command output kept by the command-log parser, in KB (`None` = parser default).
+    #[serde(default)]
+    pub output_limit_kb: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -173,6 +176,7 @@ impl PaneRegistry {
         config.args = request.args;
         config.cwd = request.cwd.filter(|s| !s.trim().is_empty()).map(PathBuf::from);
         config.env = request.env;
+        let output_limit_kb = request.output_limit_kb;
 
         let spawned = ConPtySession::spawn(config).context("failed to start ConPTY session")?;
         let handle = Arc::new(spawned.handle);
@@ -212,6 +216,7 @@ impl PaneRegistry {
             sink,
             command_sink,
             exit_sink,
+            output_limit_kb,
         ));
 
         // 4. Async debounced resize coordinator (50 ms) keeping ConPTY & vt100 in sync.
@@ -370,12 +375,16 @@ async fn run_output_pipeline(
     sink: FrameSink,
     command_sink: Option<CommandLogSink>,
     exit_sink: Option<PaneExitSink>,
+    output_limit_kb: Option<usize>,
 ) {
     let mut seq: u32 = 0;
     let mut batch: Vec<u8> = Vec::with_capacity(BATCH_MAX_BYTES);
     let mut last_title = String::new();
     let mut channel_open = true;
-    let mut cmd_parser = CommandLogParser::default();
+    let mut cmd_parser = match output_limit_kb {
+        Some(kb) => CommandLogParser::with_output_limit(kb.saturating_mul(1024)),
+        None => CommandLogParser::default(),
+    };
 
     let flush_sleep = tokio::time::sleep(BATCH_FLUSH_INTERVAL);
     tokio::pin!(flush_sleep);
@@ -525,7 +534,8 @@ async fn run_resize_pipeline(
         }
 
         let handle_for_resize = Arc::clone(&handle);
-        let resize_res = tokio::task::spawn_blocking(move || handle_for_resize.resize(latest)).await;
+        let resize_res =
+            tokio::task::spawn_blocking(move || handle_for_resize.resize(latest)).await;
         match resize_res {
             Ok(Ok(true)) => {
                 screen
@@ -665,6 +675,7 @@ mod tests {
                     cols: 100,
                     rows: 30,
                     env: BTreeMap::new(),
+                    output_limit_kb: None,
                 },
                 sink,
                 &tokio::runtime::Handle::current(),
@@ -688,9 +699,8 @@ mod tests {
                         host.ack_output(payload.len());
                     }
                     Some(FRAME_EXITED) if frame.len() == 5 => {
-                        exit_code = Some(i32::from_be_bytes([
-                            frame[1], frame[2], frame[3], frame[4],
-                        ]));
+                        exit_code =
+                            Some(i32::from_be_bytes([frame[1], frame[2], frame[3], frame[4]]));
                         break;
                     }
                     _ => {}
@@ -703,7 +713,11 @@ mod tests {
             .expect("pane should output and exit within 15s");
 
         let raw_text = String::from_utf8_lossy(&received_bytes);
-        assert_eq!(exit_code, Some(0), "expected clean exit 0; raw:\n{raw_text}");
+        assert_eq!(
+            exit_code,
+            Some(0),
+            "expected clean exit 0; raw:\n{raw_text}"
+        );
         assert!(
             raw_text.contains("PANE_HOST_E2E_OK"),
             "expected marker in streamed frames:\n{raw_text}"
@@ -734,6 +748,7 @@ mod tests {
                     cols: 80,
                     rows: 24,
                     env: BTreeMap::new(),
+                    output_limit_kb: None,
                 },
                 sink,
                 &tokio::runtime::Handle::current(),
@@ -749,7 +764,13 @@ mod tests {
         assert_eq!(host.current_size(), PaneSize { cols: 80, rows: 24 });
 
         tokio::time::sleep(Duration::from_millis(180)).await;
-        assert_eq!(host.current_size(), PaneSize { cols: 115, rows: 42 });
+        assert_eq!(
+            host.current_size(),
+            PaneSize {
+                cols: 115,
+                rows: 42
+            }
+        );
 
         registry.close_all();
     }
@@ -820,6 +841,7 @@ mod tests {
             Arc::clone(&shutdown),
             Arc::clone(&output_signal),
             sink,
+            None,
             None,
             None,
         ));
