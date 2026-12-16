@@ -4,6 +4,7 @@ use atlasterm_core::api::CliParser;
 use serde_json::{json, Value};
 
 const PANE: &str = "w1:p1";
+const FIXED_NOW: f64 = 1_700_000_000.0;
 
 struct Ok_ {
     argv: &'static [&'static str],
@@ -107,6 +108,31 @@ fn cli_parser_table() {
             json!({"agent": "w1:p2"}),
         ),
         ok(
+            &["agent", "read", "w1:p2"],
+            "agent.read",
+            json!({"agent": "w1:p2"}),
+        ),
+        ok(
+            &["agent", "explain", "w1:p2"],
+            "agent.explain",
+            json!({"agent": "w1:p2"}),
+        ),
+        ok(
+            &["agent", "send-keys", "w1:p2", "ctrl+c"],
+            "agent.send_keys",
+            json!({"agent": "w1:p2", "keys": "ctrl+c"}),
+        ),
+        ok(
+            &["agent", "focus", "w1:p2"],
+            "agent.focus",
+            json!({"agent": "w1:p2"}),
+        ),
+        ok(
+            &["agent", "start", "claude"],
+            "agent.start",
+            json!({"kind": "claude"}),
+        ),
+        ok(
             &["agent", "wait", "w1:p2"],
             "agent.wait",
             json!({"agent": "w1:p2"}),
@@ -139,7 +165,7 @@ fn cli_parser_table() {
         ok(
             &["sessions", "prune", "--older-than", "7d"],
             "history.prune",
-            json!({}),
+            json!({"before": FIXED_NOW - 7.0 * 86_400.0}),
         ),
         ok(
             &["sessions", "resume", "abc", "--split"],
@@ -214,7 +240,7 @@ fn cli_parser_table() {
     assert!(cases.len() >= 30);
 
     for c in &cases {
-        let got = CliParser::parse(c.argv, &env)
+        let got = CliParser::parse_at(c.argv, &env, FIXED_NOW)
             .unwrap_or_else(|e| panic!("{:?}: {}", c.argv, e.message));
         assert_eq!(got.method, c.method, "{:?}", c.argv);
         for (k, v) in c.params.as_object().unwrap() {
@@ -230,6 +256,8 @@ fn cli_parser_agent_prompt_takes_pane_and_text() {
     let env = [("ATLASTERM_PANE", PANE)];
     let c = CliParser::parse(&["agent", "prompt", "w1:p2", "hi there"], &env).unwrap();
     assert_eq!(c.method, "agent.prompt");
+    assert_eq!(c.params["agent"], "w1:p2");
+    assert_eq!(c.params["text"], "hi there");
 }
 
 #[test]
