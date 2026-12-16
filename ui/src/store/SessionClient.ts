@@ -17,6 +17,7 @@ import type {
   SessionRecord,
   SessionStatePayload,
   SessionsWindowParams,
+  RankedCommand,
   ShellCommandWithSession,
   StopResult,
   StopSignal,
@@ -252,11 +253,23 @@ export const sessionClient = {
   searchCommands: (
     text: string,
     limit?: number,
+    sessionId?: string | null,
   ): Promise<ShellCommandWithSession[]> =>
     isTauriRuntime()
       ? invoke<ShellCommandWithSession[]>("commands_search", {
           text,
           limit: limit ?? null,
+          sessionId: sessionId ?? null,
+        })
+      : Promise.resolve([]),
+  rankedCommands: (opts?: {
+    limit?: number;
+    matching?: string;
+  }): Promise<RankedCommand[]> =>
+    isTauriRuntime()
+      ? invoke<RankedCommand[]>("registry_ranked_commands", {
+          limit: opts?.limit ?? null,
+          matching: opts?.matching ?? null,
         })
       : Promise.resolve([]),
   listSavedCommands: (opts: {

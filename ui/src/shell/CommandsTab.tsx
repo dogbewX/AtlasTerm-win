@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from "react";
 import { IconPlay, IconPlus, IconSearch, IconStar } from "../design/AtlasIcons";
 import { CollapsibleSection, StatusDot } from "../design/AtlasPrimitives";
 import { sessionClient } from "../store/SessionClient";
@@ -7,12 +14,23 @@ import {
   formatDuration,
   type Pane,
   type PaneCommandsPayload,
+  type RankedCommand,
   type SavedCommand,
   type SavedCommandScope,
   type ShellCommandRecord,
   type Workspace,
 } from "../store/sessionTypes";
 import { terminalManager } from "../terminal/TerminalManager";
+import {
+  UNDO_WINDOW_MS,
+  countChipLabel,
+  exitDotStatus,
+  isCommandStarred,
+  isSavedDeleteKey,
+  isUndoShortcut,
+  restoreInput,
+  savedEntryToRemove,
+} from "./commandsModel";
 
 interface CommandsTabProps {
   pane: Pane;
@@ -42,6 +60,13 @@ export function CommandsTab({ pane, section }: CommandsTabProps) {
     recentUnique: [],
     savedSourceIds: [],
   });
+  const [ranked, setRanked] = useState<RankedCommand[]>([]);
+  const [undo, setUndo] = useState<{
+    name: string;
+    entry: SavedCommand;
+    order: string[];
+  } | null>(null);
+  const undoTimer = useRef<number | null>(null);
   const [savedList, setSavedList] = useState<SavedCommand[]>([]);
   const [historyQuery, setHistoryQuery] = useState("");
   const [expandedId, setExpandedId] = useState<number | null>(null);
@@ -57,11 +82,13 @@ export function CommandsTab({ pane, section }: CommandsTabProps) {
 
   const refresh = useCallback(() => {
     void sessionClient
-      .getPaneCommands(pane.id, {
-        limit: 20,
-        matching: historyQuery.trim() || undefined,
-      })
+      .getPaneCommands(pane.id, { limit: 20 })
       .then(setPaneData)
+      .catch(() => {});
+
+    void sessionClient
+      .rankedCommands({ limit: 10, matching: historyQuery.trim() || undefined })
+      .then(setRanked)
       .catch(() => {});
 
     void sessionClient
@@ -148,37 +175,54 @@ export function CommandsTab({ pane, section }: CommandsTabProps) {
     refresh();
   };
 
-  const findSavedForRow = useCallback(
-    (row: ShellCommandRecord): SavedCommand | undefined => {
-      const bySource = savedList.find((c) => c.sourceCommandId === row.id);
-      if (bySource) return bySource;
-      const trimmed = row.command.trim();
-      if (!trimmed) return undefined;
-      return savedList.find(
-        (c) => c.scope === "all" && c.owner === null && c.text.trim() === trimmed,
-      );
-    },
-    [savedList],
-  );
+  const isStarred = (command: string, row: ShellCommandRecord): boolean =>
+    savedSourceSet.has(row.id) || isCommandStarred(savedList, command, [row.id]);
 
-  const isRowStarred = useCallback(
-    (row: ShellCommandRecord): boolean =>
-      savedSourceSet.has(row.id) || findSavedForRow(row) !== undefined,
-    [savedSourceSet, findSavedForRow],
-  );
+  const clearUndoTimer = () => {
+    if (undoTimer.current !== null) {
+      window.clearTimeout(undoTimer.current);
+      undoTimer.current = null;
+    }
+  };
 
-  const handleToggleStar = async (row: ShellCommandRecord) => {
-    const existing = findSavedForRow(row);
+  useEffect(() => clearUndoTimer, []);
+
+  const deleteSaved = async (cmd: SavedCommand) => {
+    const order = savedList.map((c) => c.id);
+    await sessionClient.deleteSavedCommand(cmd.id);
+    clearUndoTimer();
+    setUndo({ name: cmd.name, entry: cmd, order });
+    undoTimer.current = window.setTimeout(() => {
+      undoTimer.current = null;
+      setUndo(null);
+    }, UNDO_WINDOW_MS);
+    refresh();
+  };
+
+  const handleUndo = async () => {
+    if (!undo) return;
+    const { entry, order } = undo;
+    clearUndoTimer();
+    setUndo(null);
+    await sessionClient.saveCommand(restoreInput(entry));
+    await sessionClient.reorderSavedCommands(order);
+    refresh();
+  };
+
+  const handleToggleStar = async (command: string, row: ShellCommandRecord) => {
+    const existing = savedEntryToRemove(savedList, command, [row.id]);
     if (existing) {
-      await sessionClient.deleteSavedCommand(existing.id);
-    } else if (savedSourceSet.has(row.id)) {
+      await deleteSaved(existing);
+      return;
+    }
+    if (savedSourceSet.has(row.id)) {
       await sessionClient.deleteSavedCommandBySource(row.id);
     } else {
       await sessionClient.saveCommand({
         scope: "all",
         owner: null,
-        name: row.command.slice(0, 32),
-        text: row.command,
+        name: command.slice(0, 32),
+        text: command,
         sourceCommandId: row.id,
       });
     }
@@ -190,62 +234,25 @@ export function CommandsTab({ pane, section }: CommandsTabProps) {
     refresh();
   };
 
-  const handleDeleteSaved = async (cmd: SavedCommand) => {
-    await sessionClient.deleteSavedCommand(cmd.id);
-    refresh();
-  };
+  const handleDeleteSaved = (cmd: SavedCommand) => deleteSaved(cmd);
 
-  const exitDotStatus = (row: ShellCommandRecord) => {
-    if (row.endedAt === null) return "working";
-    if (row.exitCode === null || row.exitCode === 0) return "done";
-    return "blocked";
+  const handleRootKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (!isUndoShortcut(e.nativeEvent) || !undo) return;
+    const tag = (e.target as HTMLElement).tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA") return;
+    e.preventDefault();
+    void handleUndo();
   };
 
   return (
-    <div className="atlas-inspector-body">
-      {/* Recent unique commands in this session */}
-      {paneData.recentUnique.length > 0 && (
-        <CollapsibleSection
-          title="RECENT IN SESSION"
-          storageKey="inspector.commands.recent"
-        >
-          <div className="atlas-cmd-list">
-            {paneData.recentUnique.map((row) => {
-              const starred = isRowStarred(row);
-              return (
-                <div
-                  key={row.id}
-                  className="atlas-cmd-row"
-                  title="Click to insert · Ctrl+Click to run"
-                  onClick={(e) =>
-                    void handleSendText(
-                      row.command.slice(0, 28),
-                      row.command,
-                      e.ctrlKey || e.metaKey,
-                    )
-                  }
-                >
-                  <span className="atlas-cmd-play">
-                    <IconPlay size={9} />
-                  </span>
-                  <span className="atlas-cmd-line atlas-mono">{row.command}</span>
-                  <button
-                    type="button"
-                    className={`atlas-cmd-star${starred ? " is-saved" : ""}`}
-                    title={starred ? "Remove from Saved" : "Save command"}
-                    aria-label={starred ? "Unsave command" : "Save command"}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void handleToggleStar(row);
-                    }}
-                  >
-                    <IconStar size={11} filled={starred} />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        </CollapsibleSection>
+    <div className="atlas-inspector-body" onKeyDown={handleRootKeyDown}>
+      {undo && (
+        <div className="atlas-undo-bar" role="status">
+          <span>Deleted {undo.name}</span>
+          <button type="button" className="atlas-link-btn" onClick={() => void handleUndo()}>
+            Undo
+          </button>
+        </div>
       )}
 
       {/* Saved commands */}
@@ -360,6 +367,12 @@ export function CommandsTab({ pane, section }: CommandsTabProps) {
               <div
                 key={cmd.id}
                 className="atlas-saved-row"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget || !isSavedDeleteKey(e.key)) return;
+                  e.preventDefault();
+                  void handleDeleteSaved(cmd);
+                }}
                 title="Click to insert · Ctrl+Click to run · Right-click for options"
                 onClick={(e) =>
                   void handleSendText(cmd.name, cmd.text, e.ctrlKey || e.metaKey)
@@ -397,11 +410,68 @@ export function CommandsTab({ pane, section }: CommandsTabProps) {
                     ∞
                   </span>
                 )}
+                <button
+                  type="button"
+                  className="atlas-saved-remove"
+                  title="Remove from Saved"
+                  aria-label={`Remove ${cmd.name} from Saved`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleDeleteSaved(cmd);
+                  }}
+                >
+                  <IconStar size={11} filled />
+                </button>
               </div>
             ))}
           </div>
         )}
       </CollapsibleSection>
+
+      {/* Recent unique commands in this session */}
+      {paneData.recentUnique.length > 0 && (
+        <CollapsibleSection
+          title="RECENT IN THIS SESSION"
+          storageKey="inspector.commands.recent"
+        >
+          <div className="atlas-cmd-list atlas-recent-scroll">
+            {paneData.recentUnique.map((row) => {
+              const starred = isStarred(row.command, row);
+              return (
+                <div
+                  key={row.id}
+                  className="atlas-cmd-row"
+                  title="Click to insert · Ctrl+Click to run"
+                  onClick={(e) =>
+                    void handleSendText(
+                      row.command.slice(0, 28),
+                      row.command,
+                      e.ctrlKey || e.metaKey,
+                    )
+                  }
+                >
+                  <span className="atlas-cmd-play">
+                    <IconPlay size={9} />
+                  </span>
+                  <span className="atlas-cmd-line atlas-mono">{row.command}</span>
+                  <button
+                    type="button"
+                    className={`atlas-cmd-star${starred ? " is-saved" : ""}`}
+                    title={starred ? "Remove from Saved" : "Save command"}
+                    aria-label={starred ? "Unsave command" : "Save command"}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleToggleStar(row.command, row);
+                    }}
+                  >
+                    <IconStar size={11} filled={starred} />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </CollapsibleSection>
+      )}
 
       {/* Command history */}
       <CollapsibleSection
@@ -414,6 +484,7 @@ export function CommandsTab({ pane, section }: CommandsTabProps) {
             onClick={() =>
               void openSessionsWindow({
                 tab: "commands",
+                sessionId: paneData.sessionId ?? undefined,
                 search: historyQuery.trim() || undefined,
               })
             }
@@ -422,113 +493,114 @@ export function CommandsTab({ pane, section }: CommandsTabProps) {
           </button>
         }
       >
-        {paneData.loggingDisabled ? (
-          <div className="atlas-inspector-muted">
-            Command logging is off for this section.
-          </div>
-        ) : (
-          <div className="atlas-inspector-stack">
-            <div className="atlas-search-wrap">
-              <IconSearch size={11} />
-              <input
-                type="text"
-                className="atlas-search-input"
-                placeholder="Filter command or output…"
-                value={historyQuery}
-                onChange={(e) => setHistoryQuery(e.target.value)}
-              />
+        <div className="atlas-inspector-stack">
+          {paneData.loggingDisabled && (
+            <div className="atlas-inspector-muted">
+              Command logging is off for this section.
             </div>
-
-            {paneData.commands.length === 0 ? (
-              <div className="atlas-inspector-muted">
-                Commands run in PowerShell or Git Bash appear here automatically.
-              </div>
-            ) : (
-              <div className="atlas-cmd-list">
-                {paneData.commands.map((row) => {
-                  const isExpanded = expandedId === row.id;
-                  const starred = isRowStarred(row);
-                  const duration =
-                    row.endedAt !== null ? row.endedAt - row.startedAt : null;
-                  const skippedBytes =
-                    row.truncated && row.output !== null
-                      ? Math.max(0, row.outputBytes - row.output.length)
-                      : 0;
-
-                  return (
-                    <div key={row.id} className="atlas-history-item">
-                      <div
-                        className={`atlas-cmd-row${isExpanded ? " is-expanded" : ""}`}
-                        onClick={() => setExpandedId(isExpanded ? null : row.id)}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          setEditor({
-                            id: null,
-                            name: row.command.slice(0, 32),
-                            text: row.command,
-                            scope: "all",
-                            sourceCommandId: row.id,
-                          });
-                        }}
-                      >
-                        <StatusDot status={exitDotStatus(row)} />
-                        <span className="atlas-cmd-line atlas-mono" title={row.command}>
-                          {row.command}
-                        </span>
-                        <span className="atlas-cmd-dur atlas-mono">
-                          {formatDuration(duration)}
-                        </span>
-                        <button
-                          type="button"
-                          className={`atlas-cmd-star${starred ? " is-saved" : ""}`}
-                          title={starred ? "Remove from Saved" : "Save command"}
-                          aria-label={starred ? "Unsave command" : "Save command"}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleToggleStar(row);
-                          }}
-                        >
-                          <IconStar size={11} filled={starred} />
-                        </button>
-                      </div>
-
-                      {isExpanded && (
-                        <div className="atlas-history-detail">
-                          <div className="atlas-history-meta">
-                            <span>
-                              exit {row.exitCode !== null ? row.exitCode : "—"}
-                            </span>
-                            <span>·</span>
-                            <span className="atlas-mono">{row.cwd || "—"}</span>
-                            <button
-                              type="button"
-                              className="atlas-link-btn"
-                              onClick={() =>
-                                void handleSendText(row.command.slice(0, 24), row.command, true)
-                              }
-                            >
-                              Run again
-                            </button>
-                          </div>
-                          {row.truncated && skippedBytes > 0 && (
-                            <div className="atlas-history-truncated">
-                              … {Math.max(1, Math.round(skippedBytes / 1024))} KB skipped …
-                            </div>
-                          )}
-                          <pre className="atlas-history-output atlas-mono">
-                            {row.output?.trim()
-                              ? row.output
-                              : "(no captured output)"}
-                          </pre>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+          )}
+          <div className="atlas-search-wrap">
+            <IconSearch size={11} />
+            <input
+              type="text"
+              className="atlas-search-input"
+              placeholder="Filter command or output…"
+              value={historyQuery}
+              onChange={(e) => setHistoryQuery(e.target.value)}
+            />
           </div>
-        )}
+
+          {ranked.length === 0 ? (
+            <div className="atlas-inspector-muted">
+              Commands run in PowerShell or Git Bash appear here automatically.
+            </div>
+          ) : (
+            <div className="atlas-cmd-list">
+              {ranked.map(({ command, count, lastRun: row }) => {
+                const isExpanded = expandedId === row.id;
+                const starred = isStarred(command, row);
+                const chip = countChipLabel(count);
+                const duration = row.endedAt !== null ? row.endedAt - row.startedAt : null;
+                const skippedBytes =
+                  row.truncated && row.output !== null
+                    ? Math.max(0, row.outputBytes - row.output.length)
+                    : 0;
+
+                return (
+                  <div key={row.id} className="atlas-history-item">
+                    <div
+                      className={`atlas-cmd-row${isExpanded ? " is-expanded" : ""}`}
+                      title="Double-click to insert · Ctrl+double-click to run"
+                      onClick={() => setExpandedId(isExpanded ? null : row.id)}
+                      onDoubleClick={(e) =>
+                        void handleSendText(command.slice(0, 28), command, e.ctrlKey || e.metaKey)
+                      }
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setEditor({
+                          id: null,
+                          name: command.slice(0, 32),
+                          text: command,
+                          scope: "all",
+                          sourceCommandId: row.id,
+                        });
+                      }}
+                    >
+                      <button
+                        type="button"
+                        className={`atlas-cmd-star${starred ? " is-saved" : ""}`}
+                        title={starred ? "Remove from Saved" : "Save command"}
+                        aria-label={starred ? "Unsave command" : "Save command"}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleToggleStar(command, row);
+                        }}
+                        onDoubleClick={(e) => e.stopPropagation()}
+                      >
+                        <IconStar size={11} filled={starred} />
+                      </button>
+                      <StatusDot status={exitDotStatus(row)} />
+                      <span className="atlas-cmd-line atlas-mono is-tail" title={command}>
+                        <bdi>{command}</bdi>
+                      </span>
+                      {chip && <span className="atlas-cmd-count atlas-mono">{chip}</span>}
+                      <span className="atlas-cmd-dur atlas-mono">
+                        {formatDuration(duration)}
+                      </span>
+                    </div>
+
+                    {isExpanded && (
+                      <div className="atlas-history-detail">
+                        <div className="atlas-history-meta">
+                          <span>exit {row.exitCode !== null ? row.exitCode : "—"}</span>
+                          <span>·</span>
+                          <span className="atlas-mono">{row.cwd || "—"}</span>
+                          <button
+                            type="button"
+                            className="atlas-link-btn"
+                            onClick={() =>
+                              void handleSendText(command.slice(0, 24), command, true)
+                            }
+                          >
+                            Run again
+                          </button>
+                        </div>
+                        {row.truncated && skippedBytes > 0 && (
+                          <div className="atlas-history-truncated">
+                            … {Math.max(1, Math.round(skippedBytes / 1024))} KB skipped …
+                          </div>
+                        )}
+                        <pre className="atlas-history-output atlas-mono">
+                          {row.output?.trim() ? row.output : "(no captured output)"}
+                        </pre>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
       </CollapsibleSection>
 
       {/* Saved command context menu */}

@@ -168,6 +168,7 @@ interface SessionStore {
   toggleZoom(paneId: string): Promise<void>;
   setRatio(splitId: string, ratio: number): Promise<void>;
   updatePaneTitle(paneId: string, title: string): Promise<void>;
+  renamePane(paneId: string, title: string): Promise<void>;
 
   setLayout(shape: 2 | 3 | 4, orientation: GridOrientation, sectionId?: string): Promise<void>;
   fillSlot(tabId: string, slot: number, paneId: string): Promise<void>;
@@ -845,6 +846,14 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       return;
     }
     const payload = await sessionClient.updatePane({ paneId, title });
+    get().applyPayload(payload);
+  },
+
+  async renamePane(paneId, title) {
+    const payload = await sessionClient.updatePane({
+      paneId,
+      customTitle: title.trim(),
+    });
     get().applyPayload(payload);
   },
 
