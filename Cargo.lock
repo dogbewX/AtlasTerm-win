@@ -151,7 +151,6 @@ dependencies = [
  "portable-pty",
  "serde",
  "thiserror 2.0.21",
- "tokio",
  "tracing",
  "windows 0.58.0",
 ]
