@@ -3,7 +3,8 @@
 
 use atlasterm_core::agents::{
     compiled_bundled_manifests, split_command_tokens, AgentDetector, AgentExplanation,
-    AgentManifest, ProcessStop, ProcessTreeProvider, StopResult, StopSignal, StopTargets,
+    AgentManifest, AgentObservation, ProcessInfoRecord, ProcessStop, ProcessTreeProvider,
+    StopResult, StopSignal, StopTargets,
 };
 use atlasterm_core::registry::{
     unix_now_secs, SessionEndReason, SessionRegistry, SessionWorkspaceInfo,
@@ -30,6 +31,10 @@ fn epoch_ms_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Predicate returning `true` when screen-regex detection may override a pane's agent state.
+/// Returns `false` while a directly reported state holds `ReportPrecedence`.
+pub type DetectionGate = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 pub struct AgentMonitorService {
     detector: Arc<Mutex<AgentDetector>>,
     tree: Arc<WindowsProcessTree>,
@@ -40,6 +45,7 @@ pub struct AgentMonitorService {
     seeded_kinds: Arc<Mutex<HashSet<String>>>,
     seeded_path: PathBuf,
     stopped: Arc<AtomicBool>,
+    detection_gate: Mutex<Option<DetectionGate>>,
 }
 
 impl AgentMonitorService {
@@ -67,7 +73,26 @@ impl AgentMonitorService {
             seeded_kinds: Arc::new(Mutex::new(seeded_kinds)),
             seeded_path,
             stopped: Arc::new(AtomicBool::new(false)),
+            detection_gate: Mutex::new(None),
         }
+    }
+
+    /// Registers a `ReportPrecedence` gate consulted by `poll_once` before applying detector state.
+    pub fn set_detection_gate(&self, gate: DetectionGate) {
+        *self
+            .detection_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(gate);
+    }
+
+    /// Returns `true` when screen-regex detection is allowed to update `pane_id`.
+    pub fn is_detection_allowed(&self, pane_id: &str) -> bool {
+        let gate = self
+            .detection_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        gate.is_none_or(|g| g(pane_id))
     }
 
     pub fn bundled_manifests(&self) -> Vec<AgentManifest> {
@@ -123,14 +148,38 @@ impl AgentMonitorService {
         {
             let mut detector = self.detector.lock().expect("detector mutex poisoned");
             for (pane_id, shell_pid) in live {
-                let obs = detector.observe(&pane_id, shell_pid, self.panes.as_ref());
-                observations.push((pane_id, obs));
+                if self.is_detection_allowed(&pane_id) {
+                    let obs = detector.observe(&pane_id, shell_pid, self.panes.as_ref());
+                    observations.push((pane_id, obs));
+                } else {
+                    observations.push((pane_id, None));
+                }
             }
         }
 
+        self.apply_observations(observations)
+    }
+
+    /// Applies detected observations while respecting `ReportPrecedence` and syncing `SessionRegistry`.
+    pub fn apply_observations(
+        &self,
+        observations: Vec<(String, Option<AgentObservation>)>,
+    ) -> (Option<SessionStatePayload>, bool) {
+        if observations.is_empty() {
+            return (None, false);
+        }
+
+        let allowed_flags: Vec<bool> = observations
+            .iter()
+            .map(|(pane_id, _)| self.is_detection_allowed(pane_id))
+            .collect();
+
         let (payload, changed) = self.sessions.mutate_ephemeral(|model| {
             let mut any_changed = false;
-            for (pane_id, obs) in &observations {
+            for ((pane_id, obs), &allowed) in observations.iter().zip(&allowed_flags) {
+                if !allowed {
+                    continue;
+                }
                 if model.set_pane_agent(pane_id, obs.as_ref()) {
                     any_changed = true;
                 }
@@ -146,14 +195,27 @@ impl AgentMonitorService {
         let mut registry_changed = false;
         let mut active = self.active_kinds.lock().expect("active_kinds poisoned");
 
-        for (pane_id, obs) in &observations {
-            match obs {
-                Some(obs) => {
+        for ((pane_id, obs), &allowed) in observations.iter().zip(&allowed_flags) {
+            let effective: Option<(String, atlasterm_core::agents::AgentState, String)> = if allowed
+            {
+                obs.as_ref()
+                    .map(|o| (o.kind_id.clone(), o.state, o.command_line.clone()))
+            } else {
+                // Keep directly reported agent state synced without ending it prematurely.
+                payload.session.find_pane(pane_id).and_then(|p| {
+                    p.agent
+                        .as_ref()
+                        .map(|a| (a.kind_id.clone(), a.state, a.command_line.clone()))
+                })
+            };
+
+            match effective {
+                Some((kind_id, state, command_line)) => {
                     let prev_kind = active.get(pane_id).cloned();
                     let ws_opt = payload.session.workspace_for_pane(pane_id);
                     let pane_opt = payload.session.find_pane(pane_id);
 
-                    if prev_kind.as_deref() != Some(obs.kind_id.as_str()) {
+                    if prev_kind.as_deref() != Some(kind_id.as_str()) {
                         let ws_info = SessionWorkspaceInfo {
                             name: ws_opt
                                 .map(|w| w.name.clone())
@@ -168,36 +230,36 @@ impl AgentMonitorService {
                         let cwd = pane_opt
                             .map(|p| p.cwd.clone())
                             .unwrap_or_else(|| ws_info.root.clone());
-                        let launch_tokens = split_command_tokens(&obs.command_line);
+                        let launch_tokens = split_command_tokens(&command_line);
                         self.registry.agent_started(
                             pane_id,
                             Some(pane_id),
-                            &obs.kind_id,
+                            &kind_id,
                             &launch_tokens,
                             &ws_info,
                             &cwd,
                             now,
                         );
-                        active.insert(pane_id.clone(), obs.kind_id.clone());
+                        active.insert(pane_id.clone(), kind_id.clone());
                         registry_changed = true;
 
                         // Seed manifest / built-in saved commands once per agent kind.
                         let mut seeded = self.seeded_kinds.lock().expect("seeded poisoned");
                         let newly = self.registry.saved_commands().seed_if_needed(
-                            &obs.kind_id,
+                            &kind_id,
                             &manifests,
                             &mut seeded,
                         );
-                        if !newly.is_empty() || seeded.contains(&obs.kind_id) {
+                        if !newly.is_empty() || seeded.contains(&kind_id) {
                             save_seeded_kinds(&self.seeded_path, &seeded);
                         }
                     }
 
                     let branch = ws_opt.and_then(|w| w.branch.clone());
-                    self.registry.state_changed(pane_id, obs.state, branch, now);
+                    self.registry.state_changed(pane_id, state, branch, now);
                 }
                 None => {
-                    if active.remove(pane_id).is_some() {
+                    if allowed && active.remove(pane_id).is_some() {
                         self.registry
                             .agent_ended(pane_id, SessionEndReason::Exited, now);
                         registry_changed = true;
@@ -259,6 +321,18 @@ impl AgentMonitorService {
         let shell_pid = host.pid()?;
         let _ = self.tree.fresh_snapshot();
         ProcessStop::targets(shell_pid, std::process::id(), self.tree.as_ref())
+    }
+
+    /// Returns the foreground occupant's `ProcessInfoRecord` if running, otherwise the shell's.
+    pub fn process_info(&self, pane_id: &str) -> Option<ProcessInfoRecord> {
+        if let Some(targets) = self.stop_targets(pane_id) {
+            return Some(targets.leader);
+        }
+        let shell_pid = self.panes.get(pane_id).ok()?.pid()?;
+        self.tree
+            .fresh_snapshot()
+            .into_iter()
+            .find(|p| p.pid == shell_pid)
     }
 
     /// Re-reads the process tree at send time and executes Interrupt / Terminate / Force Kill.

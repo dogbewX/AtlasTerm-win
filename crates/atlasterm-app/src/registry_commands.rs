@@ -3,17 +3,19 @@
 use atlasterm_core::agents::{format_command, ShellQuotingStyle};
 use atlasterm_core::command_log::SelectionToCommand;
 use atlasterm_core::registry::{
-    unix_now_secs, RankedCommand, ResumeTarget, ResumeTargetResolver, SavedCommand, SavedCommandScope,
-    SessionQuery, SessionRecord, ShellCommandRecord, ShellCommandWithSession,
+    unix_now_secs, RankedCommand, ResumeTarget, ResumeTargetResolver, SavedCommand,
+    SavedCommandScope, SessionQuery, SessionRecord, SessionRegistry, ShellCommandRecord,
+    ShellCommandWithSession,
 };
 use atlasterm_core::session::MutationOutcome;
 use atlasterm_core::terminal::ShellKind;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, State, Theme, WebviewUrl, WebviewWindowBuilder};
 
-use crate::session_manager::SessionStatePayload;
+use crate::session_manager::{SessionManager, SessionStatePayload};
 use crate::AppState;
 
 #[derive(Debug, Clone, Serialize)]
@@ -73,9 +75,9 @@ pub struct ResumeSessionResponse {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ResumePaneCommandEvent {
-    pane_id: String,
-    command: String,
+pub(crate) struct ResumePaneCommandEvent {
+    pub(crate) pane_id: String,
+    pub(crate) command: String,
 }
 
 #[tauri::command]
@@ -374,9 +376,28 @@ pub fn registry_resume_session(
     id: String,
     pick_target: Option<PickSlotTarget>,
 ) -> Result<ResumeSessionResponse, String> {
-    let record = state
-        .registry
-        .get(&id)
+    resume_session(
+        &state.sessions,
+        &state.registry,
+        &state.pending_shell_resumes,
+        &id,
+        pick_target,
+        Some(&app),
+    )
+}
+
+/// Shared history-session resume helper used by both the `registry_resume_session` Tauri command
+/// and `ApiHost`'s `SessionResumer` implementation.
+pub fn resume_session(
+    sessions: &SessionManager,
+    registry: &SessionRegistry,
+    pending_shell_resumes: &Mutex<HashMap<String, String>>,
+    id: &str,
+    pick_target: Option<PickSlotTarget>,
+    app: Option<&AppHandle>,
+) -> Result<ResumeSessionResponse, String> {
+    let record = registry
+        .get(id)
         .ok_or_else(|| format!("session '{id}' not found"))?;
 
     if !record.is_resumable() && !record.is_open() {
@@ -386,9 +407,8 @@ pub fn registry_resume_session(
         ));
     }
 
-    let snapshot = state.sessions.snapshot();
-    let default_shell_kind = state
-        .sessions
+    let snapshot = sessions.snapshot();
+    let default_shell_kind = sessions
         .available_shells()
         .into_iter()
         .find(|s| s.is_default)
@@ -410,12 +430,14 @@ pub fn registry_resume_session(
         if record.is_open() {
             if let Some(existing_pane_id) = record.pane_public_id.as_deref() {
                 if snapshot.session.find_pane(existing_pane_id).is_some() {
-                    let payload = state.sessions.mutate(|m| MutationOutcome {
+                    let payload = sessions.mutate(|m| MutationOutcome {
                         changed: m.fill_slot(&pick.tab_id, pick.slot, existing_pane_id),
                         ..MutationOutcome::default()
                     });
-                    let _ = app.emit("session-updated", payload.clone());
-                    focus_main_window(&app);
+                    if let Some(app) = app {
+                        let _ = app.emit("session-updated", payload.clone());
+                        focus_main_window(app);
+                    }
                     return Ok(ResumeSessionResponse {
                         target: ResumeTarget::FocusPane {
                             pane_id: existing_pane_id.to_string(),
@@ -428,29 +450,28 @@ pub fn registry_resume_session(
             }
         }
 
-        let spec = state
-            .sessions
-            .resolve_shell_spec(None, record.title.clone());
+        let spec = sessions.resolve_shell_spec(None, record.title.clone());
         let cwd = (!record.cwd.trim().is_empty()).then_some(record.cwd.as_str());
-        let payload = state
-            .sessions
-            .mutate(|m| m.create_pane_in_slot(&pick.tab_id, pick.slot, cwd, spec));
+        let payload =
+            sessions.mutate(|m| m.create_pane_in_slot(&pick.tab_id, pick.slot, cwd, spec));
         let new_pane_id = payload.created_id.clone();
         if let Some(ref pid) = new_pane_id {
-            bind_resumed_record(&state, &record, pid);
+            bind_resumed_record(registry, pending_shell_resumes, &record, pid);
         }
-        let _ = app.emit("session-updated", payload.clone());
-        let _ = app.emit("registry-changed", ());
-        if let (Some(pid), Some(cmd)) = (&new_pane_id, &resume_line) {
-            let _ = app.emit(
-                "resume-pane-command",
-                ResumePaneCommandEvent {
-                    pane_id: pid.clone(),
-                    command: cmd.clone(),
-                },
-            );
+        if let Some(app) = app {
+            let _ = app.emit("session-updated", payload.clone());
+            let _ = app.emit("registry-changed", ());
+            if let (Some(pid), Some(cmd)) = (&new_pane_id, &resume_line) {
+                let _ = app.emit(
+                    "resume-pane-command",
+                    ResumePaneCommandEvent {
+                        pane_id: pid.clone(),
+                        command: cmd.clone(),
+                    },
+                );
+            }
+            focus_main_window(app);
         }
-        focus_main_window(&app);
         return Ok(ResumeSessionResponse {
             target: ResumeTarget::NewTab {
                 workspace_id: pick.section_id,
@@ -467,12 +488,14 @@ pub fn registry_resume_session(
 
     match target.clone() {
         ResumeTarget::FocusPane { pane_id } => {
-            let payload = state.sessions.mutate(|m| MutationOutcome {
+            let payload = sessions.mutate(|m| MutationOutcome {
                 changed: m.focus_pane(&pane_id),
                 ..MutationOutcome::default()
             });
-            let _ = app.emit("session-updated", payload.clone());
-            focus_main_window(&app);
+            if let Some(app) = app {
+                let _ = app.emit("session-updated", payload.clone());
+                focus_main_window(app);
+            }
             Ok(ResumeSessionResponse {
                 target: ResumeTarget::FocusPane {
                     pane_id: pane_id.clone(),
@@ -483,29 +506,27 @@ pub fn registry_resume_session(
             })
         }
         ResumeTarget::NewTab { workspace_id } => {
-            let spec = state
-                .sessions
-                .resolve_shell_spec(None, record.title.clone());
+            let spec = sessions.resolve_shell_spec(None, record.title.clone());
             let cwd = (!record.cwd.trim().is_empty()).then_some(record.cwd.as_str());
-            let payload = state
-                .sessions
-                .mutate(|m| m.add_tab(Some(&workspace_id), cwd, spec));
+            let payload = sessions.mutate(|m| m.add_tab(Some(&workspace_id), cwd, spec));
             let new_pane_id = payload.secondary_id.clone();
             if let Some(ref pid) = new_pane_id {
-                bind_resumed_record(&state, &record, pid);
+                bind_resumed_record(registry, pending_shell_resumes, &record, pid);
             }
-            let _ = app.emit("session-updated", payload.clone());
-            let _ = app.emit("registry-changed", ());
-            if let (Some(pid), Some(cmd)) = (&new_pane_id, &resume_line) {
-                let _ = app.emit(
-                    "resume-pane-command",
-                    ResumePaneCommandEvent {
-                        pane_id: pid.clone(),
-                        command: cmd.clone(),
-                    },
-                );
+            if let Some(app) = app {
+                let _ = app.emit("session-updated", payload.clone());
+                let _ = app.emit("registry-changed", ());
+                if let (Some(pid), Some(cmd)) = (&new_pane_id, &resume_line) {
+                    let _ = app.emit(
+                        "resume-pane-command",
+                        ResumePaneCommandEvent {
+                            pane_id: pid.clone(),
+                            command: cmd.clone(),
+                        },
+                    );
+                }
+                focus_main_window(app);
             }
-            focus_main_window(&app);
             Ok(ResumeSessionResponse {
                 target: ResumeTarget::NewTab { workspace_id },
                 session_payload: Some(payload),
@@ -519,37 +540,33 @@ pub fn registry_resume_session(
             } else {
                 atlasterm_core::git::path_leaf_name(&root)
             };
-            let created_sec = state
-                .sessions
-                .mutate(|m| m.create_section(&ws_name, Some(&root)));
+            let created_sec = sessions.mutate(|m| m.create_section(&ws_name, Some(&root)));
             let section_id = created_sec.created_id.clone();
-            let spec = state
-                .sessions
-                .resolve_shell_spec(None, record.title.clone());
+            let spec = sessions.resolve_shell_spec(None, record.title.clone());
             let cwd = if !record.cwd.trim().is_empty() {
                 record.cwd.as_str()
             } else {
                 &root
             };
-            let payload = state
-                .sessions
-                .mutate(|m| m.add_tab(section_id.as_deref(), Some(cwd), spec));
+            let payload = sessions.mutate(|m| m.add_tab(section_id.as_deref(), Some(cwd), spec));
             let new_pane_id = payload.secondary_id.clone();
             if let Some(ref pid) = new_pane_id {
-                bind_resumed_record(&state, &record, pid);
+                bind_resumed_record(registry, pending_shell_resumes, &record, pid);
             }
-            let _ = app.emit("session-updated", payload.clone());
-            let _ = app.emit("registry-changed", ());
-            if let (Some(pid), Some(cmd)) = (&new_pane_id, &resume_line) {
-                let _ = app.emit(
-                    "resume-pane-command",
-                    ResumePaneCommandEvent {
-                        pane_id: pid.clone(),
-                        command: cmd.clone(),
-                    },
-                );
+            if let Some(app) = app {
+                let _ = app.emit("session-updated", payload.clone());
+                let _ = app.emit("registry-changed", ());
+                if let (Some(pid), Some(cmd)) = (&new_pane_id, &resume_line) {
+                    let _ = app.emit(
+                        "resume-pane-command",
+                        ResumePaneCommandEvent {
+                            pane_id: pid.clone(),
+                            command: cmd.clone(),
+                        },
+                    );
+                }
+                focus_main_window(app);
             }
-            focus_main_window(&app);
             Ok(ResumeSessionResponse {
                 target: ResumeTarget::NewWorkspace { root },
                 session_payload: Some(payload),
@@ -566,18 +583,20 @@ pub fn registry_resume_session(
     }
 }
 
-fn bind_resumed_record(state: &AppState, record: &SessionRecord, new_pane_id: &str) {
+fn bind_resumed_record(
+    registry: &SessionRegistry,
+    pending_shell_resumes: &Mutex<HashMap<String, String>>,
+    record: &SessionRecord,
+    new_pane_id: &str,
+) {
     let now = unix_now_secs();
     if record.is_shell() {
-        state
-            .pending_shell_resumes
+        pending_shell_resumes
             .lock()
             .expect("pending_shell_resumes poisoned")
             .insert(new_pane_id.to_string(), record.id.clone());
     } else {
-        state
-            .registry
-            .resumed(&record.id, new_pane_id, Some(new_pane_id), &record.cwd, now);
+        registry.resumed(&record.id, new_pane_id, Some(new_pane_id), &record.cwd, now);
     }
 }
 

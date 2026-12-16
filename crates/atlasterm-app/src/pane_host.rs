@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -66,6 +66,7 @@ pub struct PaneHost {
     credit: Arc<InFlightCredit>,
     resize_tx: watch::Sender<PaneSize>,
     shutdown: Arc<AtomicBool>,
+    output_signal: Arc<(Mutex<u64>, Condvar)>,
 }
 
 impl PaneHost {
@@ -85,12 +86,58 @@ impl PaneHost {
     pub fn read_screen(&self, last_lines: usize) -> Vec<String> {
         let parser = self.screen.lock().expect("vt100 mutex poisoned");
         let screen = parser.screen();
-        let rows = screen.size().0;
-        let mut lines = Vec::with_capacity(usize::from(rows));
-        for row in 0..rows {
-            lines.push(screen.rows(0, screen.size().1).nth(usize::from(row)).unwrap_or_default());
+        let (_rows, cols) = screen.size();
+        let lines: Vec<String> = screen.rows(0, cols).collect();
+        ScreenText::tail(&lines, last_lines)
+    }
+
+    /// Reads the most recent `last_lines` across scrollback and the visible viewport.
+    pub fn read_recent(&self, last_lines: usize) -> Vec<String> {
+        if last_lines == 0 {
+            return Vec::new();
+        }
+        let mut parser = self.screen.lock().expect("vt100 mutex poisoned");
+        let (rows, cols) = parser.screen().size();
+        let rows_usize = usize::from(rows);
+        let mut lines = Vec::new();
+        if rows_usize > 0 {
+            parser.set_scrollback(usize::MAX);
+            let max_scroll = parser.screen().scrollback();
+            let mut offset = max_scroll.min(last_lines);
+            while offset > 0 {
+                parser.set_scrollback(offset);
+                let take = offset.min(rows_usize);
+                lines.extend(parser.screen().rows(0, cols).take(take));
+                offset -= take;
+            }
+            parser.set_scrollback(0);
+            lines.extend(parser.screen().rows(0, cols));
         }
         ScreenText::tail(&lines, last_lines)
+    }
+
+    /// Blocks until new ConPTY output is processed into the VT shadow or `timeout` elapses.
+    pub fn wait_for_output_change(&self, timeout: Duration) -> bool {
+        let (lock, cvar) = &*self.output_signal;
+        let start_gen = *lock.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + timeout;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *guard == start_gen {
+            if self.shutdown.load(Ordering::SeqCst) {
+                return false;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (next, res) = cvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+            if res.timed_out() {
+                return *guard != start_gen;
+            }
+        }
+        true
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -105,6 +152,9 @@ impl PaneHost {
         if !self.shutdown.swap(true, Ordering::SeqCst) {
             self.credit.close();
             self.handle.kill();
+            let (lock, cvar) = &*self.output_signal;
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            cvar.notify_all();
         }
     }
 }
@@ -171,6 +221,7 @@ impl PaneRegistry {
         )));
         let credit = Arc::new(InFlightCredit::new(MAX_IN_FLIGHT_BYTES));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let output_signal = Arc::new((Mutex::new(0u64), Condvar::new()));
         let (resize_tx, resize_rx) = watch::channel(size);
 
         let (raw_tx, raw_rx) = mpsc::channel::<Vec<u8>>(RAW_CHANNEL_CAPACITY);
@@ -195,6 +246,7 @@ impl PaneRegistry {
             Arc::clone(&screen),
             Arc::clone(&credit),
             Arc::clone(&shutdown),
+            Arc::clone(&output_signal),
             sink,
             command_sink,
             exit_sink,
@@ -224,6 +276,7 @@ impl PaneRegistry {
             credit,
             resize_tx,
             shutdown,
+            output_signal,
         });
 
         self.panes
@@ -351,6 +404,7 @@ async fn run_output_pipeline(
     screen: Arc<Mutex<vt100::Parser>>,
     credit: Arc<InFlightCredit>,
     shutdown: Arc<AtomicBool>,
+    output_signal: Arc<(Mutex<u64>, Condvar)>,
     sink: FrameSink,
     command_sink: Option<CommandLogSink>,
     exit_sink: Option<PaneExitSink>,
@@ -387,6 +441,12 @@ async fn run_output_pipeline(
                                 None
                             }
                         };
+                        {
+                            let (lock, cvar) = &*output_signal;
+                            let mut gen = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            *gen = gen.wrapping_add(1);
+                            cvar.notify_all();
+                        }
 
                         if let Some(title) = new_title {
                             if channel_open && !sink(encode_title(&title)) {
