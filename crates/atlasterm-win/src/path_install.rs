@@ -77,12 +77,11 @@ pub fn path_contains(value: &str, dir: &str) -> bool {
 
 /// Appends `dir` to `value` without doubling `;`, reordering entries or expanding `%VAR%` text.
 pub fn append_path_entry(value: &str, dir: &str) -> String {
-    if value.trim().is_empty() {
+    let head = value.trim_end_matches(';');
+    if head.trim().is_empty() {
         dir.to_string()
-    } else if value.ends_with(';') {
-        format!("{value}{dir}")
     } else {
-        format!("{value};{dir}")
+        format!("{head};{dir}")
     }
 }
 
