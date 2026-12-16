@@ -42,7 +42,8 @@ mod imp {
     use windows::Win32::Networking::WinHttp::{
         WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
         WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-        WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_INTERNET_SCHEME_HTTPS, URL_COMPONENTS,
+        WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_INTERNET_SCHEME_HTTP,
+        WINHTTP_INTERNET_SCHEME_HTTPS, URL_COMPONENTS,
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DISABLE_COOKIES, WINHTTP_FLAG_REFRESH,
         WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_DISABLE_FEATURE,
         WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
@@ -102,6 +103,12 @@ mod imp {
             .map_err(|e| format!("invalid URL: {e}"))?;
         if parts.lpszHostName.is_null() || parts.dwHostNameLength == 0 {
             return Err("URL has no host".to_string());
+        }
+        // WinHttpCrackUrl accepts other schemes (e.g. ftp); only http/https may be fetched.
+        if parts.nScheme != WINHTTP_INTERNET_SCHEME_HTTP
+            && parts.nScheme != WINHTTP_INTERNET_SCHEME_HTTPS
+        {
+            return Err("unsupported URL scheme".to_string());
         }
         let secure = parts.nScheme == WINHTTP_INTERNET_SCHEME_HTTPS;
         // SAFETY: WinHTTP returned (pointer, length) pairs into `url_w`.
