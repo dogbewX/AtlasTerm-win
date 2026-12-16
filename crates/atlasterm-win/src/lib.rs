@@ -6,6 +6,8 @@
 
 pub mod conpty;
 pub mod git_probe;
+pub mod pipe_client;
+pub mod pipe_server;
 pub mod process_stop;
 pub mod process_tree;
 pub mod shells;
