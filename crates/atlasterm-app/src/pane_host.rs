@@ -93,51 +93,13 @@ impl PaneHost {
 
     /// Reads the most recent `last_lines` across scrollback and the visible viewport.
     pub fn read_recent(&self, last_lines: usize) -> Vec<String> {
-        if last_lines == 0 {
-            return Vec::new();
-        }
         let mut parser = self.screen.lock().expect("vt100 mutex poisoned");
-        let (rows, cols) = parser.screen().size();
-        let rows_usize = usize::from(rows);
-        let mut lines = Vec::new();
-        if rows_usize > 0 {
-            parser.set_scrollback(usize::MAX);
-            let max_scroll = parser.screen().scrollback();
-            let mut offset = max_scroll.min(last_lines);
-            while offset > 0 {
-                parser.set_scrollback(offset);
-                let take = offset.min(rows_usize);
-                lines.extend(parser.screen().rows(0, cols).take(take));
-                offset -= take;
-            }
-            parser.set_scrollback(0);
-            lines.extend(parser.screen().rows(0, cols));
-        }
-        ScreenText::tail(&lines, last_lines)
+        read_recent_from_parser(&mut parser, last_lines)
     }
 
     /// Blocks until new ConPTY output is processed into the VT shadow or `timeout` elapses.
     pub fn wait_for_output_change(&self, timeout: Duration) -> bool {
-        let (lock, cvar) = &*self.output_signal;
-        let start_gen = *lock.lock().unwrap_or_else(|e| e.into_inner());
-        let deadline = Instant::now() + timeout;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while *guard == start_gen {
-            if self.shutdown.load(Ordering::SeqCst) {
-                return false;
-            }
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return false;
-            };
-            let (next, res) = cvar
-                .wait_timeout(guard, remaining)
-                .unwrap_or_else(|e| e.into_inner());
-            guard = next;
-            if res.timed_out() {
-                return *guard != start_gen;
-            }
-        }
-        true
+        wait_for_output_signal(&self.output_signal, &self.shutdown, timeout)
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -441,12 +403,7 @@ async fn run_output_pipeline(
                                 None
                             }
                         };
-                        {
-                            let (lock, cvar) = &*output_signal;
-                            let mut gen = lock.lock().unwrap_or_else(|e| e.into_inner());
-                            *gen = gen.wrapping_add(1);
-                            cvar.notify_all();
-                        }
+                        notify_output_signal(&output_signal);
 
                         if let Some(title) = new_title {
                             if channel_open && !sink(encode_title(&title)) {
@@ -592,6 +549,100 @@ fn short_id(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
 }
 
+/// Reads the most recent `last_lines` across scrollback and the visible viewport from a
+/// `vt100::Parser`.
+///
+/// Works around a `vt100 0.15.2` bug where `Grid::visible_rows` computes
+/// `rows_len - scrollback_offset` without saturating, which underflows in debug builds whenever
+/// `scrollback_offset > rows_len`. When more scrollback rows are needed than the current viewport
+/// height, the parser's row count is temporarily expanded to `needed_scroll` (keeping `cols`
+/// unchanged) so `scrollback_offset <= rows_len` always holds, and then restored to `(rows, cols)`
+/// with scrollback reset to `0`.
+fn read_recent_from_parser(parser: &mut vt100::Parser, last_lines: usize) -> Vec<String> {
+    if last_lines == 0 {
+        return Vec::new();
+    }
+    let (rows, cols) = parser.screen().size();
+    if rows == 0 || cols == 0 {
+        return Vec::new();
+    }
+
+    parser.set_scrollback(0);
+    let viewport: Vec<String> = parser.screen().rows(0, cols).collect();
+    let viewport_trimmed_len = viewport
+        .iter()
+        .rposition(|line| !line.trim().is_empty())
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    if viewport_trimmed_len >= last_lines {
+        return viewport[viewport_trimmed_len - last_lines..viewport_trimmed_len].to_vec();
+    }
+
+    parser.set_scrollback(usize::MAX);
+    let max_scroll = parser.screen().scrollback();
+    parser.set_scrollback(0);
+
+    let needed_scroll = if viewport_trimmed_len == 0 {
+        max_scroll.min(usize::from(u16::MAX))
+    } else {
+        max_scroll
+            .min(last_lines - viewport_trimmed_len)
+            .min(usize::from(u16::MAX))
+    };
+    if needed_scroll == 0 {
+        return ScreenText::tail(&viewport, last_lines);
+    }
+
+    let temp_rows = u16::try_from(needed_scroll).unwrap_or(u16::MAX);
+    let expanded = temp_rows > rows;
+    if expanded {
+        parser.set_size(temp_rows, cols);
+    }
+    parser.set_scrollback(needed_scroll);
+    let mut lines: Vec<String> = parser.screen().rows(0, cols).take(needed_scroll).collect();
+    parser.set_scrollback(0);
+    if expanded {
+        parser.set_size(rows, cols);
+    }
+
+    lines.extend(viewport);
+    ScreenText::tail(&lines, last_lines)
+}
+
+fn notify_output_signal(output_signal: &(Mutex<u64>, Condvar)) {
+    let (lock, cvar) = output_signal;
+    let mut gen = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *gen = gen.wrapping_add(1);
+    cvar.notify_all();
+}
+
+fn wait_for_output_signal(
+    output_signal: &(Mutex<u64>, Condvar),
+    shutdown: &AtomicBool,
+    timeout: Duration,
+) -> bool {
+    let (lock, cvar) = output_signal;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let start_gen = *guard;
+    let deadline = Instant::now() + timeout;
+    while *guard == start_gen {
+        if shutdown.load(Ordering::SeqCst) {
+            return false;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        let (next, res) = cvar
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next;
+        if res.timed_out() {
+            return *guard != start_gen;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -701,5 +752,118 @@ mod tests {
         assert_eq!(host.current_size(), PaneSize { cols: 115, rows: 42 });
 
         registry.close_all();
+    }
+
+    #[test]
+    fn read_recent_returns_tail_across_scrollback_without_underflow() {
+        let mut parser = vt100::Parser::new(5, 20, VT_SCROLLBACK_LINES);
+        for i in 1..=100 {
+            parser.process(format!("line-{i:03}\r\n").as_bytes());
+        }
+
+        assert!(read_recent_from_parser(&mut parser, 0).is_empty());
+
+        // Below viewport height (5)
+        let tail_3 = read_recent_from_parser(&mut parser, 3);
+        assert_eq!(tail_3, vec!["line-098", "line-099", "line-100"]);
+
+        // Equal to viewport height (5)
+        let tail_5 = read_recent_from_parser(&mut parser, 5);
+        assert_eq!(
+            tail_5,
+            vec!["line-096", "line-097", "line-098", "line-099", "line-100"]
+        );
+
+        // Above viewport height (20 > 5) — previously panicked in vt100 0.15.2 debug builds
+        let tail_20 = read_recent_from_parser(&mut parser, 20);
+        let expected_20: Vec<String> = (81..=100).map(|i| format!("line-{i:03}")).collect();
+        assert_eq!(tail_20, expected_20);
+
+        // Above total output (150 > 100)
+        let tail_150 = read_recent_from_parser(&mut parser, 150);
+        let expected_100: Vec<String> = (1..=100).map(|i| format!("line-{i:03}")).collect();
+        assert_eq!(tail_150, expected_100);
+
+        // Parser dimensions, scrollback offset, and subsequent output must remain intact.
+        assert_eq!(parser.screen().size(), (5, 20));
+        assert_eq!(parser.screen().scrollback(), 0);
+        parser.process(b"line-101\r\n");
+        let tail_8 = read_recent_from_parser(&mut parser, 8);
+        let expected_8: Vec<String> = (94..=101).map(|i| format!("line-{i:03}")).collect();
+        assert_eq!(tail_8, expected_8);
+
+        // Trailing blank lines pushing all content into scrollback still return the exact tail.
+        parser.process(b"\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n");
+        let tail_after_blanks = read_recent_from_parser(&mut parser, 6);
+        let expected_6: Vec<String> = (96..=101).map(|i| format!("line-{i:03}")).collect();
+        assert_eq!(tail_after_blanks, expected_6);
+        assert_eq!(parser.screen().size(), (5, 20));
+        assert_eq!(parser.screen().scrollback(), 0);
+    }
+
+    #[tokio::test]
+    async fn wait_for_output_change_returns_true_after_output_and_false_on_timeout() {
+        let screen = Arc::new(Mutex::new(vt100::Parser::new(5, 40, VT_SCROLLBACK_LINES)));
+        let credit = Arc::new(InFlightCredit::new(MAX_IN_FLIGHT_BYTES));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let output_signal = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let (raw_tx, raw_rx) = mpsc::channel::<Vec<u8>>(RAW_CHANNEL_CAPACITY);
+        let (exit_tx, exit_rx) = oneshot::channel::<i32>();
+        let sink: FrameSink = Arc::new(|_| true);
+
+        let pipeline = tokio::spawn(run_output_pipeline(
+            "wait-test-pane".to_string(),
+            raw_rx,
+            exit_rx,
+            Arc::clone(&screen),
+            Arc::clone(&credit),
+            Arc::clone(&shutdown),
+            Arc::clone(&output_signal),
+            sink,
+            None,
+            None,
+        ));
+
+        // 1. No output arrives before timeout -> returns false.
+        let sig_timeout = Arc::clone(&output_signal);
+        let sd_timeout = Arc::clone(&shutdown);
+        let timed_out = tokio::task::spawn_blocking(move || {
+            wait_for_output_signal(&sig_timeout, &sd_timeout, Duration::from_millis(40))
+        })
+        .await
+        .expect("timeout waiter task panicked");
+        assert!(!timed_out, "expected timeout to return false");
+
+        // 2. Output processed while waiting -> returns true.
+        let sig_wake = Arc::clone(&output_signal);
+        let sd_wake = Arc::clone(&shutdown);
+        let waiter = tokio::task::spawn_blocking(move || {
+            wait_for_output_signal(&sig_wake, &sd_wake, Duration::from_secs(2))
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        raw_tx
+            .send(b"output-arrived\r\n".to_vec())
+            .await
+            .expect("send chunk");
+        let changed = waiter.await.expect("wake waiter task panicked");
+        assert!(changed, "expected output change to return true");
+
+        {
+            let mut parser = screen.lock().expect("vt100 mutex poisoned");
+            let lines = read_recent_from_parser(&mut parser, 5);
+            assert!(
+                lines.iter().any(|l| l.contains("output-arrived")),
+                "expected VT shadow to contain processed output: {lines:?}"
+            );
+        }
+
+        // Clean shutdown of the pipeline task.
+        shutdown.store(true, Ordering::SeqCst);
+        drop(raw_tx);
+        let _ = exit_tx.send(0);
+        timeout(Duration::from_secs(2), pipeline)
+            .await
+            .expect("pipeline should finish promptly")
+            .expect("pipeline task panicked");
     }
 }
