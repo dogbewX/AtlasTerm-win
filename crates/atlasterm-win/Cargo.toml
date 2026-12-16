@@ -10,7 +10,6 @@ atlasterm-core = { path = "../atlasterm-core" }
 portable-pty.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
 tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]

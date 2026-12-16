@@ -359,6 +359,7 @@ mod tests {
 
     #[test]
     fn spawn_powershell_executes_command_and_exits_cleanly() {
+        let _serial = crate::lock_child_process_tests();
         let spawned = ConPtySession::spawn(ConPtyConfig::new(
             "test-pane-echo",
             PaneSize::clamped(100, 30),
@@ -428,6 +429,7 @@ mod tests {
 
     #[test]
     fn resize_updates_size_and_deduplicates_identical_dimensions() {
+        let _serial = crate::lock_child_process_tests();
         let spawned = ConPtySession::spawn(ConPtyConfig::new(
             "test-pane-resize",
             PaneSize::clamped(80, 24),
@@ -460,6 +462,7 @@ mod tests {
 
     #[test]
     fn kill_terminates_running_shell_promptly() {
+        let _serial = crate::lock_child_process_tests();
         let spawned = ConPtySession::spawn(ConPtyConfig::new(
             "test-pane-kill",
             PaneSize::clamped(80, 24),

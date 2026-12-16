@@ -85,6 +85,7 @@ mod tests {
 
     #[test]
     fn terminates_child_process_without_affecting_parent() {
+        let _serial = crate::lock_child_process_tests();
         // Isolate our own parent->child subtree instead of targeting `std::process::id()`,
         // so parallel unit tests spawning sibling child processes are never terminated.
         let parent = Command::new("cmd.exe")
