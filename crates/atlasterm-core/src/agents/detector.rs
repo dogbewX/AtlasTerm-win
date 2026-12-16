@@ -388,11 +388,20 @@ impl AgentDetector {
         })
     }
 
-    /// Picks the best matching agent descendant of `shell_pid`: prefers non-wrapper
-    /// processes over `cmd.exe`/`pwsh.exe` shims, then deepest matching descendant.
+    /// Picks the best matching agent descendant of `shell_pid`. `"env"` matches outrank all
+    /// others (non-wrapper, then shallowest, then lowest pid, since children inherit the hint).
+    /// Otherwise prefers non-wrapper processes over `cmd.exe`/`pwsh.exe` shims, then deepest.
     fn find_agent(&self, shell_pid: u32) -> Option<(ProcessInfoRecord, usize, &'static str)> {
         let descendants = self.process_tree.descendants_with_depth(shell_pid);
         let mut best: Option<(ProcessInfoRecord, usize, &'static str, bool, usize)> = None;
+        // Higher tuple wins; env matches always beat non-env matches.
+        let rank = |rule: &str, non_wrapper: bool, depth: usize, pid: u32| {
+            if rule == "env" {
+                (1u8, non_wrapper, std::cmp::Reverse(depth), std::cmp::Reverse(pid))
+            } else {
+                (0u8, non_wrapper, std::cmp::Reverse(usize::MAX - depth), std::cmp::Reverse(0))
+            }
+        };
 
         for (depth, proc) in descendants {
             if let Some((compiled, rule)) = match_process_to_manifest(&proc, &self.manifests) {
@@ -405,8 +414,9 @@ impl AgentDetector {
 
                 let replace = match &best {
                     None => true,
-                    Some((_, _, _, best_non_wrapper, best_depth)) => {
-                        (is_non_wrapper, depth) > (*best_non_wrapper, *best_depth)
+                    Some((best_proc, _, best_rule, best_non_wrapper, best_depth)) => {
+                        rank(rule, is_non_wrapper, depth, proc.pid)
+                            > rank(best_rule, *best_non_wrapper, *best_depth, best_proc.pid)
                     }
                 };
                 if replace {
@@ -472,6 +482,7 @@ mod tests {
                 name: "pwsh.exe".to_string(),
                 command_line: "pwsh.exe".to_string(),
                 start_time_ms: 1,
+                env_agent_hint: None,
             },
             ProcessInfoRecord {
                 pid: 42,
@@ -479,6 +490,7 @@ mod tests {
                 name: "claude.exe".to_string(),
                 command_line: "claude.exe".to_string(),
                 start_time_ms: 2,
+                env_agent_hint: None,
             },
         ]));
         let screen = DynamicScreen(Mutex::new(vec!["Thinking through plan...".to_string()]));
@@ -528,5 +540,30 @@ mod tests {
         let explanation = detector.explain_pane("p1").expect("explanation available");
         assert_eq!(explanation.kind_id, "claude");
         assert!(!explanation.transitions.is_empty());
+    }
+
+    #[test]
+    fn find_agent_env_hint_prefers_shallowest_non_wrapper() {
+        let rec = |pid: u32, ppid: u32, name: &str| ProcessInfoRecord {
+            pid,
+            ppid,
+            name: name.to_string(),
+            command_line: name.to_string(),
+            start_time_ms: pid as u64,
+            env_agent_hint: Some("claude".to_string()),
+        };
+        let tree = Arc::new(StaticTree(vec![
+            rec(10, 1, "cmd.exe"),
+            rec(20, 10, "node.exe"),
+            rec(30, 20, "esbuild.exe"),
+        ]));
+        let detector = AgentDetector::new(
+            compiled_bundled_manifests(),
+            tree,
+            Arc::new(|| 0u64),
+        );
+        let (proc, _, rule) = detector.find_agent(1).expect("env agent");
+        assert_eq!(rule, "env");
+        assert_eq!(proc.pid, 20);
     }
 }
