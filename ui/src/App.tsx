@@ -1,7 +1,11 @@
 import { useEffect, useState } from "react";
 import { matchWindowsShortcut } from "./keys/keymap";
+import { AboutModal } from "./shell/AboutModal";
+import { ClipboardWriteModal } from "./shell/ClipboardWriteModal";
+import { DefaultFolderModal } from "./shell/DefaultFolderModal";
 import { Inspector } from "./shell/Inspector";
 import { IntegrationOfferModal } from "./shell/IntegrationOfferModal";
+import { LicenseGateModal } from "./shell/LicenseGateModal";
 import { MultilinePasteModal } from "./shell/MultilinePasteModal";
 import { NewAgentModal } from "./shell/NewAgentModal";
 import { NewSectionModal } from "./shell/NewSectionModal";
@@ -11,12 +15,15 @@ import { Sidebar } from "./shell/Sidebar";
 import { SplitTree } from "./shell/SplitTree";
 import { TabBar } from "./shell/TabBar";
 import { Toolbar } from "./shell/Toolbar";
+import { UpdateBanner } from "./shell/UpdateBanner";
+import { UpdateDialog } from "./shell/UpdateDialog";
 import {
   getFocusedSection,
   getSelectedTab,
   useSessionStore,
 } from "./store/sessionStore";
 import { integrationClient } from "./store/SessionClient";
+import { useLaunchPhase, useSettingsStore } from "./store/settingsStore";
 import { collectPanes, tabDisplayTitle } from "./store/sessionTypes";
 
 const DEFAULT_SIDEBAR_WIDTH = 220;
@@ -48,6 +55,7 @@ export function App() {
   const theme = useSessionStore((s) => s.theme);
   const initialize = useSessionStore((s) => s.initialize);
   const openNewSessionPicker = useSessionStore((s) => s.openNewSessionPicker);
+  const phase = useLaunchPhase();
 
   const [sidebarWidth, setSidebarWidth] = useState(() =>
     readStoredWidth(
@@ -106,13 +114,19 @@ export function App() {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
 
+  // Preferences and the launch gate load before any terminal is created.
+  useEffect(() => {
+    void useSettingsStore.getState().load({ window: "main" });
+  }, []);
+
   useEffect(() => {
     void initialize();
   }, [initialize]);
 
-  // First-launch integration offer: ask Rust once which agent hooks to offer.
+  // First-launch integration offer: ask Rust once which agent hooks to offer, only after
+  // the EULA gate and the Default Folder prompt have closed.
   useEffect(() => {
-    if (!initialized) {
+    if (!initialized || phase !== "ready") {
       return;
     }
     let cancelled = false;
@@ -127,11 +141,22 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [initialized]);
+  }, [initialized, phase]);
 
   // Global Windows keyboard shortcut router (docs/ARCHITECTURE.md section 4.5).
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      const settings = useSettingsStore.getState();
+      if (
+        !settings.launch ||
+        settings.launch.phase !== "ready" ||
+        !settings.launch.eula_accepted ||
+        settings.aboutOpen ||
+        settings.updateDialog ||
+        settings.clipboardRequest
+      ) {
+        return;
+      }
       const state = useSessionStore.getState();
       if (
         state.newSessionTarget ||
@@ -236,6 +261,9 @@ export function App() {
             void state.stopPaneProcess(focusedPaneId, "interrupt");
           }
           break;
+        case "openSettings":
+          void settings.openSettings();
+          break;
       }
     };
 
@@ -251,7 +279,23 @@ export function App() {
     document.title = `AtlasTerm — ${label}`;
   }, [tab, section]);
 
-  if (!initialized || !session) {
+  if (phase === "eula") {
+    return (
+      <div className="atlas-shell atlas-gate-shell">
+        <LicenseGateModal />
+      </div>
+    );
+  }
+
+  if (phase === "defaultFolder") {
+    return (
+      <div className="atlas-shell atlas-gate-shell">
+        <DefaultFolderModal />
+      </div>
+    );
+  }
+
+  if (phase === null || !initialized || !session) {
     return (
       <div className="atlas-shell atlas-loading">
         <span>Loading session…</span>
@@ -284,6 +328,7 @@ export function App() {
         )}
 
         <main className="atlas-main">
+          <UpdateBanner />
           <TabBar />
           <div className="atlas-stage">
             {tab ? (
@@ -347,6 +392,9 @@ export function App() {
       <MultilinePasteModal />
       <IntegrationOfferModal />
       <PaneContextMenu />
+      <AboutModal />
+      <UpdateDialog />
+      <ClipboardWriteModal />
     </div>
   );
 }

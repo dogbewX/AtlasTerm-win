@@ -10,6 +10,7 @@ import {
 } from "../design/AtlasIcons";
 import { CollapsibleSection, StatusDot } from "../design/AtlasPrimitives";
 import { useSessionStore } from "../store/sessionStore";
+import { useSettingsStore } from "../store/settingsStore";
 import { createPressHold, type PressHold } from "./pressHold";
 import "../styles/sidebar-hold.css";
 import {
@@ -34,6 +35,7 @@ interface RowRef {
 const rowKey = (r: RowRef) => `${r.kind}:${r.id}`;
 
 export function Sidebar({ width }: { width?: number }) {
+  const defaultFolderMissing = useSettingsStore((s) => s.launch?.default_folder_missing ?? false);
   const session = useSessionStore((s) => s.session);
   const sidebar = useSessionStore((s) => s.sidebar);
   const unreadPaneIds = useSessionStore((s) => s.unreadPaneIds);
@@ -590,6 +592,11 @@ export function Sidebar({ width }: { width?: number }) {
           >
             Rename…
           </button>
+        </div>
+      )}
+      {defaultFolderMissing && (
+        <div className="atlas-sidebar-notice" role="status">
+          Saved folder is missing; using Home.
         </div>
       )}
     </aside>
