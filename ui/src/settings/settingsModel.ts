@@ -190,7 +190,7 @@ export function updateBannerText(version: string): string {
 }
 
 export function updateDialogText(
-  info: Pick<UpdateInfo, "version" | "current" | "released">,
+  info: UpdateInfo,
 ): { title: string; body: string } {
   const released = info.released ? ` Released ${info.released}.` : "";
   return {
