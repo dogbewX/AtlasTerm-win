@@ -1,4 +1,4 @@
-import type { GitStatus, Session, Workspace } from "../store/sessionTypes";
+import type { BootstrapPreview, GitStatus, Session, Workspace } from "../store/sessionTypes";
 
 function pad2(n: number): string {
   return String(n).padStart(2, "0");
@@ -49,4 +49,18 @@ export function formatAheadBehind(status: GitStatus): string {
 /** `Clean` or `N changed`. */
 export function formatDirty(n: number): string {
   return n > 0 ? `${n} changed` : "Clean";
+}
+
+/**
+ * The `bootstrap` flag sent with `worktree_create`. While the preview is
+ * unknown (still loading or failed) this is `null` so the backend applies its
+ * own default (bootstrap when a config exists); otherwise it reflects the
+ * checkbox, which is forced off when no config was found.
+ */
+export function bootstrapRequestFlag(
+  preview: BootstrapPreview | null,
+  checked: boolean,
+): boolean | null {
+  if (!preview) return null;
+  return Boolean(preview.config) && checked;
 }
