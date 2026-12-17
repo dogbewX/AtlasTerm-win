@@ -2351,3 +2351,90 @@ body,
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* Managed git worktrees (spec 06) */
+.atlas-worktree-modal {
+  width: min(560px, calc(100vw - 48px));
+}
+
+.atlas-modal-error,
+.atlas-inspector-error {
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--atlas-danger);
+  user-select: text;
+  word-break: break-word;
+}
+
+.atlas-checkbox-label.is-disabled {
+  color: var(--atlas-ink-muted);
+  cursor: default;
+}
+
+.atlas-worktree-bootstrap-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--atlas-space-8);
+}
+
+.atlas-worktree-dest {
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--atlas-ink-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.atlas-worktree-preview {
+  margin: 0;
+  padding: var(--atlas-space-6) var(--atlas-space-8);
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 160px;
+  overflow-y: auto;
+  border: 1px solid var(--atlas-border-subtle);
+  border-radius: var(--atlas-radius-md);
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--atlas-ink);
+}
+
+.atlas-worktree-preview li {
+  display: flex;
+  gap: var(--atlas-space-6);
+  min-width: 0;
+}
+
+.atlas-worktree-preview li.is-skip {
+  color: var(--atlas-ink-muted);
+}
+
+.atlas-worktree-preview-kind {
+  flex: 0 0 40px;
+  color: var(--atlas-ink-muted);
+}
+
+.atlas-worktree-preview-reason {
+  margin-left: auto;
+  color: var(--atlas-ink-muted);
+}
+
+.atlas-worktree-preview-empty {
+  color: var(--atlas-ink-muted);
+}
+
+.atlas-worktree-facts {
+  display: flex;
+  flex-direction: column;
+  gap: var(--atlas-space-4);
+}
+
+.atlas-worktree-note {
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--atlas-ink-muted);
+}

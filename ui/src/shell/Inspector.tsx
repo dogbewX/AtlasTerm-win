@@ -13,12 +13,16 @@ import {
   formatRelativeTime,
   paneDisplayTitle,
   type AgentExplanation,
+  type GitStatus,
   type SessionRecord,
   type StopTargets,
 } from "../store/sessionTypes";
 import { tauriPtyTransport } from "../terminal/PtyClient";
 import { terminalManager, type PaneRuntimeState } from "../terminal/TerminalManager";
 import { CommandsTab } from "./CommandsTab";
+import { formatAheadBehind, formatDirty } from "./worktreeModel";
+
+const GIT_STATUS_REFRESH_MS = 10_000;
 
 function LabeledField({
   label,
@@ -65,6 +69,13 @@ export function Inspector({ width }: { width?: number }) {
   const [stopTargets, setStopTargets] = useState<StopTargets | null>(null);
   const [paneSessionRecord, setPaneSessionRecord] = useState<SessionRecord | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [gitStatus, setGitStatus] = useState<GitStatus | null>(null);
+  const [gitStatusLoaded, setGitStatusLoaded] = useState(false);
+  const [setupError, setSetupError] = useState<string | null>(null);
+
+  const sectionId = section?.id ?? null;
+  const sectionRoot = section?.root ?? null;
+  const inspectorVisible = session?.inspectorVisible ?? false;
 
   const focusedPaneId = focusedPane?.id ?? null;
   const agentState = focusedPane?.agent?.state ?? null;
@@ -127,9 +138,46 @@ export function Inspector({ width }: { width?: number }) {
       .catch(() => setPaneSessionRecord(null));
   }, [focusedPaneId, agentState, registryVersion]);
 
+  // Git status for the section root: on section change, every 10 s while visible,
+  // and on each registry bump (every command end).
+  useEffect(() => {
+    setGitStatus(null);
+    setGitStatusLoaded(false);
+    setSetupError(null);
+  }, [sectionId, sectionRoot]);
+
+  useEffect(() => {
+    if (!sectionRoot || !inspectorVisible) {
+      return;
+    }
+    let cancelled = false;
+    const refresh = () => {
+      void sessionClient
+        .worktreeStatus(sectionRoot)
+        .then((s) => {
+          if (cancelled) return;
+          setGitStatus(s);
+          setGitStatusLoaded(true);
+        })
+        .catch(() => {
+          if (cancelled) return;
+          setGitStatus(null);
+          setGitStatusLoaded(true);
+        });
+    };
+    refresh();
+    const id = setInterval(refresh, GIT_STATUS_REFRESH_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [sectionRoot, inspectorVisible, registryVersion]);
+
   if (!session || !session.inspectorVisible) {
     return null;
   }
+
+  const bootstrapState = section?.worktreeBootstrap ?? null;
 
   const agent = focusedPane?.agent ?? null;
   const targetCount = stopTargets?.all.length ?? 0;
@@ -276,16 +324,73 @@ export function Inspector({ width }: { width?: number }) {
               <div className="atlas-inspector-stack">
                 <LabeledField label="Name" value={section.name} />
                 <LabeledField label="Default Folder" value={section.root} mono />
-                {section.branch && (
-                  <LabeledField
-                    label="Branch"
-                    value={
-                      section.isWorktree
-                        ? `${section.branch} (worktree)`
-                        : section.branch
-                    }
-                    mono
-                  />
+                {gitStatus ? (
+                  <>
+                    <LabeledField
+                      label="Branch"
+                      value={
+                        section.isWorktree
+                          ? `${gitStatus.branch} (worktree)`
+                          : gitStatus.branch
+                      }
+                      mono
+                    />
+                    <LabeledField
+                      label="Ahead / behind"
+                      value={formatAheadBehind(gitStatus)}
+                    />
+                    <LabeledField label="Dirty" value={formatDirty(gitStatus.dirtyCount)} />
+                  </>
+                ) : gitStatusLoaded ? (
+                  <LabeledField label="Git" value="Not a repository" />
+                ) : (
+                  section.branch && (
+                    <LabeledField
+                      label="Branch"
+                      value={
+                        section.isWorktree
+                          ? `${section.branch} (worktree)`
+                          : section.branch
+                      }
+                      mono
+                    />
+                  )
+                )}
+                {bootstrapState && (
+                  <>
+                    <LabeledField
+                      label="Bootstrap"
+                      value={`${bootstrapState.copied} copied · ${bootstrapState.linked.length} linked · ${bootstrapState.skipped} skipped`}
+                    />
+                    {bootstrapState.setup && (
+                      <LabeledField label="Setup" value={bootstrapState.setup} mono />
+                    )}
+                    {bootstrapState.setup && (
+                      <div className="atlas-inspector-actions">
+                        <button
+                          type="button"
+                          className="atlas-btn"
+                          onClick={() => {
+                            setSetupError(null);
+                            void sessionClient
+                              .worktreeRerunSetup(section.id)
+                              .catch((err: unknown) =>
+                                setSetupError(
+                                  err instanceof Error ? err.message : String(err),
+                                ),
+                              );
+                          }}
+                        >
+                          Re-run setup
+                        </button>
+                      </div>
+                    )}
+                    {setupError && (
+                      <div className="atlas-inspector-error" role="alert">
+                        {setupError}
+                      </div>
+                    )}
+                  </>
                 )}
                 <label className="atlas-checkbox-label">
                   <input
