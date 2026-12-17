@@ -15,6 +15,8 @@ pub mod process_stop;
 pub mod process_tree;
 pub mod shell_ui;
 pub mod shells;
+pub mod sound;
+pub mod toast;
 pub mod worktree_fs;
 
 use std::path::PathBuf;
