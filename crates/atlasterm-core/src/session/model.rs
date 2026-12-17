@@ -8,7 +8,8 @@ use crate::agents::{AgentObservation, AgentState};
 use crate::git::{normalize_path_display, path_leaf_name, GitProbe, NoopGitProbe};
 use crate::session::split_node::{Axis, Direction, GridCell, GridOrientation, SplitNode};
 use crate::session::types::{
-    AgentRecord, Pane, PaneShellSpec, Session, Tab, Workspace, CURRENT_SESSION_VERSION,
+    AgentRecord, Pane, PaneShellSpec, Session, Tab, Workspace, WorktreeBootstrapState,
+    CURRENT_SESSION_VERSION,
 };
 
 /// Result metadata returned by mutating intents when callers need newly created or closed IDs.
@@ -107,6 +108,7 @@ impl SessionModel {
             number: None,
             next_tab_number: None,
             next_pane_number: None,
+            worktree_bootstrap: None,
         };
 
         let session = Session {
@@ -267,6 +269,7 @@ impl SessionModel {
             number: None,
             next_tab_number: None,
             next_pane_number: None,
+            worktree_bootstrap: None,
         };
         self.session.workspaces.push(section);
         self.session.focused_workspace_id = Some(id.clone());
@@ -368,6 +371,28 @@ impl SessionModel {
             }
         }
         false
+    }
+
+    /// Records (or clears) the worktree bootstrap metadata for a section.
+    /// Returns `true` only when the stored value changed.
+    pub fn set_section_worktree_bootstrap(
+        &mut self,
+        section_id: &str,
+        state: Option<WorktreeBootstrapState>,
+    ) -> bool {
+        let Some(ws) = self
+            .session
+            .workspaces
+            .iter_mut()
+            .find(|w| w.id == section_id)
+        else {
+            return false;
+        };
+        if ws.worktree_bootstrap == state {
+            return false;
+        }
+        ws.worktree_bootstrap = state;
+        true
     }
 
     pub fn rename_section(&mut self, section_id: &str, new_name: &str) -> bool {
@@ -1861,5 +1886,87 @@ mod tests {
         assert_eq!(model.session().workspaces[0].tabs.len(), 1);
         assert_eq!(model.session().workspaces[0].tabs[0].id, grid_tab);
         assert_eq!(model.session().workspaces[0].tabs[0].grid_shape, Some(3));
+    }
+
+    fn sample_bootstrap_state() -> WorktreeBootstrapState {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("PORT".to_string(), "8170".to_string());
+        WorktreeBootstrapState {
+            env,
+            setup: Some("npm ci".to_string()),
+            copied: 2,
+            linked: vec!["node_modules".to_string()],
+            skipped: 0,
+            config_source: Some(r"C:\Workspace\AtlasTerm\.atlasterm.yaml".to_string()),
+        }
+    }
+
+    #[test]
+    fn worktree_bootstrap_state_missing_key_loads_as_none() {
+        let json = r#"{
+            "v": 2,
+            "workspaces": [{
+                "id": "ws-1",
+                "name": "app",
+                "root": "C:\\Workspace\\app",
+                "tabs": []
+            }],
+            "focusedWorkspaceId": "ws-1",
+            "sidebarVisible": true,
+            "inspectorVisible": true
+        }"#;
+        let session: Session = serde_json::from_str(json).expect("legacy session parses");
+        assert_eq!(session.version, CURRENT_SESSION_VERSION);
+        assert_eq!(session.workspaces[0].worktree_bootstrap, None);
+    }
+
+    #[test]
+    fn worktree_bootstrap_state_round_trips_and_omits_none() {
+        let mut model = SessionModel::fresh(
+            r"C:\Workspace\app",
+            PaneShellSpec::default(),
+            Arc::new(FakeGitProbe),
+        );
+        let section_id = model.session().workspaces[0].id.clone();
+
+        let json = serde_json::to_value(model.session()).expect("serialize");
+        assert!(json["workspaces"][0].get("worktreeBootstrap").is_none());
+
+        assert!(model.set_section_worktree_bootstrap(&section_id, Some(sample_bootstrap_state())));
+        let json = serde_json::to_value(model.session()).expect("serialize");
+        let state = &json["workspaces"][0]["worktreeBootstrap"];
+        assert_eq!(state["env"]["PORT"], "8170");
+        assert_eq!(state["setup"], "npm ci");
+        assert_eq!(state["copied"], 2);
+        assert_eq!(state["linked"][0], "node_modules");
+        assert_eq!(state["skipped"], 0);
+        assert_eq!(
+            state["configSource"],
+            r"C:\Workspace\AtlasTerm\.atlasterm.yaml"
+        );
+
+        let back: Session = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(&back, model.session());
+        assert_eq!(
+            back.workspaces[0].worktree_bootstrap,
+            Some(sample_bootstrap_state())
+        );
+    }
+
+    #[test]
+    fn worktree_bootstrap_state_setter_reports_change_only() {
+        let mut model = SessionModel::fresh(
+            r"C:\Workspace\app",
+            PaneShellSpec::default(),
+            Arc::new(FakeGitProbe),
+        );
+        let section_id = model.session().workspaces[0].id.clone();
+
+        assert!(!model.set_section_worktree_bootstrap(&section_id, None));
+        assert!(model.set_section_worktree_bootstrap(&section_id, Some(sample_bootstrap_state())));
+        assert!(!model.set_section_worktree_bootstrap(&section_id, Some(sample_bootstrap_state())));
+        assert!(!model.set_section_worktree_bootstrap("missing", Some(sample_bootstrap_state())));
+        assert!(model.set_section_worktree_bootstrap(&section_id, None));
+        assert_eq!(model.session().workspaces[0].worktree_bootstrap, None);
     }
 }
