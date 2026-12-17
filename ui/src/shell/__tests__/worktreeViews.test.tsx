@@ -11,6 +11,7 @@
  * Zustand's server snapshot is its initial state, so tests seed by mutating
  * `getInitialState()` before rendering.
  */
+// Interaction tests (jsdom, @testing-library/react) live in worktreeViews.interaction.test.tsx.
 import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
