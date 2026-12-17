@@ -62,7 +62,7 @@ pub enum AppClipboardWrite {
     Never,
 }
 
-/// Mouse preferences, mirroring `ui/src/terminal/MousePreferences.ts`.
+/// Mouse preferences (`config.json` `mouse`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MousePreferences {

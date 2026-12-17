@@ -1,5 +1,5 @@
 //! Agent attention notifications: pure policy, routing, sound gating, tray/title models and
-//! Windows toast XML (spec 05). Nothing here touches Win32, Tauri or clocks; callers inject
+//! Windows toast XML (spec 05). Nothing here touches Win32, the UI or clocks; callers inject
 //! the session snapshot, focus, preferences and `now_ms`.
 
 use serde::{Deserialize, Serialize};

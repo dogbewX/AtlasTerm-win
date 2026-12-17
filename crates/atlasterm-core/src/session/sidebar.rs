@@ -123,7 +123,7 @@ mod tests {
             SidebarEntry::Section { section_id } if section_id == "s2"
         ));
 
-        // Verify wire JSON uses camelCase field names expected by the React sidebar.
+        // Verify wire JSON uses camelCase field names expected on the wire.
         let json = serde_json::to_value(&entries).expect("serialize sidebar entries");
         assert_eq!(json[0]["kind"], "repoGroup");
         assert_eq!(json[0]["repoRoot"], r"C:\Workspace\AtlasTerm");

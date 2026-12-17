@@ -42,10 +42,11 @@ function Stop-Sync([string]$Message) {
 }
 
 function Resolve-AppVersion {
-    $conf = Join-Path $root 'crates/atlasterm-app/tauri.conf.json'
-    $v = (Get-Content -Raw -LiteralPath $conf | ConvertFrom-Json).version
-    if (-not $v) { Stop-Sync "no version in $conf" }
-    return [string]$v
+    # [workspace.package] version in the root Cargo.toml.
+    $manifest = Join-Path $root 'Cargo.toml'
+    $m = [regex]::Match((Get-Content -Raw -LiteralPath $manifest), '(?ms)^\[workspace\.package\][^\[]*?^version\s*=\s*"([^"]+)"')
+    if (-not $m.Success) { Stop-Sync "no [workspace.package] version in $manifest" }
+    return $m.Groups[1].Value
 }
 
 function Resolve-Installer([string]$Ver) {

@@ -1,6 +1,6 @@
 # AtlasTerm for Windows — Architecture & Phased Build Plan
 
-This document is the architectural blueprint for **AtlasTerm-Win**, the Windows port of [AtlasTerm](https://github.com/dogbewX/AtlasTerm), built with **Rust + Tauri v2 + React/TypeScript + `xterm.js`**.
+This document is the architectural blueprint for **AtlasTerm-Win**, the Windows port of [AtlasTerm](https://github.com/dogbewX/AtlasTerm), built as a pure **Rust + Win32 + Direct2D/DirectWrite** workspace (Microsoft `windows` crate only, no WebView).
 
 ---
 
@@ -11,9 +11,9 @@ This document is the architectural blueprint for **AtlasTerm-Win**, the Windows 
 | **Core library (`atlasterm-core`)** | Pure Rust (`serde`, `rusqlite`, `regex`, `uuid`, `chrono`) | Direct counterpart to macOS `AtlasTermKit`; shared by both the desktop app and `atlas.exe`, unit-tested headlessly via `cargo test`. |
 | **CLI (`atlas.exe`)** | Rust binary crate depending on `atlasterm-core` | ~2–4 MB standalone `.exe` with ~5 ms startup — critical for agent hooks (`claude`, `codex`, `copilot`) that invoke `atlas` on every session start. |
 | **Windows OS layer (`atlasterm-win`)** | Rust (`windows`, direct Win32 ConPTY) | ConPTY pseudo-terminals (`CreatePseudoConsole` / `HPCON`), Win32 clipboard, Win32 process-tree snapshots, PEB command-line inspection, Windows Job Objects for process-tree stop, Named Pipes IPC, user `PATH` registration. |
-| **Desktop shell (`atlasterm-app`)** | **Tauri v2** (Windows WebView2) | Lightweight native container (~10–15 MB installer), multi-window support (`Main`, `Sessions`, `Settings`), system tray, Windows Toast notifications, MSI/NSIS packaging, auto-update. |
-| **Frontend UI (`ui/`)** | **React 19 + TypeScript + Vite** | Fast iteration for complex chrome: collapsible Sections sidebar, 2/3/4 layout grids, draggable splits, Inspector (`Info` + `Commands`), sortable Sessions/Commands tables, inline editors. |
-| **Terminal renderer** | **`@xterm/xterm` + WebGL + Fit + Search + WebLinks addons** | Proven Windows/ConPTY terminal engine (same renderer pattern as Orca and VS Code) running inside a single WebView2 process for zero HWND/focus airspace bugs. |
+| **Desktop shell (`atlasterm-app`)** | **Native Win32 + Direct2D/DirectWrite** (`windows` crate) | `AtlasTerm.exe` runs one Win32 message loop and a 3-column Direct2D main window (UpdateBanner, Toolbar, Sidebar + Recent, TabBar, SplitTree & 2/3/4 grids, Inspector, ToastStack), native `HMENU` menu bar and context menus, `Shell_NotifyIconW` tray, Windows Toast notifications. No WebView, localhost server or external assets. |
+| **Shell model (`atlasterm-app`)** | Pure Rust `keymap`, `shell_layout`, `shell_model` | Hit-region geometry, view-model state and the Windows shortcut router are plain Rust, unit-tested without an `HWND`. |
+| **Terminal renderer** | **`atlasterm-win::terminal_painter`** over `PaneHost::surface_snapshot` | Rust owns the VT state (`vt100`); the shell paints each pane's resolved cells directly with Direct2D/DirectWrite, so hidden panes cost nothing and no bytes cross a process boundary. |
 
 ---
 
@@ -21,14 +21,14 @@ This document is the architectural blueprint for **AtlasTerm-Win**, the Windows 
 
 ```mermaid
 flowchart TB
-    subgraph WebView["Tauri v2 WebView2 (React + TypeScript)"]
-        UI["Shell UI: Sidebar · Tab Bar · Splits & Grids · Inspector · Sessions · Settings"]
-        TM["TerminalManager (outside React state)\nxterm.js instances + LRU WebGL Pool (max 6)"]
+    subgraph Shell["Native Shell (atlasterm-app, Win32 + Direct2D)"]
+        UI["ShellWindow: Sidebar · Tab Bar · Splits & Grids · Inspector · Toasts\nHMENU menus · Tray · Keymap"]
+        TM["terminal_painter\nPaneHost::surface_snapshot to Direct2D cells"]
         UI <--> TM
     end
 
-    subgraph TauriBackend["Tauri Rust Backend (atlasterm-app)"]
-        CMDS["Tauri Commands & Binary Event Channels\n(credit/ACK flow control)"]
+    subgraph AppServices["App Services (atlasterm-app)"]
+        CMDS["In-process service calls\nNativeUiSink + WindowWaker (WM_ATLAS_WAKE)"
         HOST["PaneHost Registry\nConPTY · CommandLogParser · VT Screen Shadow"]
         MON["AgentMonitor\nProcessTree + Hook State + Manifest Detector"]
         IPC["Local IPC Server\nNamed Pipe (NDJSON JSON-RPC + EventHub)"]
@@ -47,7 +47,7 @@ flowchart TB
         CLIENT["Named Pipe Client · Hook Stdin Mode · Offline SQLite Fallback"]
     end
 
-    TM <-->|"PTY bytes (batched + ACK)\nKeystrokes · Resize"| CMDS
+    TM <-->|"Surface snapshots\nKeystrokes (Win32InputEncoder) · Resize"| CMDS
     UI <-->|"State snapshots & intents"| CMDS
     CMDS <--> HOST
     HOST --> LOG
@@ -98,18 +98,9 @@ AtlasTerm-win/
 │   │       ├── paths.rs           # %LOCALAPPDATA%\AtlasTerm, %USERPROFILE%, PATHEXT
 │   │       └── path_install.rs    # HKCU\Environment PATH management + WM_SETTINGCHANGE
 │   ├── atlas-cli/                 # Builds `atlas.exe`
-│   └── atlasterm-app/             # Tauri v2 backend
-│       ├── tauri.conf.json
-│       ├── capabilities/
-│       └── src/                   # AppState, Tauri commands, PaneHost, Tray, Notifications, Windows
-├── ui/                            # React 19 + TypeScript + Vite frontend
-│   ├── package.json
-│   └── src/
-│       ├── terminal/              # TerminalManager (outside React), WebGL pool, MouseRouter, PasteEncoder
-│       ├── store/                 # Zustand store synced from Rust AppState snapshots/deltas
-│       ├── shell/                 # Sidebar (Sections + Recent), TabBar, SplitTree, GridSlot, Inspector
-│       ├── screens/               # SessionsWindow (Sessions + Commands), SettingsWindow, Sheets
-│       └── keys/                  # Windows keyboard shortcut router
+│   └── atlasterm-app/             # AtlasTerm.exe: native Win32 + Direct2D shell
+│       └── src/                   # main.rs message loop, shell_window/shell_layout/shell_model, keymap,
+│                                  # PaneHost, services, NativeUiSink, tray wiring, notifications
 ├── docs/                          # Architecture, build plan, spec mapping
 └── resources/                     # Icon and branding assets
 ```
@@ -118,15 +109,15 @@ AtlasTerm-win/
 
 ## 4. Key Windows Engineering Designs
 
-### 4.1 Terminal Pipeline (ConPTY + `xterm.js`)
-1. **Controller outside React:** `TerminalManager` holds `Map<PaneId, PaneTerminalController>` outside React's component tree. Moving a pane between tabs, splits, and grid slots simply reparents its DOM container—the ConPTY session and scrollback are never disrupted.
-2. **WebGL Context Pool:** Maintain an **LRU pool of 6 active WebGL addons** (`@xterm/addon-webgl`); panes outside the top 6 fall back to the default Canvas renderer so 15+ open panes never exhaust WebView2 GPU contexts.
-3. **IPC Flow Control & ConPTY Resize:**
-   - Rust batches PTY output chunks (~4–8 ms / 32 KB) over Tauri binary channels with a per-pane in-flight byte budget (512 KB) and frontend ACK so noisy output never freezes the UI.
+### 4.1 Terminal Pipeline (ConPTY + native renderer)
+1. **Panes live in `PaneHost`, not in the view:** each pane's ConPTY, VT shadow and scrollback are owned by `PaneHost`. The shell only lays out rectangles, so moving a pane between tabs, splits, and grid slots never disrupts the ConPTY session.
+2. **Paint on demand:** the shell paints only visible panes from `PaneHost::surface_snapshot`; hidden panes are never rendered.
+3. **Wake-ups & ConPTY Resize:**
+   - PTY output, command log, agent, notification and update changes call `NativeUiSink`, whose `WindowWaker` posts `WM_ATLAS_WAKE` at most once until the UI thread handles it, so noisy output never floods the message queue.
    - Resize calls (`ResizePseudoConsole`) are debounced (50 ms) and serialized per pane to prevent ConPTY full-screen redraw flicker.
 4. **Screen Reading & Command Log in Rust (Zero UI Round-Trips):**
-   - Raw ConPTY output passes directly through `CommandLogParser` in Rust before forwarding to the UI.
-   - Maintain a lightweight headless VT buffer in Rust (`vt100` crate, synced with PTY size, 5,000-line scrollback) per pane so `AgentDetector`, `agent.read`, `pane.read`, and `pane.wait_for_output` work **even when a pane is hidden/unmounted**, with zero WebView round-trips.
+   - Raw ConPTY output passes directly through `CommandLogParser` in Rust before the VT shadow is updated.
+   - Maintain a lightweight headless VT buffer in Rust (`vt100` crate, synced with PTY size, 5,000-line scrollback) per pane so `AgentDetector`, `agent.read`, `pane.read`, and `pane.wait_for_output` work **even when a pane is hidden**, with no UI round-trips.
    - `PaneHost::surface_snapshot` converts the VT shadow into a `TerminalSurfaceSnapshot` of resolved `RenderCell`s (`rows*cols`, cursor, mouse mode, `generation` bumped on output/scroll/resize); `PaneHost::scroll_viewport` moves the viewport through scrollback, clamped at both ends.
 
 ### 4.2 Windows Process Tree, Agent Detection & Stop Process
@@ -136,7 +127,7 @@ AtlasTerm-win/
   - **Windows-specific agent matching:**
     - Normalize `.exe`, `.cmd`, `.bat`, `.ps1` extensions and both `\` and `/` path separators.
     - Expand `interpreters` to include `node`, `bun`, `deno`, `python`, `python3`, `py`, `ruby`, `cmd`, `pwsh`, `powershell`, `sh`, `bash`, `wsl`.
-    - Handle Windows npm shim chains (`powershell.exe` → `cmd.exe /d /s /c ... claude.cmd` → `node.exe ...\claude\cli.js`).
+    - Handle Windows npm-style shim chains (`powershell.exe` → `cmd.exe /d /s /c ... claude.cmd` → `node.exe ...\claude\cli.js`).
   - **Foreground detection without `tcgetpgrp`:** Walk descendants of the pane's shell PID; prefer active non-shell descendants.
 - **Stop Process (`process_stop.rs`):**
   - **Interrupt (`Ctrl+Shift+.` / menu):** Write `\x03` into ConPTY input (never kills the shell).
@@ -164,7 +155,7 @@ AtlasTerm-win/
   - `config.json` (replaces macOS `UserDefaults` + bookmarks) + `config-backups/` (newest 3 corrupt copies)
   - `shell-integration/` (generated shims)
   - `bin\atlas.exe` (added to User `PATH` via `HKCU\Environment`)
-- **`config.json` preferences** (`atlasterm-core::config`, snake_case keys on disk, over Tauri IPC and in the TS mirror; unknown keys are kept on save):
+- **`config.json` preferences** (`atlasterm-core::config`, snake_case keys on disk; unknown keys are kept on save):
   - `eula_accepted_version`, `default_folder`, `default_shell_id`
   - `appearance` (`system`/`light`/`dark`), `terminal_theme` (`match` or a theme id), `font_family`, `font_size` (9–28)
   - `group_sessions_by_folder`, `name_new_sessions`, `shell_integration`, `log_command_output`, `command_output_limit_kb` (8/32/128), `session_history_days` (0/30/90/365)
@@ -215,12 +206,12 @@ Because Windows terminals consume `Ctrl+C`, `Ctrl+W`, `Ctrl+R`, `Ctrl+D`, etc., 
 ### 4.6 Notifications & System Tray
 - **Pure policy.** `atlasterm-core::notify` decides everything headlessly: `NotificationPolicy` (Blocked/Done transitions, seeding, delay up to 10 s, flip-back and focused-pane suppression, 10 s per-pane coalescing), `route` (style → in-app / system channels), `effective_sound` (prefs, per-agent mutes, env switch), the tray menu/tooltip model, the `[● N] AtlasTerm — <label>` window title and the toast XML.
 - **Service loop.** `crates/atlasterm-app/src/notifications.rs` runs one 250 ms `NotificationService` loop. Each tick reads `SessionManager::snapshot()` (so detector ticks, `pane.report_agent` RPCs and UI focus changes all flow through one path), feeds the policy, flashes the taskbar for Blocked while the window is inactive, and re-applies the tray menu, tooltip and `main` window title only when they change. `notification.show` / `atlas notify` call the same service's `show`, skipping transition rules but honouring routing and sound gating.
-- **Events.** In-app toasts arrive as `notification-toast` (`ToastPayload`, rendered by `ToastStack`). Tray menu actions that need the UI arrive as `tray-action` (`newAgent`, `openSettings`).
+- **Events.** In-app toasts are queued as `ToastPayload` and drawn by the shell's `ToastStack` after a `WM_ATLAS_WAKE`. Tray menu actions that need the UI (`newAgent`, `openSettings`) are dispatched in-process to the shell.
 - **Windows integration.** Native toasts use WinRT on a dedicated MTA thread under AUMID `com.atlasterm.windows` (set with `SetCurrentProcessExplicitAppUserModelID`; dev runs without a registered AUMID fall back to a taskbar flash). Audio cues use `PlaySoundW` system aliases (`SystemExclamation` for blocked, `SystemAsterisk` for done); native toasts are silent so only one cue plays. Set `ATLASTERM_DISABLE_SOUND=1` to silence all cues.
-- **Tray.** `src/tray.rs` owns the always-present tray icon. Left click jumps to the next blocked agent when the window is shown, otherwise restores it. With `keep_running_in_tray`, closing the main window hides it and panes keep running.
+- **Tray.** `atlasterm-win::tray` owns the always-present `Shell_NotifyIconW` icon (callback `WM_APP + 2`); right click shows the native tray menu. Left click jumps to the next blocked agent when the window is shown, otherwise restores it. With `keep_running_in_tray`, closing the main window hides it and panes keep running.
 
 ### 4.7 Native Rendering Engine (Win32 + Direct2D/DirectWrite) and `ui_kit`
-Spec 08 adds a native rendering stack built only on Microsoft's `windows` crate (no third-party GUI or rendering crates). It is not yet wired into the Tauri app; the native shell (spec 09) consumes it. It is split in two layers:
+Spec 08 adds a native rendering stack built only on Microsoft's `windows` crate (no third-party GUI or rendering crates). The native main shell (spec 09, `atlasterm-app::shell_window`) consumes it. It is split in two layers:
 - **`atlasterm-core::ui_kit` (pure Rust, headless-tested).** `UiPalette` (Atlas Dark/Light, built on `theme::Rgb`), `Rect`/`Insets`/`Point` layout helpers, `HitRegistry` (per-frame regions with cursor and tooltip; hover, press, click, double-click, right-click and drag resolution, last-registered wins), `HoldTracker` (3 s press-and-hold, injected time, cancels past 4 px), `TextInputState` (caret, word jump, selection, undo, injected `Clipboard`) and `ScrollState` (wheel clamping, thumb geometry and drag). No Win32, no clocks.
 - **`atlasterm-win` (Windows only, `#[cfg(windows)]`).**
   - `d2d_window` — Per-Monitor-V2 DPI awareness (set once, `E_ACCESSDENIED` ignored), a blocking `GetMessageW` loop with no idle timers (0% CPU when idle), and `WindowWaker`: a `Send + Sync` handle that posts `WM_ATLAS_WAKE` (`WM_APP + 1`) at most once until the UI thread handles it (`WakeFlag` `AtomicBool`). It translates paint, size, DPI (`WM_DPICHANGED` resizes to the suggested rect, calls `SetDpi` and recomputes cell metrics), cursor (`CursorShape` → `IDC_*`), mouse (capture, `TME_LEAVE`), wheel, key/char, focus, timer, `WM_DROPFILES` and close messages into `WindowEvent`s for a host-supplied `WindowHandler`. The titlebar follows `AppsUseLightTheme` (refreshed on `WM_SETTINGCHANGE`) through `DWMWA_USE_IMMERSIVE_DARK_MODE`, unless the host overrides it. Window data lives in an `Rc` owned by `GWLP_USERDATA` (released in `WM_NCDESTROY`) with each `wnd_proc` frame holding its own clone, and handler/painter/state sit in separate `RefCell`s borrowed with `try_borrow*` and never across `DestroyWindow`, `SetWindowPos`, `DefWindowProcW` or handler callbacks, so re-entrant messages cannot alias or free live state; wakers stop posting once the window is destroyed.
@@ -231,15 +222,15 @@ Spec 08 adds a native rendering stack built only on Microsoft's `windows` crate 
 
 ## 5. Phased Build Plan
 
-### Phase 1 — Workspace Scaffold + Vertical Slice (ConPTY + `xterm.js` Single Pane)
-- Workspace crates (`atlasterm-core`, `atlasterm-win`, `atlas-cli`, `atlasterm-app`) and Vite/React/TypeScript frontend.
+### Phase 1 — Workspace Scaffold + Vertical Slice (ConPTY Single Pane)
+- Workspace crates (`atlasterm-core`, `atlasterm-win`, `atlas-cli`, `atlasterm-app`).
 - `conpty.rs`: spawn `pwsh.exe` / `powershell.exe`, resize, I/O channels with backpressure, clean exit.
-- `TerminalManager` outside React with `xterm.js` + WebGL pool + Fit addon + Atlas Dark/Light theme.
-- **Done when:** Interactive PowerShell pane runs cleanly with resize, colors, copy/paste, and `cargo test` + `ui` build pass.
+- Native Direct2D terminal painter over the `vt100` shadow with Atlas Dark/Light theme.
+- **Done when:** Interactive PowerShell pane runs cleanly with resize, colors, copy/paste, and `cargo test` passes.
 
 ### Phase 2 — Core Domain Model, Persistence & Shell UI
 - `Session`, Sections/Workspaces, `Tab`, `Pane`, `SplitNode`, 2/3/4 layout grids, `SidebarTree`, Windows-safe `GitProbe`, `SessionStore` (`session.json` + snapshots/backups), `DefaultFolder`.
-- React shell UI: Toolbar, collapsible Sections Sidebar (worktree grouping, press-and-hold (3 s), Enter, or context-menu rename; name-on-create, drag-and-drop), Tab bar, draggable SplitTree, 2/3/4 empty-slot Grids, Windows keymap, Mouse preferences, multiline paste modal.
+- Native shell UI: Toolbar, collapsible Sections Sidebar (worktree grouping, press-and-hold (3 s), Enter, or context-menu rename; name-on-create, drag-and-drop), Tab bar, draggable SplitTree, 2/3/4 empty-slot Grids, Windows keymap, Mouse preferences, multiline paste modal.
 - **Done when:** Layout persists across restarts and all ported session/split/grid tests pass.
 
 ### Phase 3 — Agent Detection, Process Engine & Stop Process
@@ -265,5 +256,5 @@ Spec 08 adds a native rendering stack built only on Microsoft's `windows` crate 
 - **Settings window** (`General`, `Mouse`, `Agents`, default shell selector, appearance `System`/`Light`/`Dark`).
 - **Windows Toast notifications** (background/unfocused panes only, sounds, DND) + **System Tray** icon with blocked/done badge and quick jump menu.
 - **Update Checker** (`versions.json` Windows installer field + launch dialog + update banner) and first-run **EULA gate**.
-- Tauri NSIS/MSI installer bundling `AtlasTerm.exe` + `atlas.exe`.
-- **Done when:** Clean Windows install/uninstall works, `atlas` is on `PATH` in a fresh shell, and full Rust + UI test suites are green.
+- Inno Setup installer bundling `AtlasTerm.exe` + `atlas.exe` (`scripts/release.ps1`).
+- **Done when:** Clean Windows install/uninstall works, `atlas` is on `PATH` in a fresh shell, and the full Rust test suite is green.

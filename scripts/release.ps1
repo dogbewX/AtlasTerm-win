@@ -17,17 +17,12 @@ param(
 $ErrorActionPreference = 'Stop'
 $shouldPublish = (-not $SkipPublish) -and ($Publish.IsPresent -or ($env:AIFACTORY_RELEASE -eq '1'))
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$uiDir = Join-Path $repoRoot 'ui'
 $distDir = Join-Path $repoRoot 'dist'
 $stageDir = Join-Path $repoRoot ("build.noindex\publish-" + $Runtime + "-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 
 $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
 if ((Test-Path $cargoBin) -and ($env:PATH -notlike "*$cargoBin*")) {
     $env:PATH = "$cargoBin;$env:PATH"
-}
-$nodeDir = 'C:\Program Files\nodejs'
-if ((Test-Path $nodeDir) -and ($env:PATH -notlike "*$nodeDir*")) {
-    $env:PATH = "$nodeDir;$env:PATH"
 }
 
 function Resolve-GhExe {
@@ -47,8 +42,11 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     if (-not [string]::IsNullOrWhiteSpace($env:AIFACTORY_RELEASE_VERSION)) {
         $Version = $env:AIFACTORY_RELEASE_VERSION.Trim().TrimStart('v')
     } else {
-        $conf = Join-Path $repoRoot 'crates\atlasterm-app\tauri.conf.json'
-        $Version = [string]((Get-Content -Raw -LiteralPath $conf | ConvertFrom-Json).version)
+        # [workspace.package] version in the root Cargo.toml.
+        $manifest = Join-Path $repoRoot 'Cargo.toml'
+        $m = [regex]::Match((Get-Content -Raw -LiteralPath $manifest), '(?ms)^\[workspace\.package\][^\[]*?^version\s*=\s*"([^"]+)"')
+        if (-not $m.Success) { throw "no [workspace.package] version in $manifest" }
+        $Version = $m.Groups[1].Value
     }
 }
 
@@ -96,13 +94,6 @@ try {
     # --- build ---
     Write-Output '::step build'
     Write-Output "=== Building AtlasTerm $Version ($Runtime) ==="
-    if (-not (Test-Path (Join-Path $uiDir 'node_modules'))) {
-        npm --prefix $uiDir ci --no-audit --no-fund
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    }
-    npm --prefix $uiDir run build
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
     Push-Location $repoRoot
     try {
         cargo build --release -p atlasterm-app -p atlas-cli

@@ -7,7 +7,7 @@ download hub shared by every Atlas app. AtlasSuite holds no GitHub releases or t
 ## Sync to AtlasSuite
 
 `scripts/sync-suite.ps1` (PowerShell 7) is the merge-only Windows counterpart of the macOS `scripts/sync-suite.sh`. It
-consumes artifacts that already exist (for example the NSIS installer from a Tauri release build); it does not build,
+consumes artifacts that already exist (for example the installer from `scripts/release.ps1`); it does not build,
 sign or download anything.
 
 ```powershell
@@ -23,7 +23,7 @@ pwsh -NoProfile -File scripts/sync-suite.ps1 -RenderVersions <current-versions.j
 
 | Parameter | Default |
 | --- | --- |
-| `-Version` | `version` from `crates/atlasterm-app/tauri.conf.json` |
+| `-Version` | `[workspace.package] version` from the root `Cargo.toml` |
 | `-Installer <path>` | newest `*.exe` under `<CARGO_TARGET_DIR or target>\release\bundle\nsis\` whose name contains the version |
 | `-Zip <path>` | none (optional portable zip) |
 | `-Released <yyyy-MM-dd>` | today (UTC) |

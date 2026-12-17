@@ -1,4 +1,4 @@
-//! Trait seams the `ApiRouter` depends on. No Tauri, Win32, or Tokio types appear here.
+//! Trait seams the `ApiRouter` depends on. No UI, Win32, or Tokio types appear here.
 
 use std::sync::Arc;
 use std::time::Duration;
