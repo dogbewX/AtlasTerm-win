@@ -286,3 +286,188 @@ fn cli_parser_usage_errors() {
     assert!(CliParser::parse(&["pane", "-h"], &env).unwrap_err().is_help);
     assert!(CliParser::parse::<&str, _>(&[], &env).unwrap_err().is_help);
 }
+
+// ---------------------------------------------------------------------------
+// Spec 06 (Phase 6C): `atlas worktree ...`.
+// Filter: `cargo test -p atlasterm-core --test cli_parser worktree`.
+// ---------------------------------------------------------------------------
+
+/// Lower-cased, `\`-separated, without trailing separators or `\.\` segments.
+fn norm_path(p: &str) -> String {
+    let mut s = p.replace('/', "\\");
+    while s.contains("\\.\\") {
+        s = s.replace("\\.\\", "\\");
+    }
+    s.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn cwd() -> String {
+    std::env::current_dir().unwrap().to_string_lossy().into_owned()
+}
+
+fn cwd_join(rel: &str) -> String {
+    format!("{}\\{rel}", cwd().trim_end_matches(['\\', '/']))
+}
+
+/// Which way a param is compared.
+enum Want {
+    Eq(Value),
+    /// Absolute path equal (case/separator-insensitive) to this one.
+    Path(String),
+    /// Absent, null or `false`.
+    FalseOrAbsent,
+    /// Absent or null.
+    Absent,
+}
+
+struct WtCase {
+    argv: &'static [&'static str],
+    method: &'static str,
+    params: Vec<(&'static str, Want)>,
+    json: bool,
+}
+
+fn wt(argv: &'static [&'static str], method: &'static str, params: Vec<(&'static str, Want)>) -> WtCase {
+    WtCase { argv, method, params, json: false }
+}
+
+#[test]
+fn cli_parser_worktree_table() {
+    let env = [("ATLASTERM_PANE", PANE)];
+    let cases = vec![
+        WtCase {
+            json: true,
+            ..wt(
+                &["worktree", "create", "feat/x", "--base", "main", "--agent", "claude", "--no-bootstrap", "--json"],
+                "worktree.create",
+                vec![
+                    ("branch", Want::Eq(json!("feat/x"))),
+                    ("base", Want::Eq(json!("main"))),
+                    ("agent", Want::Eq(json!("claude"))),
+                    ("bootstrap", Want::Eq(json!(false))),
+                    ("repo", Want::Path(cwd())),
+                    ("location", Want::Absent),
+                ],
+            )
+        },
+        wt(
+            &["worktree", "create", "agent/claude-20261216-0918", "--bootstrap"],
+            "worktree.create",
+            vec![
+                ("branch", Want::Eq(json!("agent/claude-20261216-0918"))),
+                ("bootstrap", Want::Eq(json!(true))),
+                ("repo", Want::Path(cwd())),
+            ],
+        ),
+        wt(
+            &["worktree", "create", "feat/y", "--repo", "C:\\src\\my repo", "--location", "D:\\trees\\y"],
+            "worktree.create",
+            vec![
+                ("branch", Want::Eq(json!("feat/y"))),
+                ("repo", Want::Path("C:\\src\\my repo".into())),
+                ("location", Want::Path("D:\\trees\\y".into())),
+                ("bootstrap", Want::Absent),
+                ("agent", Want::Absent),
+                ("base", Want::Absent),
+            ],
+        ),
+        wt(
+            &["worktree", "remove", ".\\wt", "--force"],
+            "worktree.remove",
+            vec![("path", Want::Path(cwd_join("wt"))), ("force", Want::Eq(json!(true)))],
+        ),
+        wt(
+            &["worktree", "remove", "C:\\wt\\repo\\feat-x"],
+            "worktree.remove",
+            vec![("path", Want::Path("C:\\wt\\repo\\feat-x".into())), ("force", Want::FalseOrAbsent)],
+        ),
+        wt(&["worktree", "list"], "worktree.list", vec![("repo", Want::Path(cwd()))]),
+        WtCase {
+            json: true,
+            ..wt(
+                &["worktree", "list", "--repo", "C:\\src\\repo", "--json"],
+                "worktree.list",
+                vec![("repo", Want::Path("C:\\src\\repo".into()))],
+            )
+        },
+        wt(
+            &["worktree", "open", "C:\\a b", "--label", "X"],
+            "worktree.open",
+            vec![("path", Want::Eq(json!("C:\\a b"))), ("label", Want::Eq(json!("X")))],
+        ),
+        wt(
+            &["worktree", "open", "sub\\dir"],
+            "worktree.open",
+            vec![("path", Want::Path(cwd_join("sub\\dir"))), ("label", Want::Absent)],
+        ),
+        WtCase {
+            json: true,
+            ..wt(
+                &["worktree", "remove", "--json", "C:\\wt\\x"],
+                "worktree.remove",
+                vec![("path", Want::Path("C:\\wt\\x".into()))],
+            )
+        },
+    ];
+    assert!(cases.len() >= 8);
+
+    for c in &cases {
+        let got = CliParser::parse(c.argv, &env)
+            .unwrap_or_else(|e| panic!("{:?}: {}", c.argv, e.message));
+        assert_eq!(got.method, c.method, "{:?}", c.argv);
+        assert_eq!(got.json, c.json, "{:?} json", c.argv);
+        assert!(!got.is_subscription, "{:?}", c.argv);
+        for (k, want) in &c.params {
+            let v = &got.params[*k];
+            match want {
+                Want::Eq(expected) => assert_eq!(v, expected, "{:?} param {k}", c.argv),
+                Want::Path(expected) => {
+                    let s = v
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{:?} param {k} not a string: {v}", c.argv));
+                    assert!(
+                        std::path::Path::new(s).is_absolute(),
+                        "{:?} param {k} not absolute: {s}",
+                        c.argv
+                    );
+                    assert_eq!(norm_path(s), norm_path(expected), "{:?} param {k}", c.argv);
+                }
+                Want::FalseOrAbsent => {
+                    assert!(v.is_null() || v == &json!(false), "{:?} param {k}: {v}", c.argv)
+                }
+                Want::Absent => assert!(v.is_null(), "{:?} param {k} should be absent: {v}", c.argv),
+            }
+        }
+    }
+}
+
+#[test]
+fn cli_parser_worktree_usage_errors() {
+    let env = [("ATLASTERM_PANE", PANE)];
+    for argv in [
+        &["worktree", "create"][..],
+        &["worktree", "create", "--base", "main"][..],
+        &["worktree", "remove"][..],
+        &["worktree", "remove", "--force"][..],
+        &["worktree", "open"][..],
+        &["worktree", "open", "--label", "X"][..],
+        &["worktree", "bogus"][..],
+    ] {
+        let e = CliParser::parse(argv, &env).expect_err(&format!("{argv:?} should be a usage error"));
+        assert!(!e.is_help, "{argv:?} should be a usage error, not help");
+        assert!(!e.message.trim().is_empty(), "{argv:?}");
+    }
+}
+
+#[test]
+fn cli_parser_worktree_help() {
+    let env = [("ATLASTERM_PANE", PANE)];
+    let top = CliParser::parse(&["--help"], &env).unwrap_err();
+    assert!(top.message.contains("worktree"), "top-level help lacks worktree:\n{}", top.message);
+    let e = CliParser::parse(&["worktree", "--help"], &env).unwrap_err();
+    assert!(e.is_help);
+    assert!(e.message.contains("worktree"), "{}", e.message);
+    for verb in ["list", "create", "open", "remove"] {
+        assert!(e.message.contains(verb), "worktree help lacks {verb}:\n{}", e.message);
+    }
+}
