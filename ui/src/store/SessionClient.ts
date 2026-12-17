@@ -4,8 +4,13 @@ import type {
   AgentExplanation,
   AgentManifest,
   Axis,
+  BootstrapPreview,
+  CreateWorktreeRequest,
+  CreateWorktreeResponse,
   Direction,
+  GitStatus,
   GridOrientation,
+  OpenWorktreeResponse,
   PaneCommandsPayload,
   PickSlotTarget,
   ResumeSessionResponse,
@@ -18,10 +23,12 @@ import type {
   SessionStatePayload,
   SessionsWindowParams,
   RankedCommand,
+  RemoveWorktreeResponse,
   ShellCommandWithSession,
   StopResult,
   StopSignal,
   StopTargets,
+  WorktreeInfo,
 } from "./sessionTypes";
 import type {
   AtlasPathStatus,
@@ -84,6 +91,8 @@ function fallbackSessionPayload(): SessionStatePayload {
     closedPaneIds: [],
   };
 }
+
+const WORKTREE_UNAVAILABLE = "unsupported: worktrees need the desktop app";
 
 function callSession<T = SessionStatePayload>(
   cmd: string,
@@ -344,6 +353,52 @@ export const sessionClient = {
     isTauriRuntime()
       ? invoke<void>("open_sessions_window", { params: params ?? null })
       : Promise.resolve(),
+
+  // Managed git worktrees (spec 06)
+  worktreeStatus: (path: string): Promise<GitStatus | null> =>
+    isTauriRuntime()
+      ? invoke<GitStatus | null>("worktree_status", { path })
+      : Promise.resolve(null),
+  worktreeList: (repo: string): Promise<WorktreeInfo[]> =>
+    isTauriRuntime() ? invoke<WorktreeInfo[]>("worktree_list", { repo }) : Promise.resolve([]),
+  worktreeBootstrapPreview: (
+    repo: string,
+    branch: string,
+    location?: string | null,
+  ): Promise<BootstrapPreview | null> =>
+    isTauriRuntime()
+      ? invoke<BootstrapPreview>("worktree_bootstrap_preview", {
+          repo,
+          branch,
+          location: location ?? null,
+        })
+      : Promise.resolve(null),
+  worktreeCreate: (request: CreateWorktreeRequest): Promise<CreateWorktreeResponse> =>
+    isTauriRuntime()
+      ? invoke<CreateWorktreeResponse>("worktree_create", { request })
+      : Promise.reject(new Error(WORKTREE_UNAVAILABLE)),
+  worktreeOpen: (path: string, label?: string | null): Promise<OpenWorktreeResponse> =>
+    isTauriRuntime()
+      ? invoke<OpenWorktreeResponse>("worktree_open", { path, label: label ?? null })
+      : Promise.reject(new Error(WORKTREE_UNAVAILABLE)),
+  worktreeRemove: (target: {
+    path?: string | null;
+    sectionId?: string | null;
+    force: boolean;
+  }): Promise<RemoveWorktreeResponse> =>
+    isTauriRuntime()
+      ? invoke<RemoveWorktreeResponse>("worktree_remove", {
+          path: target.path ?? null,
+          sectionId: target.sectionId ?? null,
+          force: target.force,
+        })
+      : Promise.reject(new Error(WORKTREE_UNAVAILABLE)),
+  worktreeReveal: (path: string): Promise<void> =>
+    isTauriRuntime() ? invoke<void>("worktree_reveal", { path }) : Promise.resolve(),
+  worktreeRerunSetup: (sectionId: string): Promise<void> =>
+    isTauriRuntime()
+      ? invoke<void>("worktree_rerun_setup", { sectionId })
+      : Promise.reject(new Error(WORKTREE_UNAVAILABLE)),
 };
 
 export const integrationClient = {

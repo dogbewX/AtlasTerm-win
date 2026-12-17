@@ -136,6 +136,101 @@ export interface WorktreeBootstrapState {
   configSource: string | null;
 }
 
+/** Mirrors Rust `GitStatus` (`git status --porcelain=v2 --branch`). */
+export interface GitStatus {
+  branch: string;
+  upstream: boolean;
+  ahead: number;
+  behind: number;
+  dirtyCount: number;
+}
+
+/** Mirrors Rust `WorktreeInfo` (`git worktree list --porcelain`), annotated with its section. */
+export interface WorktreeInfo {
+  path: string;
+  head: string | null;
+  branch: string | null;
+  isMain: boolean;
+  isBare: boolean;
+  detached: boolean;
+  locked: boolean;
+  prunable: boolean;
+  sectionId?: string | null;
+}
+
+export interface BootstrapConfig {
+  copy: string[];
+  link: string[];
+  setup: string | null;
+  env: Record<string, string>;
+  source: string;
+  warnings: string[];
+}
+
+export type BootstrapSkipReason = "escapesRepo" | "sourceMissing" | "destinationExists";
+
+/** Externally tagged Rust `BootstrapAction`. */
+export type BootstrapAction =
+  | { copy: { src: string; dst: string } }
+  | { link: { src: string; dst: string } }
+  | { setup: string }
+  | { skip: { path: string; reason: BootstrapSkipReason } };
+
+export interface BootstrapPlan {
+  repoRoot: string;
+  worktreeRoot: string;
+  actions: BootstrapAction[];
+}
+
+export interface BootstrapPreview {
+  destination: string;
+  config: BootstrapConfig | null;
+  plan: BootstrapPlan;
+}
+
+export type BootstrapLinkKind = "symlink" | "junction" | "hardlink" | "copy";
+
+export interface BootstrapReport {
+  copied: string[];
+  linked: Array<{ path: string; kind: BootstrapLinkKind }>;
+  skipped: Array<{ path: string; reason: BootstrapSkipReason }>;
+  setup: string | null;
+  failed?: Array<{ path: string; message: string }>;
+}
+
+export interface CreateWorktreeRequest {
+  repo: string;
+  branch: string;
+  base?: string | null;
+  location?: string | null;
+  bootstrap?: boolean | null;
+  agent?: string | null;
+  shellId?: string | null;
+}
+
+export interface CreateWorktreeResponse {
+  payload: SessionStatePayload;
+  path: string;
+  sectionId: string;
+  paneId: string;
+  report: BootstrapReport | null;
+}
+
+export interface OpenWorktreeResponse {
+  payload: SessionStatePayload;
+  path: string;
+  sectionId: string;
+  paneId: string | null;
+  focusedExisting: boolean;
+}
+
+export interface RemoveWorktreeResponse {
+  payload: SessionStatePayload;
+  path: string;
+  sectionId: string | null;
+  unlinked: string[];
+}
+
 export interface Session {
   v: number;
   workspaces: Workspace[];
