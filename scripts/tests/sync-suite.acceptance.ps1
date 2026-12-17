@@ -241,15 +241,18 @@ try {
         Check ((Get-Str $je @('apps', 'atlasterm', 'windows', 'version')) -eq '0.2.0') "render $($case.Name) file: windows.version set"
     }
 
-    # Defaults: -Version from tauri.conf.json, -Released = today UTC.
-    $tauriVersion = (Get-Content -Raw (Join-Path $RepoRoot 'crates/atlasterm-app/tauri.conf.json') | ConvertFrom-Json).version
+    # Defaults: -Version from root Cargo.toml [workspace.package] version, -Released = today UTC.
+    $cargoToml = Get-Content -Raw (Join-Path $RepoRoot 'Cargo.toml')
+    $wsPackage = [regex]::Match($cargoToml, '(?ms)^\[workspace\.package\]\s*$(.*?)(?=^\[|\z)').Groups[1].Value
+    $appVersion = [regex]::Match($wsPackage, '(?m)^\s*version\s*=\s*"([^"]+)"').Groups[1].Value
+    Check (-not [string]::IsNullOrEmpty($appVersion)) "render defaults: root Cargo.toml has [workspace.package] version"
     $today = [DateTime]::UtcNow.ToString('yyyy-MM-dd')
-    $defInstaller = Join-Path $art "AtlasTerm_${tauriVersion}_x64-setup.exe"
+    $defInstaller = Join-Path $art "AtlasTerm_${appVersion}_x64-setup.exe"
     [System.IO.File]::WriteAllText($defInstaller, "default installer`n")
     $r = Invoke-Pwsh $SyncScript @('-RenderVersions', $Fixture, '-Installer', $defInstaller)
     $jd = Parse-Json $r.Out
     Check ($r.ExitCode -eq 0 -and $null -ne $jd) 'render defaults: exits 0 with JSON'
-    Check ((Get-Str $jd @('apps', 'atlasterm', 'windows', 'version')) -eq $tauriVersion) "render defaults: version defaults to tauri.conf.json ($tauriVersion)"
+    Check ((Get-Str $jd @('apps', 'atlasterm', 'windows', 'version')) -eq $appVersion) "render defaults: version defaults to [workspace.package] version ($appVersion)"
     $relDefault = Get-Str $jd @('apps', 'atlasterm', 'windows', 'released')
     Check ($relDefault -eq $today -or $relDefault -eq [DateTime]::UtcNow.AddMinutes(-2).ToString('yyyy-MM-dd')) "render defaults: released defaults to today UTC (got '$relDefault')"
 

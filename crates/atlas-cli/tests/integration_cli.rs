@@ -746,9 +746,9 @@ fn detected_yes_installs_only_found_clis() {
 #[test]
 fn detected_finds_clis_in_appdata_npm() {
     let env = Env::new();
-    let npm = env.root.join("Roaming").join("npm");
-    std::fs::create_dir_all(&npm).unwrap();
-    std::fs::write(npm.join("codex.cmd"), "@echo off\r\n").unwrap();
+    let npm_dir = env.root.join("Roaming").join("npm");
+    std::fs::create_dir_all(&npm_dir).unwrap();
+    std::fs::write(npm_dir.join("codex.cmd"), "@echo off\r\n").unwrap();
     let out = env.atlas(&["integration", "install", "--detected", "--yes"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     assert!(
