@@ -82,7 +82,7 @@ AtlasTerm-win/
 │   │       ├── registry/          # SQLite WAL DB, Migrations v1..v5, Sessions, Commands, SavedCommands
 │   │       ├── api/               # WireCodec, LineFramer, APIRouter, APIEventHub, CLIParser, Formatter
 │   │       ├── integrations/      # Hook targets (Windows), CLI locator, PATH installer, ShellIntegration
-│   │       ├── git/               # Worktree & branch probe (Windows path-safe)
+│   │       ├── git/               # Branch probe, GitWorktrees (list/create/remove/status), MiniYAML, WorktreeBootstrap
 │   │       ├── theme/             # Atlas Dark / Atlas Light + StatusPalette
 │   │       └── update/            # versions.json parser & policy (Windows msi/exe field)
 │   ├── atlasterm-win/             # Windows OS implementations of core traits
@@ -92,6 +92,8 @@ AtlasTerm-win/
 │   │       ├── process_stop.rs    # Interrupt (\x03), Terminate & Force Kill via Job/tree walk
 │   │       ├── pipe_server.rs     # Async Named Pipe server (\\.\pipe\atlasterm-<user>)
 │   │       ├── pipe_client.rs     # Blocking Named Pipe client for atlas.exe
+│   │       ├── git_runner.rs      # WindowsGitRunner: git.exe via CREATE_NO_WINDOW, GIT_TERMINAL_PROMPT=0
+│   │       ├── worktree_fs.rs     # WindowsBootstrapFs: copy, symlink -> junction -> hardlink, safe unlink
 │   │       ├── paths.rs           # %LOCALAPPDATA%\AtlasTerm, %USERPROFILE%, PATHEXT
 │   │       └── path_install.rs    # HKCU\Environment PATH management + WM_SETTINGCHANGE
 │   ├── atlas-cli/                 # Builds `atlas.exe`
