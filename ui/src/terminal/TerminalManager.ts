@@ -1,4 +1,4 @@
-import { Terminal, type IDisposable } from "@xterm/xterm";
+import { Terminal, type IDisposable, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import { WebLinksAddon } from "@xterm/addon-web-links";
@@ -10,6 +10,12 @@ import {
   type PasteSourceMode,
 } from "./MousePreferences";
 import { isMultilinePaste } from "./PasteEncoder";
+import {
+  MOUSE_RESET_SEQUENCE,
+  osc52Action,
+  parseOsc52,
+  splitMouseModes,
+} from "../settings/settingsModel";
 import {
   tauriPtyTransport,
   type PaneSpawnRequest,
@@ -65,6 +71,20 @@ export interface MultilinePasteHandler {
   (paneId: string, text: string): void;
 }
 
+export interface ClipboardWriteRequestHandler {
+  (paneId: string, text: string): void;
+}
+
+export interface TerminalFontOptions {
+  fontFamily: string;
+  fontSize: number;
+}
+
+export const DEFAULT_FONT_OPTIONS: TerminalFontOptions = {
+  fontFamily: '"Cascadia Mono", Consolas, monospace',
+  fontSize: 13,
+};
+
 export interface PaneTerminalEntry {
   paneId: string;
   terminal: Terminal;
@@ -111,10 +131,14 @@ export class TerminalManager {
   private readonly webglPool = new WebglContextPool(MAX_WEBGL_CONTEXTS);
   private readonly transport: PtyTransport;
   private themeMode: ThemeMode = "dark";
+  /** Explicit palette from `settingsStore.applyConfig`; `null` follows `themeMode`. */
+  private terminalTheme: ITheme | null = null;
+  private fontOptions: TerminalFontOptions = { ...DEFAULT_FONT_OPTIONS };
   private mousePrefs: MousePreferences = { ...DEFAULT_MOUSE_PREFERENCES };
   private onOutputCallback: ((paneId: string) => void) | null = null;
   private onTitleCallback: ((paneId: string, title: string) => void) | null = null;
   private onMultilinePasteCallback: MultilinePasteHandler | null = null;
+  private onClipboardWriteRequestCallback: ClipboardWriteRequestHandler | null = null;
 
   constructor(transport: PtyTransport = tauriPtyTransport) {
     this.transport = transport;
@@ -124,10 +148,12 @@ export class TerminalManager {
     onOutput?: (paneId: string) => void;
     onTitleChange?: (paneId: string, title: string) => void;
     onMultilinePaste?: MultilinePasteHandler;
+    onClipboardWriteRequest?: ClipboardWriteRequestHandler;
   }): void {
     this.onOutputCallback = hooks.onOutput ?? null;
     this.onTitleCallback = hooks.onTitleChange ?? null;
     this.onMultilinePasteCallback = hooks.onMultilinePaste ?? null;
+    this.onClipboardWriteRequestCallback = hooks.onClipboardWriteRequest ?? null;
   }
 
   getMousePreferences(): MousePreferences {
@@ -135,7 +161,14 @@ export class TerminalManager {
   }
 
   setMousePreferences(next: Partial<MousePreferences>): void {
+    const wasReporting = this.mousePrefs.reportMouseToApps;
     this.mousePrefs = { ...this.mousePrefs, ...next };
+    if (wasReporting && !this.mousePrefs.reportMouseToApps) {
+      // Turn off any mouse tracking an app already enabled.
+      for (const entry of this.entries.values()) {
+        entry.terminal.write(MOUSE_RESET_SEQUENCE);
+      }
+    }
   }
 
   getThemeMode(): ThemeMode {
@@ -147,9 +180,40 @@ export class TerminalManager {
       return;
     }
     this.themeMode = mode;
+    if (this.terminalTheme) {
+      return;
+    }
     const theme = resolveTerminalTheme(mode);
     for (const entry of this.entries.values()) {
       entry.terminal.options.theme = theme;
+    }
+  }
+
+  /** Sets the palette for every terminal, current and future. */
+  setTerminalTheme(theme: ITheme): void {
+    this.terminalTheme = theme;
+    for (const entry of this.entries.values()) {
+      entry.terminal.options.theme = theme;
+    }
+  }
+
+  getFontOptions(): TerminalFontOptions {
+    return this.fontOptions;
+  }
+
+  /** Applies the font to every terminal and refits the mounted ones. */
+  setFontOptions(next: TerminalFontOptions): void {
+    if (
+      next.fontFamily === this.fontOptions.fontFamily &&
+      next.fontSize === this.fontOptions.fontSize
+    ) {
+      return;
+    }
+    this.fontOptions = { fontFamily: next.fontFamily, fontSize: next.fontSize };
+    for (const entry of this.entries.values()) {
+      entry.terminal.options.fontFamily = this.fontOptions.fontFamily;
+      entry.terminal.options.fontSize = this.fontOptions.fontSize;
+      this.fitAndSyncSize(entry);
     }
   }
 
@@ -165,13 +229,13 @@ export class TerminalManager {
     hostElement.style.height = "100%";
 
     const terminal = new Terminal({
-      fontFamily: '"Cascadia Mono", Consolas, monospace',
-      fontSize: 13,
+      fontFamily: this.fontOptions.fontFamily,
+      fontSize: this.fontOptions.fontSize,
       lineHeight: 1.2,
       cursorStyle: "block",
       cursorBlink: false,
       scrollback: 10000,
-      theme: resolveTerminalTheme(this.themeMode),
+      theme: this.terminalTheme ?? resolveTerminalTheme(this.themeMode),
       allowProposedApi: true,
     });
 
@@ -264,6 +328,43 @@ export class TerminalManager {
       }
       return true;
     });
+
+    entry.disposables.push(
+      // Mouse reporting: xterm.js cannot turn mouse tracking off, so swallow the DECSET
+      // mouse modes while "Send mouse events to applications" is off. Resets (`l`) pass.
+      terminal.parser.registerCsiHandler({ prefix: "?", final: "h" }, (params) => {
+        if (this.mousePrefs.reportMouseToApps) {
+          return false;
+        }
+        const flat = params.map((p) => (Array.isArray(p) ? (p[0] ?? 0) : p));
+        const { mouse, other } = splitMouseModes(flat);
+        if (mouse.length === 0) {
+          return false;
+        }
+        if (other.length > 0) {
+          terminal.write(`\x1b[?${other.join(";")}h`);
+        }
+        return true;
+      }),
+      // OSC 52 clipboard: reads are never answered; writes follow the preference.
+      terminal.parser.registerOscHandler(52, (data) => {
+        const request = parseOsc52(data);
+        if (!request || request.kind === "query") {
+          return true;
+        }
+        switch (osc52Action(this.mousePrefs.allowAppClipboardWrite)) {
+          case "write":
+            void navigator.clipboard?.writeText(request.text).catch(() => {});
+            break;
+          case "ask":
+            this.onClipboardWriteRequestCallback?.(paneId, request.text);
+            break;
+          case "ignore":
+            break;
+        }
+        return true;
+      }),
+    );
 
     // Copy on select (Spec 25)
     entry.disposables.push(

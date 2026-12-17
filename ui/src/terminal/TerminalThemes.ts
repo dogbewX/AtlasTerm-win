@@ -55,3 +55,97 @@ export const ATLAS_LIGHT_THEME: ITheme = {
 export function resolveTerminalTheme(mode: ThemeMode): ITheme {
   return mode === "light" ? ATLAS_LIGHT_THEME : ATLAS_DARK_THEME;
 }
+
+/** Core `Rgb` / `TerminalTheme` serde shapes (crates/atlasterm-core/src/theme/mod.rs). */
+export interface CoreRgb {
+  r: number;
+  g: number;
+  b: number;
+}
+
+export interface CoreTerminalTheme {
+  name: string;
+  variant: "light" | "dark";
+  background: CoreRgb;
+  foreground: CoreRgb;
+  cursor: CoreRgb;
+  selection: CoreRgb;
+  ansi: CoreRgb[];
+}
+
+export interface CoreCustomTheme {
+  id: string;
+  theme: CoreTerminalTheme;
+}
+
+const ANSI_KEYS = [
+  "black",
+  "red",
+  "green",
+  "yellow",
+  "blue",
+  "magenta",
+  "cyan",
+  "white",
+  "brightBlack",
+  "brightRed",
+  "brightGreen",
+  "brightYellow",
+  "brightBlue",
+  "brightMagenta",
+  "brightCyan",
+  "brightWhite",
+] as const;
+
+function hexByte(n: number): string {
+  const clamped = Math.min(255, Math.max(0, Math.round(n)));
+  return clamped.toString(16).padStart(2, "0").toUpperCase();
+}
+
+export function rgbToHex(rgb: CoreRgb): string {
+  return `#${hexByte(rgb.r)}${hexByte(rgb.g)}${hexByte(rgb.b)}`;
+}
+
+/** Maps a core `TerminalTheme` to an xterm.js `ITheme`. */
+export function coreThemeToXterm(theme: CoreTerminalTheme): ITheme {
+  const out: ITheme = {
+    background: rgbToHex(theme.background),
+    foreground: rgbToHex(theme.foreground),
+    cursor: rgbToHex(theme.cursor),
+    cursorAccent: rgbToHex(theme.background),
+    selectionBackground: rgbToHex(theme.selection),
+  };
+  const target = out as Record<string, string>;
+  ANSI_KEYS.forEach((key, i) => {
+    const colour = theme.ansi[i];
+    if (colour) {
+      target[key] = rgbToHex(colour);
+    }
+  });
+  return out;
+}
+
+/**
+ * Resolves the `terminal_theme` preference: `match` follows the effective appearance,
+ * `atlas-dark` / `atlas-light` are the built-ins, anything else is a custom theme id;
+ * unknown ids fall back to the variant default.
+ */
+export function resolveTerminalThemeChoice(
+  choice: string,
+  effective: ThemeMode,
+  customThemes: readonly CoreCustomTheme[],
+): ITheme {
+  if (choice === "atlas-dark") {
+    return ATLAS_DARK_THEME;
+  }
+  if (choice === "atlas-light") {
+    return ATLAS_LIGHT_THEME;
+  }
+  if (choice !== "match") {
+    const custom = customThemes.find((t) => t.id === choice);
+    if (custom) {
+      return coreThemeToXterm(custom.theme);
+    }
+  }
+  return resolveTerminalTheme(effective);
+}

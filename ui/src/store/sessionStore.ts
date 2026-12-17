@@ -9,6 +9,7 @@ import {
 import { terminalManager, type ThemeMode } from "../terminal/TerminalManager";
 import type { IntegrationStatus } from "./integrationTypes";
 import { sessionClient } from "./SessionClient";
+import { useSettingsStore } from "./settingsStore";
 import {
   collectPanes,
   findPaneInNode,
@@ -101,7 +102,6 @@ interface SessionStore {
   initialize(): Promise<void>;
   applyPayload(payload: SessionStatePayload): void;
   setTheme(mode: ThemeMode): void;
-  toggleTheme(): void;
   markPaneOutput(paneId: string): void;
   clearUnreadForVisiblePanes(): void;
 
@@ -304,6 +304,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       onMultilinePaste: (paneId, text) => {
         set({ multilinePaste: { paneId, text } });
       },
+      onClipboardWriteRequest: (paneId, text) => {
+        useSettingsStore.getState().requestClipboardWrite(paneId, text);
+      },
     });
 
     let bootstrap: BootstrapInfo | null = null;
@@ -381,16 +384,11 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     });
   },
 
+  // Chrome theme only; settingsStore.applyConfig owns the terminal palette.
   setTheme(mode) {
     document.documentElement.dataset.theme = mode;
-    terminalManager.setThemeMode(mode);
     void sessionClient.setWindowTheme(mode).catch(() => {});
     set({ theme: mode });
-  },
-
-  toggleTheme() {
-    const next: ThemeMode = get().theme === "dark" ? "light" : "dark";
-    get().setTheme(next);
   },
 
   markPaneOutput(paneId) {
@@ -463,6 +461,15 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     }
 
     get().applyPayload(payload);
+    // Name new sessions as they are created: open the TabBar inline editor on the new tab.
+    if (
+      target.kind === "tab" &&
+      payload.createdId &&
+      useSettingsStore.getState().config.name_new_sessions
+    ) {
+      get().setRenamingTabId(payload.createdId);
+      return;
+    }
     const focusedPaneId =
       target.kind === "tab" ? payload.secondaryId : payload.createdId;
     if (focusedPaneId) {

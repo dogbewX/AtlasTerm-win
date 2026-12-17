@@ -89,6 +89,12 @@ export function TerminalPane({
         }
       }}
       onContextMenu={(event) => {
+        if (terminalManager.getMousePreferences().rightClick === "paste") {
+          event.preventDefault();
+          onFocus?.();
+          void terminalManager.pasteFromSource(paneId, "clipboard");
+          return;
+        }
         if (!onContextMenu) {
           return;
         }
