@@ -1,5 +1,6 @@
 import {
   IconExpand,
+  IconGear,
   IconHistory,
   IconLayout2Cols,
   IconLayout2Stacked,
@@ -14,6 +15,7 @@ import {
 } from "../design/AtlasIcons";
 import { StatusCapsule } from "../design/AtlasPrimitives";
 import { getFocusedSection, getSelectedTab, useSessionStore } from "../store/sessionStore";
+import { useSettingsStore } from "../store/settingsStore";
 import { collectPanes, sessionAgentCounts } from "../store/sessionTypes";
 
 export function Toolbar() {
@@ -21,7 +23,8 @@ export function Toolbar() {
   const theme = useSessionStore((s) => s.theme);
   const toggleSidebar = useSessionStore((s) => s.toggleSidebar);
   const toggleInspector = useSessionStore((s) => s.toggleInspector);
-  const toggleTheme = useSessionStore((s) => s.toggleTheme);
+  const updateConfig = useSettingsStore((s) => s.updateConfig);
+  const openSettings = useSettingsStore((s) => s.openSettings);
   const openNewSessionPicker = useSessionStore((s) => s.openNewSessionPicker);
   const setNewAgentModalOpen = useSessionStore((s) => s.setNewAgentModalOpen);
   const setLayout = useSessionStore((s) => s.setLayout);
@@ -154,11 +157,20 @@ export function Toolbar() {
         <button
           type="button"
           className="atlas-icon-btn"
-          onClick={toggleTheme}
+          onClick={() => void updateConfig({ appearance: theme === "dark" ? "light" : "dark" })}
           title={theme === "dark" ? "Switch to Atlas Light" : "Switch to Atlas Dark"}
           aria-label="Toggle appearance"
         >
           {theme === "dark" ? <IconSun /> : <IconMoon />}
+        </button>
+        <button
+          type="button"
+          className="atlas-icon-btn"
+          onClick={() => void openSettings()}
+          title="Settings (Ctrl+,)"
+          aria-label="Settings"
+        >
+          <IconGear />
         </button>
         <button
           type="button"

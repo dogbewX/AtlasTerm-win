@@ -153,6 +153,16 @@ export function IconMoon({ size = 14, className }: IconProps) {
   );
 }
 
+export function IconGear({ size = 14, className }: IconProps) {
+  return (
+    <svg {...baseProps(size, className)}>
+      <circle cx="8" cy="8" r="2.1" />
+      <path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.15 1.15M11.25 11.25l1.15 1.15M12.4 3.6l-1.15 1.15M4.75 11.25 3.6 12.4" />
+      <circle cx="8" cy="8" r="4.6" />
+    </svg>
+  );
+}
+
 export function IconFolder({ size = 13, className }: IconProps) {
   return (
     <svg {...baseProps(size, className)}>
