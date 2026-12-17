@@ -64,6 +64,17 @@ fn format_human(method: &str, result: &Value) -> String {
             return format!("pruned {n}");
         }
         "commands.saved.delete" => return flag_line(result, "deleted", "deleted", "not found"),
+        "worktree.list" => {
+            let rows = result
+                .as_array()
+                .or_else(|| array_field(result, "worktrees"));
+            if let Some(rows) = rows {
+                return format_worktrees(rows);
+            }
+        }
+        "worktree.create" | "worktree.open" | "worktree.remove" => {
+            return format_worktree_line(method, result)
+        }
         _ => {}
     }
     match result {
@@ -199,6 +210,112 @@ fn format_array(method: &str, rows: &[Value]) -> String {
     out.join("\n")
 }
 
+fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+/// Public id of a `section` / `pane` field that is either an object or a plain id.
+fn entity_id(v: &Value, key: &str) -> Option<String> {
+    match v.get(key)? {
+        Value::String(s) => Some(s.clone()),
+        Value::Object(o) => o.get("id").and_then(Value::as_str).map(str::to_string),
+        _ => None,
+    }
+}
+
+fn format_worktrees(rows: &[Value]) -> String {
+    if rows.is_empty() {
+        return "(none)".into();
+    }
+    let headers = ["PATH", "BRANCH", "HEAD", "SECTION"];
+    let table: Vec<[String; 4]> = rows
+        .iter()
+        .map(|r| {
+            let branch = match str_field(r, "branch") {
+                Some(b) => b.to_string(),
+                None if r.get("detached").and_then(Value::as_bool) == Some(true) => {
+                    "(detached)".into()
+                }
+                None if r.get("is_bare").and_then(Value::as_bool) == Some(true) => "(bare)".into(),
+                None => "-".into(),
+            };
+            let mut path = str_field(r, "path").unwrap_or("-").to_string();
+            if r.get("is_main").and_then(Value::as_bool) == Some(true) {
+                path.push_str(" (main)");
+            }
+            let head: String = str_field(r, "head")
+                .unwrap_or("-")
+                .chars()
+                .take(7)
+                .collect();
+            let section = entity_id(r, "section").unwrap_or_else(|| "-".into());
+            [path, branch, head, section]
+        })
+        .collect();
+    let widths: Vec<usize> = (0..4)
+        .map(|i| {
+            table
+                .iter()
+                .map(|r| r[i].chars().count())
+                .chain(std::iter::once(headers[i].len()))
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let line = |cells: &[String]| {
+        cells
+            .iter()
+            .zip(&widths)
+            .map(|(c, w)| format!("{c:<w$}"))
+            .collect::<Vec<_>>()
+            .join("  ")
+            .trim_end()
+            .to_string()
+    };
+    let mut out = vec![line(&headers.map(String::from))];
+    out.extend(table.iter().map(|r| line(r)));
+    out.join("\n")
+}
+
+fn format_worktree_line(method: &str, result: &Value) -> String {
+    let path = str_field(result, "path").unwrap_or("-");
+    let section = entity_id(result, "section");
+    let pane = entity_id(result, "pane");
+    match method {
+        "worktree.create" => {
+            let branch = str_field(result, "branch").unwrap_or("-");
+            let mut line = format!("created {path} ({branch})");
+            if let Some(s) = section {
+                line.push_str(&format!(" section {s}"));
+            }
+            if let Some(p) = pane {
+                line.push_str(&format!(" pane {p}"));
+            }
+            if let Some(b) = result.get("bootstrap").filter(|b| b.is_object()) {
+                let count = |k: &str| b.get(k).and_then(Value::as_array).map_or(0, Vec::len);
+                line.push_str(&format!(
+                    "; bootstrap {} copied, {} linked, {} skipped",
+                    count("copied"),
+                    count("linked"),
+                    count("skipped")
+                ));
+            }
+            line
+        }
+        "worktree.open" => {
+            let mut line = format!("opened {path}");
+            if let Some(s) = section {
+                line.push_str(&format!(" section {s}"));
+            }
+            if let Some(p) = pane {
+                line.push_str(&format!(" pane {p}"));
+            }
+            line
+        }
+        _ => format!("removed {path} (branch kept)"),
+    }
+}
+
 fn format_commands(rows: &[Value]) -> String {
     if rows.is_empty() {
         return "(none)".into();
@@ -257,6 +374,35 @@ mod tests {
         assert_eq!(lines[0], "ID      TITLE  CWD");
         assert_eq!(lines[1], "w1:p1   shell  C:\\x");
         assert_eq!(lines.len(), 3);
+    }
+
+    #[test]
+    fn worktree_list_renders_path_branch_head_section_table() {
+        let r = ok(json!([
+            {"path": "C:\\repo", "branch": "main", "head": "abcdef1234", "is_main": true,
+             "section": {"id": "w1", "uuid": "u1"}},
+            {"path": "C:\\wt\\a b", "branch": null, "head": "1234567890", "detached": true},
+        ]));
+        let out = CliOutputFormatter::format(&r, &cmd("worktree.list", false));
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "PATH            BRANCH      HEAD     SECTION");
+        assert_eq!(lines[1], "C:\\repo (main)  main        abcdef1  w1");
+        assert_eq!(lines[2], "C:\\wt\\a b       (detached)  1234567  -");
+    }
+
+    #[test]
+    fn worktree_mutations_print_one_line() {
+        let created = ok(json!({"path": "C:\\wt\\x", "branch": "feat/x",
+            "section": {"id": "w2"}, "pane": {"id": "w2:p1"}, "bootstrap": null}));
+        assert_eq!(
+            CliOutputFormatter::format(&created, &cmd("worktree.create", false)),
+            "created C:\\wt\\x (feat/x) section w2 pane w2:p1"
+        );
+        let removed = ok(json!({"path": "C:\\wt\\x"}));
+        assert_eq!(
+            CliOutputFormatter::format(&removed, &cmd("worktree.remove", false)),
+            "removed C:\\wt\\x (branch kept)"
+        );
     }
 
     #[test]
