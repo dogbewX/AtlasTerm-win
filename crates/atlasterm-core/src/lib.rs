@@ -11,6 +11,7 @@ pub mod config;
 pub mod eula;
 pub mod git;
 pub mod integrations;
+pub mod notify;
 pub mod registry;
 pub mod session;
 pub mod terminal;
