@@ -21,7 +21,8 @@ export type ShortcutAction =
   | { type: "newSection" }
   | { type: "newAgent" }
   | { type: "focusNextBlocked" }
-  | { type: "interrupt" };
+  | { type: "interrupt" }
+  | { type: "openSettings" };
 
 export interface KeyEventLike {
   key: string;
@@ -73,6 +74,16 @@ export function matchWindowsShortcut(event: KeyEventLike): ShortcutAction | null
       return { type: "setLayout", shape: 2, orientation: "vertical" };
     }
     return null;
+  }
+
+  // Ctrl+, -> Settings (plain Ctrl, no Shift/Alt; not a terminal control chord)
+  if (
+    event.ctrlKey &&
+    !event.shiftKey &&
+    !event.altKey &&
+    (event.key === "," || event.code === "Comma")
+  ) {
+    return { type: "openSettings" };
   }
 
   // Ctrl+Shift chords (never plain Ctrl!)

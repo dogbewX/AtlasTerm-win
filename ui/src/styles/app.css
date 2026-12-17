@@ -2209,3 +2209,145 @@ body,
   cursor: pointer;
   padding: 0 2px;
 }
+
+/* -------------------------------------------------------------------------
+ * Launch gate (EULA, Default Folder), About, update notice, clipboard prompt
+ * ------------------------------------------------------------------------- */
+
+.atlas-gate-shell {
+  background: var(--atlas-surface);
+}
+
+.atlas-gate-backdrop {
+  background: var(--atlas-surface);
+  backdrop-filter: none;
+}
+
+.atlas-gate-modal {
+  width: 620px;
+  max-height: calc(100vh - 2 * var(--atlas-space-20));
+}
+
+.atlas-eula-text {
+  margin: 0;
+  flex: 1;
+  min-height: 160px;
+  max-height: 52vh;
+  overflow: auto;
+  padding: var(--atlas-space-12);
+  border-radius: var(--atlas-radius-md);
+  border: 1px solid var(--atlas-border-subtle);
+  background: var(--atlas-surface-muted);
+  color: var(--atlas-ink);
+  font-family: var(--atlas-font-sans);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+  outline: none;
+}
+
+.atlas-eula-text-short {
+  max-height: 34vh;
+}
+
+.atlas-gate-body {
+  margin: 0;
+  color: var(--atlas-ink-muted);
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.atlas-gate-error {
+  color: var(--atlas-danger);
+  font-size: 12px;
+  line-height: 16px;
+  user-select: text;
+}
+
+.atlas-about-acks {
+  display: flex;
+  flex-direction: column;
+  gap: var(--atlas-space-6);
+}
+
+.atlas-about-acks-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--atlas-ink);
+}
+
+.atlas-about-acks-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--atlas-space-2);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--atlas-ink-muted);
+  user-select: text;
+}
+
+.atlas-update-banner {
+  flex: 0 0 auto;
+  height: 28px;
+  min-height: 28px;
+  max-height: 28px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: var(--atlas-space-8);
+  padding: 0 var(--atlas-space-8) 0 var(--atlas-space-12);
+  background: var(--atlas-row-selected);
+  border-bottom: 1px solid var(--atlas-border-subtle);
+  color: var(--atlas-ink);
+  font-size: 12px;
+  line-height: 16px;
+  overflow: hidden;
+}
+
+.atlas-update-banner-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.atlas-update-banner-btn,
+.atlas-update-banner-close {
+  height: 20px;
+  padding: 0 var(--atlas-space-8);
+  border: none;
+  border-radius: var(--atlas-radius-sm);
+  background: transparent;
+  color: var(--atlas-accent);
+  font: inherit;
+  cursor: pointer;
+}
+
+.atlas-update-banner-close {
+  padding: 0 var(--atlas-space-6);
+  color: var(--atlas-ink-muted);
+  font-size: 14px;
+}
+
+.atlas-update-banner-btn:hover,
+.atlas-update-banner-close:hover {
+  background: var(--atlas-control-hover);
+}
+
+.atlas-sidebar-notice {
+  flex: 0 0 auto;
+  padding: var(--atlas-space-6) var(--atlas-space-12);
+  border-top: 1px solid var(--atlas-border-subtle);
+  color: var(--atlas-ink-tertiary);
+  font-size: 11px;
+  line-height: 14px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
