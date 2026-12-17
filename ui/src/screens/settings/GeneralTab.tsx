@@ -105,6 +105,16 @@ export function GeneralTab() {
             onChange={(v) => void updateConfig({ name_new_sessions: v })}
           />
         </SettingRow>
+        <SettingRow
+          label="Keep running in the system tray when the window is closed"
+          caption="Closing the window hides it; sessions keep running. Quit from the tray menu."
+        >
+          <Toggle
+            label="Keep running in the system tray when the window is closed"
+            checked={config.keep_running_in_tray}
+            onChange={(v) => void updateConfig({ keep_running_in_tray: v })}
+          />
+        </SettingRow>
         <SettingRow label="Default folder">
           <span className="atlas-settings-path" title={folder}>
             {middleTruncate(folder)}

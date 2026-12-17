@@ -8,6 +8,7 @@ import { isTauriRuntime } from "../terminal/PtyClient";
 import { AgentsTab } from "./settings/AgentsTab";
 import { GeneralTab } from "./settings/GeneralTab";
 import { MouseTab } from "./settings/MouseTab";
+import { NotificationsTab } from "./settings/NotificationsTab";
 import { ShortcutsTab } from "./settings/ShortcutsTab";
 import { SETTINGS_TABS, parseSettingsTab } from "./settings/settingsWindowModel";
 import "../styles/settings.css";
@@ -59,6 +60,8 @@ export function SettingsWindow() {
           <MouseTab />
         ) : tab === "agents" ? (
           <AgentsTab />
+        ) : tab === "notifications" ? (
+          <NotificationsTab />
         ) : (
           <ShortcutsTab />
         )}

@@ -94,6 +94,9 @@ export const settingsClient = {
   clearEndedHistory: (): Promise<number> =>
     call("registry_clear_ended_history", undefined, () => 0),
 
+  // Notifications
+  notificationTest: (): Promise<void> => call("notification_test", undefined, () => undefined),
+
   // Settings window
   openSettingsWindow: (opts?: { tab?: SettingsTab; theme?: "dark" | "light" }): Promise<void> =>
     call(
