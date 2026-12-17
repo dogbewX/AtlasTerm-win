@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "apps": {
+    "atlasimage": {
+      "name": "AtlasImage",
+      "version": "1.4.0",
+      "released": "2026-10-05"
+    }
+  },
+  "extra_top_level": true
+}

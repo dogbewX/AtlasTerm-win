@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "apps": {
+    "atlasimage": {
+      "name": "AtlasImage & Co <beta>",
+      "version": "1.4.0",
+      "released": "2026-10-05T08:00:00Z",
+      "dmg": "https://github.com/dogbewX/AtlasSuite/raw/main/releases/mac/atlasimage/AtlasImage-1.4.0.dmg",
+      "windows": {
+        "version": "1.3.0",
+        "released": "2026-09-30",
+        "installer": "https://github.com/dogbewX/AtlasSuite/raw/main/releases/windows/atlasimage/x.exe"
+      }
+    },
+    "atlasterm": {
+      "name": "AtlasTerm",
+      "version": "2.0.6",
+      "released": "2026-11-02",
+      "dmg": "https://github.com/dogbewX/AtlasSuite/raw/main/releases/mac/atlasterm/AtlasTerm-2.0.6.dmg",
+      "zip": "https://github.com/dogbewX/AtlasSuite/raw/main/releases/mac/atlasterm/AtlasTerm-2.0.6.zip",
+      "windows": {
+        "version": "0.1.0",
+        "released": "2026-12-01",
+        "installer": "https://github.com/dogbewX/AtlasSuite/raw/main/releases/windows/atlasterm/AtlasTerm_0.1.0_x64-setup.exe",
+        "msi": "https://github.com/dogbewX/AtlasSuite/raw/main/releases/windows/atlasterm/legacy.msi"
+      },
+      "notes": "don't drop me"
+    },
+    "atlastext": {
+      "name": "AtlasText",
+      "version": "0.9.1",
+      "released": "2026-08-15T23:59:59+02:00",
+      "size_mb": 12.50,
+      "tags": ["alpha", "it's new"]
+    }
+  }
+}

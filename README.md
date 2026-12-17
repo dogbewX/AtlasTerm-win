@@ -8,6 +8,8 @@ Built with **Rust + Tauri v2 + React/TypeScript + `xterm.js` (WebGL)** as the Wi
 - [docs/SPEC-MAPPING.md](docs/SPEC-MAPPING.md) — parity matrix mapping macOS AtlasTerm specs (01–30) to Windows milestones
 - [AGENTS.md](AGENTS.md) — workspace conventions, verification rules, and contributor/agent guide
 
+AtlasTerm ships under the Atlas Suite End User License Agreement ([crates/atlasterm-core/assets/eula/atlas-suite-eula.md](crates/atlasterm-core/assets/eula/atlas-suite-eula.md)), shown on first launch. Windows releases are published to AtlasSuite with `scripts/sync-suite.ps1`; see [docs/RELEASING.md](docs/RELEASING.md).
+
 ## Prerequisites (Windows 10 1803+ / Windows 11)
 
 1. **Rust toolchain (MSVC target):**
