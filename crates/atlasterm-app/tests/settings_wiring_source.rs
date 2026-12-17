@@ -1,5 +1,5 @@
 //! Spec 04 (app-host) acceptance criterion 2 and related wiring checks, done by reading the
-//! crate sources (the Tauri commands need a running app, which tests must never launch).
+//! crate sources (the native shell needs a running app, which tests must never launch).
 
 use std::path::PathBuf;
 
@@ -113,9 +113,8 @@ fn settings_and_update_commands_are_registered() {
     let lib = src("lib.rs");
     assert!(lib.contains("mod settings_commands"));
     assert!(lib.contains("mod update_service"));
-    let start = lib.find("generate_handler!").expect("generate_handler! present");
-    let handler = &lib[start..];
-    let handler = &handler[..handler.find(']').expect("handler list end")];
+    assert!(!lib.contains("generate_handler!"), "no Tauri command registration");
+    let services = format!("{}\n{}", src("settings_commands.rs"), src("update_service.rs"));
     for cmd in [
         "app_launch_state",
         "eula_accept",
@@ -138,7 +137,11 @@ fn settings_and_update_commands_are_registered() {
         "update_skip_version",
         "update_open_download",
     ] {
-        assert!(handler.contains(cmd), "`{cmd}` missing from generate_handler!");
+        assert!(
+            services.contains(&format!("pub fn {cmd}("))
+                || services.contains(&format!("pub async fn {cmd}(")),
+            "`{cmd}` must stay reachable as a plain in-process function"
+        );
     }
 }
 
@@ -170,11 +173,10 @@ fn registry_clear_ended_history_prunes_and_emits() {
 #[test]
 fn exit_skips_flush_when_eula_not_accepted() {
     let lib = src("lib.rs");
-    let exit = lib.find("RunEvent::Exit").expect("RunEvent::Exit handler");
-    let tail = &lib[exit..];
-    let flush = tail.find("flush()").expect("sessions.flush() on exit");
+    let body = fn_body(&lib, "graceful_shutdown");
+    let flush = body.find("flush()").expect("sessions.flush() on shutdown");
     assert!(
-        tail[..flush].contains("eula_ok"),
-        "exit must check eula_ok() before flushing session.json"
+        body[..flush].contains("eula_ok"),
+        "shutdown must check eula_ok() before flushing session.json"
     );
 }

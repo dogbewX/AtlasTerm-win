@@ -196,7 +196,7 @@ mod native_shell_wiring {
         let shell = shell_sources();
         assert!(shell.contains("keymap"), "keys go through the keymap router");
         assert!(
-            shell.contains("Win32InputEncoder"),
+            contains_any(&shell, &["Win32InputEncoder", "encode_for_pane"]),
             "unhandled keys are forwarded to the pane via Win32InputEncoder"
         );
         assert!(

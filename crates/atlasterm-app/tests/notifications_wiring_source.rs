@@ -28,22 +28,17 @@ mod notifications {
             .join("\n")
     }
 
-    // Criterion 2.
+    // Criterion 2 (spec 09 requirement 6: the tray is a native Shell_NotifyIconW icon).
     #[test]
-    fn workspace_tauri_dependency_enables_tray_icon_feature() {
-        let cargo = workspace_file("Cargo.toml");
-        let matches: Vec<&str> = cargo
-            .lines()
-            .filter(|l| {
-                let t = l.trim_start();
-                t.starts_with("tauri = { version = \"2\", features = [")
-                    && t.split("features = [")
-                        .nth(1)
-                        .and_then(|rest| rest.split(']').next())
-                        .is_some_and(|feats| feats.contains("\"tray-icon\""))
-            })
-            .collect();
-        assert_eq!(matches.len(), 1, "expected one tauri line with tray-icon: {matches:?}");
+    fn native_tray_uses_shell_notify_icon() {
+        let cargo = workspace_file("crates/atlasterm-win/Cargo.toml");
+        assert!(cargo.contains("\"Win32_UI_Shell\""), "Shell_NotifyIconW needs Win32_UI_Shell");
+        assert!(cargo.contains("\"Win32_UI_WindowsAndMessaging\""));
+        let tray = code_only(&workspace_file("crates/atlasterm-win/src/tray.rs"));
+        assert!(tray.contains("Shell_NotifyIconW"));
+        for msg in ["NIM_ADD", "NIM_MODIFY", "NIM_DELETE"] {
+            assert!(tray.contains(msg), "native tray uses {msg}");
+        }
     }
 
     // Criterion 3.
@@ -91,44 +86,54 @@ mod notifications {
         }, "ATLASTERM_DISABLE_SOUND is read once at startup");
     }
 
-    // Requirement 12.
+    // Requirement 12 (spec 09 requirement 6: native tray icon and menu).
     #[test]
     fn tray_is_built_with_main_id_and_handles_menu_commands() {
         let src = code_only(&crate_src("tray.rs"));
-        assert!(src.contains("TrayIconBuilder::with_id(\"main\")"), "tray id is \"main\"");
-        assert!(src.contains("show_menu_on_left_click(false)"));
-        assert!(src.contains("default_window_icon"));
-        assert!(src.contains("TrayCommand::from_menu_id"), "menu ids parsed by core model");
+        assert!(src.contains("TRAY_ID"), "main tray icon id");
         assert!(src.contains("tray_left_click"), "left click uses the core decision");
-        assert!(src.contains("\"tray-action\""), "UI actions go through tray-action");
-        assert!(src.contains("\"newAgent\""));
-        assert!(src.contains("\"openSettings\""));
+        assert!(src.contains("TrayCommand::NewAgent"));
+        assert!(src.contains("TrayCommand::Settings"));
+        assert!(src.contains("TrayCommand::Quit"));
         assert!(src.contains("focus_next_blocked"));
         assert!(src.contains("focus_pane"));
-        assert!(src.contains("\"session-updated\""));
-        assert!(src.contains(".exit(0)"), "Quit runs RunEvent::Exit cleanup via app.exit(0)");
-        assert!(src.contains("unminimize"), "show window = unminimize + show + set_focus");
+        assert!(src.contains("emit_session_updated"));
+
+        let shell = code_only(&crate_src("shell_window.rs"));
+        assert!(shell.contains("TrayIcon::add("), "tray icon created with the main window");
+        assert!(shell.contains("tray::TRAY_ID"));
+        assert!(shell.contains("WM_ATLAS_TRAY"), "tray callback message handled");
+        assert!(shell.contains("decode_tray_callback"));
+        assert!(shell.contains("tray::handle_left_click"));
+        assert!(shell.contains("tray::handle_tray_command"));
+        assert!(shell.contains("build_tray_menu") || {
+            let n = code_only(&crate_src("notifications.rs"));
+            n.contains("build_tray_menu")
+        }, "right click shows build_tray_menu(&session)");
     }
 
-    // Requirements 13 and 14.
+    // Requirements 13 and 14 (spec 09: AUMID, close-to-tray and shutdown in the native shell).
     #[test]
     fn lib_wires_service_tray_aumid_test_command_and_close_to_tray() {
         let lib = code_only(&crate_src("lib.rs"));
         assert!(lib.contains("pub mod notifications"), "notifications module is public");
         assert!(lib.contains("mod tray"), "tray module declared");
-        assert!(lib.contains("set_app_user_model_id"), "AUMID set at startup");
-        assert!(lib.contains("notification_test"), "notification_test command registered");
-        assert!(lib.contains("on_window_event"), "close-to-tray handler");
-        assert!(lib.contains("CloseRequested"));
-        assert!(lib.contains("prevent_close"));
-        assert!(lib.contains("keep_running_in_tray"));
+        assert!(lib.contains("APP_USER_MODEL_ID"));
+        assert!(lib.contains("fn notification_test("), "notification_test is callable in-process");
 
-        let exit = lib.find("RunEvent::Exit").expect("RunEvent::Exit handled");
+        let shell = code_only(&crate_src("shell_window.rs"));
+        assert!(shell.contains("set_app_user_model_id"), "AUMID set at startup");
+        assert!(shell.contains("close_action("), "WM_CLOSE goes through close_action");
+        assert!(shell.contains("graceful_shutdown"));
+        let close = code_only(&workspace_file("crates/atlasterm-win/src/tray.rs"));
+        assert!(close.contains("keep_running_in_tray"), "close_action honours keep_running_in_tray");
+
+        let exit = lib.find("fn graceful_shutdown(").expect("graceful_shutdown defined");
         let tail = &lib[exit..];
         let window = &tail[..tail.len().min(1500)];
         assert!(
-            window.contains("notifications.stop()") || window.contains("notifications().stop()"),
-            "notifications.stop() runs on RunEvent::Exit"
+            window.contains("notifications.stop()"),
+            "notifications.stop() runs in graceful_shutdown"
         );
     }
 }

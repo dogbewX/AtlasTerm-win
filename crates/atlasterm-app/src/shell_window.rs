@@ -1379,9 +1379,11 @@ mod imp {
                 }
                 Some(ShellHit::BannerDownload) => {
                     if let Some(notice) = self.state.updates.current_notice() {
-                        let _ = crate::update_service::update_open_download(
-                            notice.info.download_url,
-                        );
+                        // Re-check the AtlasSuite allow-list, then hand off to the browser.
+                        let url = notice.info.download_url;
+                        if atlasterm_core::update::UpdatePolicy::is_allowed_download(&url) {
+                            let _ = atlasterm_win::shell_ui::open_url(&url);
+                        }
                     }
                     return;
                 }
