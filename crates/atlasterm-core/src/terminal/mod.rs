@@ -3,6 +3,19 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub mod input_encoder;
+pub mod selection;
+pub mod surface;
+
+pub use input_encoder::{
+    encode_key_down, encode_mouse_event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+pub use selection::{GridPos, Selection};
+pub use surface::{
+    indexed_color, resolve_cell_colors, CellAttrs, CellColor, CursorSnapshot, MouseCaptureState,
+    MouseTrackingMode, RenderCell, TerminalSurfaceSnapshot,
+};
+
 pub const DEFAULT_COLS: u16 = 80;
 pub const DEFAULT_ROWS: u16 = 24;
 pub const MIN_COLS: u16 = 2;

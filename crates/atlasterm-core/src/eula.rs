@@ -33,9 +33,9 @@ pub const ACKNOWLEDGEMENTS: &[Acknowledgement] = &[
         url: "https://github.com/tauri-apps/tauri",
     },
     Acknowledgement {
-        name: "portable-pty",
-        licence: "MIT",
-        url: "https://github.com/wezterm/wezterm",
+        name: "windows-rs",
+        licence: "MIT/Apache-2.0",
+        url: "https://github.com/microsoft/windows-rs",
     },
     Acknowledgement {
         name: "rusqlite",
@@ -131,6 +131,9 @@ mod tests {
         assert!(EULA_TEXT.starts_with("# Atlas Suite End User License Agreement"));
         assert!(EULA_TEXT.contains("EULA version 1"));
         let names: Vec<&str> = ACKNOWLEDGEMENTS.iter().map(|a| a.name).collect();
-        assert_eq!(names, ["xterm.js", "Tauri", "portable-pty", "rusqlite"]);
+        assert_eq!(names, ["xterm.js", "Tauri", "windows-rs", "rusqlite"]);
+        let windows_rs = &ACKNOWLEDGEMENTS[2];
+        assert_eq!(windows_rs.licence, "MIT/Apache-2.0");
+        assert_eq!(windows_rs.url, "https://github.com/microsoft/windows-rs");
     }
 }

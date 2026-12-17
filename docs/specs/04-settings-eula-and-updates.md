@@ -33,7 +33,7 @@
 
 1. **License Agreement Gate (`LicenseGateModal.tsx`):**
    - On launch, before spawning any ConPTY shell or showing other prompts, if `eula_accepted_version < 1` (unless `--accept-eula` CLI arg or `ATLASTERM_ACCEPT_EULA=1` env var is set for automated tests), show a blocking modal presenting the Atlas Suite End User License Agreement with **Agree** (persists `eula_accepted_version = 1` and proceeds to launch) and **Quit** (closes the app immediately without spawning shells).
-   - Add an **About AtlasTerm** modal accessible from Toolbar/Settings showing app version, EULA text, and third-party acknowledgements (`xterm.js` MIT, `Tauri` MIT/Apache-2.0, `portable-pty` MIT, `rusqlite` MIT).
+   - Add an **About AtlasTerm** modal accessible from Toolbar/Settings showing app version, EULA text, and third-party acknowledgements (`xterm.js` MIT, `Tauri` MIT/Apache-2.0, `windows-rs` MIT/Apache-2.0, `rusqlite` MIT).
 2. **First-Launch Default Folder Prompt (`DefaultFolderModal.tsx`):**
    - Immediately after EULA acceptance on a fresh install (`default_folder == None`), prompt `"Choose the folder AtlasTerm starts in"` with **Choose…** (native folder picker command) and **Use Home** (`%USERPROFILE%`). Hold the first-launch Integration Offer modal until after this prompt closes.
    - If a previously saved `default_folder` no longer exists on disk, display a subtle one-line notice in the sidebar footer (`"Saved folder is missing; using Home."`) and fall back to `%USERPROFILE%`.
