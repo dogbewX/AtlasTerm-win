@@ -76,7 +76,8 @@ if ($Quick) {
     }
 } else {
     # Another worktree sharing the target cache can briefly hold the same test executable open,
-    # making Windows refuse to launch it (os error 32). Retry only that failure.
+    # making Windows refuse to launch it (os error 32) or the linker refuse to overwrite it
+    # (LNK1104). Retry only those failures.
     Invoke-Step 'Rust workspace unit & fixture tests (cargo test)' {
         Push-Location $root
         try {
@@ -85,7 +86,7 @@ if ($Quick) {
                 cargo test --workspace 2>&1 | ForEach-Object {
                     $line = "$_"
                     Write-Host $line
-                    if ($line -match 'os error 32') { $locked = $true }
+                    if ($line -match 'os error 32|LNK1104') { $locked = $true }
                 }
                 if ($LASTEXITCODE -eq 0 -or -not $locked -or $attempt -eq 3) { break }
                 Write-Host "== cargo test hit a locked test executable; retrying ($attempt/3)"
