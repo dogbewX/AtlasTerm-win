@@ -9,6 +9,8 @@ pub mod registry_commands;
 pub mod session_manager;
 pub mod settings_commands;
 pub mod update_service;
+pub mod worktree_commands;
+pub mod worktree_service;
 
 use agent_monitor::AgentMonitorService;
 use atlasterm_core::agents::{
@@ -296,6 +298,11 @@ async fn pane_spawn(
     if let Some(ref pane_id) = pane_id_opt {
         for (key, value) in api_host::pane_spawn_env(&state.sessions, pane_id) {
             request.env.insert(key, value);
+        }
+        let section_env =
+            worktree_service::section_env_for_pane(&state.sessions.snapshot().session, pane_id);
+        if !section_env.is_empty() {
+            request.env = worktree_service::merge_worktree_env(&section_env, &request.env);
         }
     } else {
         let pipe_path = atlasterm_win::default_pipe_path();
@@ -1050,6 +1057,14 @@ pub fn run() {
             update_service::update_show_banner,
             update_service::update_skip_version,
             update_service::update_open_download,
+            worktree_commands::worktree_status,
+            worktree_commands::worktree_list,
+            worktree_commands::worktree_bootstrap_preview,
+            worktree_commands::worktree_create,
+            worktree_commands::worktree_open,
+            worktree_commands::worktree_remove,
+            worktree_commands::worktree_reveal,
+            worktree_commands::worktree_rerun_setup,
         ])
         .build(tauri::generate_context!())
         .expect("error while building AtlasTerm");
