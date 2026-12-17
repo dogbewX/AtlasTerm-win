@@ -8,6 +8,7 @@ description = "AtlasTerm for Windows desktop application"
 [lib]
 name = "atlasterm_app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+doctest = false
 
 [[bin]]
 name = "AtlasTerm"
