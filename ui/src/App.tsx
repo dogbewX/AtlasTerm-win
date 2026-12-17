@@ -11,7 +11,10 @@ import { MultilinePasteModal } from "./shell/MultilinePasteModal";
 import { NewAgentModal } from "./shell/NewAgentModal";
 import { NewSectionModal } from "./shell/NewSectionModal";
 import { NewSessionPicker } from "./shell/NewSessionPicker";
+import { NewWorktreeModal } from "./shell/NewWorktreeModal";
 import { PaneContextMenu } from "./shell/PaneContextMenu";
+import { SectionContextMenu } from "./shell/SectionContextMenu";
+import { RemoveWorktreeModal } from "./shell/RemoveWorktreeModal";
 import { Sidebar } from "./shell/Sidebar";
 import { SplitTree } from "./shell/SplitTree";
 import { TabBar } from "./shell/TabBar";
@@ -183,6 +186,8 @@ export function App() {
         state.newSessionTarget ||
         state.newSectionModalOpen ||
         state.newAgentModalOpen ||
+        state.newWorktreeModal ||
+        state.removeWorktreeSectionId ||
         state.multilinePaste ||
         state.integrationOffer
       ) {
@@ -212,6 +217,9 @@ export function App() {
           break;
         case "newAgent":
           state.setNewAgentModalOpen(true);
+          break;
+        case "newWorktree":
+          state.openNewWorktreeModal(section?.id);
           break;
         case "focusNextBlocked":
           void state.focusNextBlocked();
@@ -405,10 +413,13 @@ export function App() {
 
       <NewSessionPicker />
       <NewAgentModal />
+      <NewWorktreeModal />
+      <RemoveWorktreeModal />
       <NewSectionModal />
       <MultilinePasteModal />
       <IntegrationOfferModal />
       <PaneContextMenu />
+      <SectionContextMenu />
       <AboutModal />
       <UpdateDialog />
       <ClipboardWriteModal />
