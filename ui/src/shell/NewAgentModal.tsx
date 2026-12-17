@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { IconSparkles } from "../design/AtlasIcons";
 import { KeyBadge } from "../design/AtlasPrimitives";
 import { getFocusedSection, useSessionStore } from "../store/sessionStore";
+import type { AgentManifest } from "../store/sessionTypes";
 
 const PREFERRED_ORDER = [
   "claude",
@@ -12,6 +13,18 @@ const PREFERRED_ORDER = [
   "opencode",
   "aider",
 ];
+
+/** Launcher order: preferred agents first, then the rest by display name. */
+export function sortAgentManifests(manifests: AgentManifest[]): AgentManifest[] {
+  return [...manifests].sort((a, b) => {
+    const ia = PREFERRED_ORDER.indexOf(a.id);
+    const ib = PREFERRED_ORDER.indexOf(b.id);
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    return a.displayName.localeCompare(b.displayName);
+  });
+}
 
 /**
  * New Agent launcher sheet (`Ctrl+Alt+N`), styled with AtlasKit floating HUD tokens.
@@ -25,16 +38,7 @@ export function NewAgentModal() {
   const setOpen = useSessionStore((s) => s.setNewAgentModalOpen);
   const launchAgent = useSessionStore((s) => s.launchAgent);
 
-  const sortedManifests = useMemo(() => {
-    return [...manifests].sort((a, b) => {
-      const ia = PREFERRED_ORDER.indexOf(a.id);
-      const ib = PREFERRED_ORDER.indexOf(b.id);
-      if (ia !== -1 && ib !== -1) return ia - ib;
-      if (ia !== -1) return -1;
-      if (ib !== -1) return 1;
-      return a.displayName.localeCompare(b.displayName);
-    });
-  }, [manifests]);
+  const sortedManifests = useMemo(() => sortAgentManifests(manifests), [manifests]);
 
   const [selectedId, setSelectedId] = useState("claude");
   const [sectionId, setSectionId] = useState("");
