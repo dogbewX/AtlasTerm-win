@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "apps": {
+    "atlasterm": {
+      "name": "AtlasTerm",
+      "version": "2.0.6",
+      "released": "2026-11-20",
+      "dmg": "https://github.com/dogbewX/AtlasSuite/raw/main/releases/mac/atlasterm/AtlasTerm-2.0.6.dmg",
+      "zip": "https://github.com/dogbewX/AtlasSuite/raw/main/releases/mac/atlasterm/AtlasTerm-2.0.6.zip"
+    },
+    "atlasimage": {
+      "name": "AtlasImage",
+      "version": "1.4.0",
+      "released": "2026-10-02",
+      "dmg": "https://github.com/dogbewX/AtlasSuite/raw/main/releases/mac/atlasimage/AtlasImage-1.4.0.dmg",
+      "windows": {
+        "version": "1.0.0",
+        "released": "2026-09-15",
+        "installer": "https://github.com/dogbewX/AtlasSuite/raw/main/releases/windows/atlasimage/x.exe"
+      }
+    },
+    "atlastext": {
+      "name": "AtlasText",
+      "version": "0.9.1",
+      "released": "2026-08-30",
+      "dmg": "https://github.com/dogbewX/AtlasSuite/raw/main/downloads/atlastext/AtlasText-0.9.1.dmg",
+      "notes": "Unknown app — kept verbatim, including <special> & characters."
+    }
+  }
+}
