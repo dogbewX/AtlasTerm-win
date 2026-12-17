@@ -10,7 +10,7 @@ Maps the original macOS [AtlasTerm](https://github.com/dogbewX/AtlasTerm) specif
 | 04 | Agent detection + state machine | Phase 3 | Toolhelp32 + PEB cmdline, `.exe`/`.cmd`/npm-shim unwrapping, headless `vt100` shadow |
 | 05 | Agents in UI (dots, launcher, focus-next-blocked) | Phase 3 | `Ctrl+Alt+B`, Inspector `Info`, New Agent sheet |
 | 06 | Notifications & Do-Not-Disturb | Phase 6 | Windows Toast notifications + in-app toast + Windows audio cues |
-| 07 | Git worktrees per agent | Phase 2 / Follow-up | Windows-safe `.git` / `gitdir:` detection & grouping in Phase 2; create/remove in follow-up |
+| 07 | Git worktrees per agent | Phase 2 / Implemented (spec 06) | Windows-safe `.git` / `gitdir:` detection & grouping in Phase 2; list/create/open/remove, Inspector git status and `atlas worktree` implemented by spec 06 |
 | 08 | Settings window | Phase 6 | Secondary Tauri window + `config.json` (replaces `UserDefaults`) |
 | 09 | Menu bar extra | Phase 6 | Windows System Tray icon + context menu + blocked badge |
 | 10 | App bundle, icon, `atlas` CLI install | Phase 5–6 | Tauri NSIS/MSI installer + `HKCU\Environment` user `PATH` registration for `atlas.exe` |
@@ -22,7 +22,7 @@ Maps the original macOS [AtlasTerm](https://github.com/dogbewX/AtlasTerm) specif
 | 16 | Session registry (`sessions.db`) | Phase 4 | Identical SQLite WAL schema & v1–v5 migrations via `rusqlite` |
 | 17 | Sessions screen & Recent sidebar | Phase 4 | Secondary Tauri `Sessions` window + TanStack Table + slot pick mode |
 | 18 | Hook-reported agent state | Phase 5 | `atlas.exe` hook stdin mode (no `/bin/sh` wrapper required) |
-| 19 | Worktree bootstrap (`.atlasterm.yaml`) | Follow-up | Copy/junction/setup scripts on Windows |
+| 19 | Worktree bootstrap (`.atlasterm.yaml`) | Implemented (spec 06) | Copy/symlink-junction-hardlink links/setup/env on Windows, implemented by spec 06; see [worktree-bootstrap.md](worktree-bootstrap.md) |
 | 20 | Manifest quality harness | Phase 3 | Ported fixture runner in `cargo test -p atlasterm-core` |
 | 21–22 | Session grid & layout-first empty slots | Phase 2 & 4 | CSS Grid 2 / 2-stacked / 3 / 4 layouts + HTML5/pointer drag-and-drop |
 | 23 | Bundled agent integrations | Phase 5 | Direct `atlas.exe` hook invocation + `%USERPROFILE%` config targets |
