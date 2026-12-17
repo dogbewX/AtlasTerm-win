@@ -135,6 +135,86 @@ impl UiEventSink for NoopUiSink {
     fn emit_resume_pane_command(&self, _pane_id: &str, _command: &str) {}
 }
 
+/// Wakes the native UI thread. Production uses `atlasterm_win::d2d_window::WindowWaker`
+/// (`PostMessageW(hwnd, WM_ATLAS_WAKE, ..)`); tests inject a fake poster.
+pub trait WakePoster: Send + Sync {
+    /// Requests a wake; returns whether a message was posted (wakes coalesce).
+    fn post_wake(&self) -> bool;
+}
+
+#[cfg(windows)]
+impl WakePoster for atlasterm_win::d2d_window::WindowWaker {
+    fn post_wake(&self) -> bool {
+        self.wake()
+    }
+}
+
+/// UI event queued by [`NativeUiSink`] for the shell to drain on `WM_ATLAS_WAKE`.
+#[derive(Debug, Clone)]
+pub enum UiEvent {
+    SessionUpdated(Box<SessionStatePayload>),
+    RegistryChanged,
+    ResumePaneCommand { pane_id: String, command: String },
+}
+
+/// Production `UiEventSink` for the native shell: queues events in-process and wakes the main
+/// window through a [`WakePoster`]. Background services (`PaneHost` output, `CommandLogSink`,
+/// `AgentMonitorService`, `NotificationService`, `UpdateService`) share the same waker via
+/// [`NativeUiSink::wake`].
+pub struct NativeUiSink {
+    poster: Arc<dyn WakePoster>,
+    queue: Mutex<Vec<UiEvent>>,
+}
+
+impl NativeUiSink {
+    pub fn new(poster: Arc<dyn WakePoster>) -> Self {
+        Self {
+            poster,
+            queue: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Wakes the UI thread without queuing an event (output frames, monitor ticks, toasts).
+    pub fn wake(&self) -> bool {
+        self.poster.post_wake()
+    }
+
+    /// The shared poster, for services that wake the window directly.
+    pub fn poster(&self) -> Arc<dyn WakePoster> {
+        Arc::clone(&self.poster)
+    }
+
+    /// Takes all queued events in arrival order (called on the UI thread).
+    pub fn drain_events(&self) -> Vec<UiEvent> {
+        std::mem::take(&mut *self.queue.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn push(&self, event: UiEvent) {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(event);
+        self.poster.post_wake();
+    }
+}
+
+impl UiEventSink for NativeUiSink {
+    fn emit_session_updated(&self, payload: &SessionStatePayload) {
+        self.push(UiEvent::SessionUpdated(Box::new(payload.clone())));
+    }
+
+    fn emit_registry_changed(&self) {
+        self.push(UiEvent::RegistryChanged);
+    }
+
+    fn emit_resume_pane_command(&self, pane_id: &str, command: &str) {
+        self.push(UiEvent::ResumePaneCommand {
+            pane_id: pane_id.to_string(),
+            command: command.to_string(),
+        });
+    }
+}
+
 /// Monotonic wall-anchored clock: advances strictly by `Instant::elapsed()` from startup epoch.
 pub struct SystemClock {
     epoch_origin: Duration,
@@ -600,7 +680,11 @@ pub fn make_request_handler(router: Arc<ApiRouter>, ui: Arc<dyn UiEventSink>) ->
 /// Starts the local Named Pipe IPC server in `AppState`. Logs a warning and continues if
 /// binding fails (for example when another instance already owns the pipe).
 pub fn start_pipe_server(state: &AppState, app_handle: AppHandle) {
-    let ui: Arc<dyn UiEventSink> = Arc::new(TauriUiSink::new(app_handle));
+    start_pipe_server_with_sink(state, Arc::new(TauriUiSink::new(app_handle)));
+}
+
+/// Starts the Named Pipe IPC server with an explicit UI sink (e.g. [`NativeUiSink`]).
+pub fn start_pipe_server_with_sink(state: &AppState, ui: Arc<dyn UiEventSink>) {
     let host = Arc::new(ApiHost::from_app_state(state, Arc::clone(&ui)));
     let worktrees: Arc<dyn WorktreeRuntime> =
         Arc::new(ApiWorktreeRuntime::from_app_state(state, Arc::clone(&ui)));
@@ -1019,5 +1103,31 @@ mod tests {
         assert!(is_public_pane_id(pane), "expected public pane id, got {pane}");
         assert!(result["uuid"].as_str().is_some());
         assert_eq!(*h.sink.registry_changes.lock().unwrap(), 1);
+    }
+
+    struct CountingPoster(std::sync::atomic::AtomicUsize);
+
+    impl WakePoster for CountingPoster {
+        fn post_wake(&self) -> bool {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
+        }
+    }
+
+    #[test]
+    fn native_ui_sink_queues_events_and_wakes() {
+        let poster = Arc::new(CountingPoster(Default::default()));
+        let sink = NativeUiSink::new(Arc::clone(&poster) as Arc<dyn WakePoster>);
+        sink.emit_registry_changed();
+        sink.emit_resume_pane_command("p1", "claude --resume x");
+        assert!(sink.wake());
+        assert_eq!(poster.0.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let events = sink.drain_events();
+        assert!(matches!(events[0], UiEvent::RegistryChanged));
+        assert!(matches!(
+            &events[1],
+            UiEvent::ResumePaneCommand { pane_id, .. } if pane_id == "p1"
+        ));
+        assert!(sink.drain_events().is_empty());
     }
 }

@@ -3,12 +3,15 @@
 pub mod agent_monitor;
 pub mod api_host;
 pub mod integration_commands;
+pub mod keymap;
 pub mod notifications;
 pub mod pane_host;
 pub mod pty_protocol;
 pub mod registry_commands;
 pub mod session_manager;
 pub mod settings_commands;
+pub mod shell_layout;
+pub mod shell_model;
 pub mod tray;
 pub mod update_service;
 pub mod worktree_commands;
