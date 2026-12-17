@@ -123,6 +123,17 @@ export interface Workspace {
   collapsedInSidebar: boolean;
   pinned: boolean;
   loggingDisabled?: boolean;
+  worktreeBootstrap?: WorktreeBootstrapState | null;
+}
+
+/** Mirrors Rust `WorktreeBootstrapState` (persisted on managed worktree sections). */
+export interface WorktreeBootstrapState {
+  env: Record<string, string>;
+  setup: string | null;
+  copied: number;
+  linked: string[];
+  skipped: number;
+  configSource: string | null;
 }
 
 export interface Session {

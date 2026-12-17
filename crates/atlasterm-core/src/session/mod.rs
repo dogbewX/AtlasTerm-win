@@ -11,5 +11,6 @@ pub use sidebar::{build_sidebar_entries, SidebarEntry};
 pub use split_node::{Axis, Direction, GridCell, GridOrientation, SplitNode};
 pub use store::{SessionStore, SessionStoreError};
 pub use types::{
-    AgentRecord, Pane, PaneShellSpec, Section, Session, Tab, Workspace, CURRENT_SESSION_VERSION,
+    AgentRecord, Pane, PaneShellSpec, Section, Session, Tab, Workspace, WorktreeBootstrapState,
+    CURRENT_SESSION_VERSION,
 };
