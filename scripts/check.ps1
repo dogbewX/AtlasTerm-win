@@ -92,6 +92,10 @@ if ($Quick) {
             Pop-Location
         }
     }
+
+    Invoke-Step 'AtlasSuite sync script tests (test-sync-suite.ps1)' {
+        pwsh -NoProfile -File (Join-Path $PSScriptRoot 'test-sync-suite.ps1')
+    }
 }
 
 Write-Host 'AtlasTerm-win check: ok'
