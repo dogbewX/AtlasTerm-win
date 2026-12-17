@@ -2,7 +2,8 @@
 //!
 //! Implements ConPTY hosting, Win32 process-tree/PEB snapshots, foreground
 //! descendant process stop, Named Pipe IPC, Windows path conventions, user
-//! `PATH` registration, the native Win32 clipboard, plus the native Win32 +
+//! `PATH` registration, the native Win32 clipboard, the `HMENU` menu bar and
+//! context menus (`menus`), the `Shell_NotifyIconW` tray icon (`tray`), plus the native Win32 +
 //! Direct2D/DirectWrite window host and painters (`d2d_window`, `d2d_painter`,
 //! `terminal_painter`).
 
@@ -15,6 +16,7 @@ pub mod d2d_window;
 pub mod git_probe;
 pub mod git_runner;
 pub mod http_fetch;
+pub mod menus;
 pub mod path_install;
 pub mod pipe_client;
 pub mod pipe_server;
@@ -26,6 +28,7 @@ pub mod sound;
 #[cfg(windows)]
 pub mod terminal_painter;
 pub mod toast;
+pub mod tray;
 pub mod worktree_fs;
 
 use std::path::PathBuf;
