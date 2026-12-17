@@ -22,6 +22,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, UserAttentionType};
 
 use crate::session_manager::SessionManager;
+use crate::tray::show_main_window;
 
 /// Polling cadence of the notification loop.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -325,15 +326,6 @@ pub fn main_window_active(app: &AppHandle) -> bool {
             && w.is_visible().unwrap_or(false)
             && !w.is_minimized().unwrap_or(true)
     })
-}
-
-/// Unminimizes, shows and focuses the main window.
-pub fn show_main_window(app: &AppHandle) {
-    if let Some(main) = app.get_webview_window("main") {
-        let _ = main.unminimize();
-        let _ = main.show();
-        let _ = main.set_focus();
-    }
 }
 
 /// Shows the main window, focuses `pane_id` (selecting its tab and section) and emits

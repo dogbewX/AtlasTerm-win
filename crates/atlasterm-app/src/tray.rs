@@ -10,10 +10,19 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, Wry};
 
-use crate::notifications::{focus_pane_from_shell, show_main_window};
+use crate::notifications::focus_pane_from_shell;
 use crate::AppState;
 
 pub const TRAY_ID: &str = "main";
+
+/// Unminimizes, shows and focuses the main window.
+pub fn show_main_window(app: &AppHandle) {
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.unminimize();
+        let _ = main.show();
+        let _ = main.set_focus();
+    }
+}
 
 /// Payload of the `"tray-action"` Tauri event.
 #[derive(Debug, Clone, Serialize)]
@@ -47,7 +56,7 @@ pub fn build_menu(app: &AppHandle, entries: &[TrayEntry]) -> tauri::Result<Menu<
 pub fn create_tray(app: &AppHandle) -> tauri::Result<()> {
     let session = app.state::<AppState>().sessions.snapshot().session;
     let menu = build_menu(app, &build_tray_menu(&session))?;
-    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
+    let mut builder = TrayIconBuilder::with_id("main")
         .tooltip(tooltip(&summarize(&session)))
         .menu(&menu)
         .show_menu_on_left_click(false)
