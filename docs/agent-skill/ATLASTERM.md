@@ -124,6 +124,31 @@ atlas sessions prune --older-than 30d
 atlas sessions resume <id-prefix> --split
 ```
 
+### Worktrees
+
+Give each agent its own git worktree and section. `--repo` defaults to the current directory; relative paths resolve against it. Bootstrap from `.atlasterm.yaml` (or `.aifactory/project.yaml`) runs by default when a `worktree:` config exists; see [worktree-bootstrap.md](../worktree-bootstrap.md).
+
+```powershell
+# List worktrees of the current repo (PATH, BRANCH, HEAD, SECTION)
+atlas worktree list
+atlas worktree list --repo C:\src\app
+
+# Create a worktree + section on a new branch and launch an agent in it
+atlas worktree create agent/claude-20261216-0918 --base main --agent claude
+
+# Create without bootstrap, at an explicit location
+atlas worktree create fix/login --no-bootstrap --location "D:\wt\fix-login"
+
+# Open an existing worktree as a section (focuses it if already open)
+atlas worktree open ..\app-fix-login --label "Login fix"
+
+# Remove a worktree (refused when dirty or main; branch is always kept)
+atlas worktree remove ..\app-fix-login
+atlas worktree remove ..\app-fix-login --force   # discards uncommitted changes
+```
+
+A dirty worktree returns `conflict` (`worktree has N uncommitted changes; pass force`). Worktree commands need AtlasTerm running.
+
 ### Notifications
 
 ```powershell
@@ -175,7 +200,7 @@ When AtlasTerm is not running (the Named Pipe does not exist), `atlas` automatic
 - **Requires AtlasTerm running (exit `3`, `AtlasTerm is not running`):**
   - `atlas sessions resume <id>`
   - `atlas commands saved|save|delete|run`
-  - All live `pane`, `tab`, `section`, `workspace`, `agent`, `snapshot`, `ps`, `stop`, `notify`, `server`, and `events` commands.
+  - All live `pane`, `tab`, `section`, `workspace`, `agent`, `snapshot`, `ps`, `stop`, `notify`, `server`, `events`, and `worktree` commands.
 
 ## 6. Windows Shell Quoting Notes
 
