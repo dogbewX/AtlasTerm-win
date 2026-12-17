@@ -4,6 +4,7 @@ base_branch: main
 checks:
   - pwsh -NoProfile -File scripts/check.ps1
 quick_check: pwsh -NoProfile -File scripts/check.ps1 -Quick
+release: pwsh -NoProfile -File scripts/release.ps1
 max_jobs: 3
 fixme_default: true
 github:

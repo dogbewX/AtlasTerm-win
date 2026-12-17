@@ -9,9 +9,11 @@ ui/dist/
 ui/.vite/
 *.tsbuildinfo
 
-# Tauri build artifacts
+# Tauri & release build artifacts
 crates/atlasterm-app/gen/
 crates/atlasterm-app/target/
+dist/
+build.noindex/
 
 # Local runtime & database files
 *.db
