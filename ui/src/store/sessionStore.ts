@@ -7,15 +7,20 @@ import {
   type ShellProfile,
 } from "../terminal/PtyClient";
 import { terminalManager, type ThemeMode } from "../terminal/TerminalManager";
+import type { IntegrationStatus } from "./integrationTypes";
 import { sessionClient } from "./SessionClient";
+import { useSettingsStore } from "./settingsStore";
 import {
   collectPanes,
   findPaneInNode,
   type AgentManifest,
   type Axis,
+  type CreateWorktreeRequest,
+  type CreateWorktreeResponse,
   type Direction,
   type GridOrientation,
   type PickSlotTarget,
+  type RemoveWorktreeResponse,
   type SavedCommandScope,
   type Session,
   type SessionRecord,
@@ -41,6 +46,16 @@ export interface PaneContextMenuState {
   paneId: string;
   x: number;
   y: number;
+}
+
+export interface SectionContextMenuState {
+  sectionId: string;
+  x: number;
+  y: number;
+}
+
+export interface NewWorktreeModalState {
+  repoSectionId?: string;
 }
 
 export interface PaneStatusLineState {
@@ -88,7 +103,11 @@ interface SessionStore {
   newAgentModalOpen: boolean;
   renamingTabId: string | null;
   multilinePaste: MultilinePastePrompt | null;
+  integrationOffer: IntegrationStatus[] | null;
   contextMenu: PaneContextMenuState | null;
+  sectionContextMenu: SectionContextMenuState | null;
+  newWorktreeModal: NewWorktreeModalState | null;
+  removeWorktreeSectionId: string | null;
   paneStatusLines: Record<string, PaneStatusLineState>;
   pendingAutoCommands: Record<string, PendingAutoCommand>;
   inspectorTab: InspectorTab;
@@ -99,7 +118,6 @@ interface SessionStore {
   initialize(): Promise<void>;
   applyPayload(payload: SessionStatePayload): void;
   setTheme(mode: ThemeMode): void;
-  toggleTheme(): void;
   markPaneOutput(paneId: string): void;
   clearUnreadForVisiblePanes(): void;
 
@@ -115,7 +133,21 @@ interface SessionStore {
   setNewAgentModalOpen(open: boolean): void;
   setRenamingTabId(tabId: string | null): void;
   setMultilinePaste(prompt: MultilinePastePrompt | null): void;
+  setIntegrationOffer(offer: IntegrationStatus[] | null): void;
   setContextMenu(menu: PaneContextMenuState | null): void;
+  setSectionContextMenu(menu: SectionContextMenuState | null): void;
+
+  // Spec 06: managed git worktrees
+  openNewWorktreeModal(repoSectionId?: string): void;
+  closeNewWorktreeModal(): void;
+  openRemoveWorktreeModal(sectionId: string): void;
+  closeRemoveWorktreeModal(): void;
+  createWorktree(request: CreateWorktreeRequest): Promise<CreateWorktreeResponse>;
+  removeWorktree(opts: {
+    sectionId?: string;
+    path?: string;
+    force: boolean;
+  }): Promise<RemoveWorktreeResponse>;
 
   // Phase 3: Agent launch, jump, and Stop Process
   launchAgent(opts: {
@@ -279,7 +311,11 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   newAgentModalOpen: false,
   renamingTabId: null,
   multilinePaste: null,
+  integrationOffer: null,
   contextMenu: null,
+  sectionContextMenu: null,
+  newWorktreeModal: null,
+  removeWorktreeSectionId: null,
   paneStatusLines: {},
   pendingAutoCommands: {},
   inspectorTab: readStoredInspectorTab(),
@@ -299,6 +335,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       },
       onMultilinePaste: (paneId, text) => {
         set({ multilinePaste: { paneId, text } });
+      },
+      onClipboardWriteRequest: (paneId, text) => {
+        useSettingsStore.getState().requestClipboardWrite(paneId, text);
       },
     });
 
@@ -377,16 +416,11 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     });
   },
 
+  // Chrome theme only; settingsStore.applyConfig owns the terminal palette.
   setTheme(mode) {
     document.documentElement.dataset.theme = mode;
-    terminalManager.setThemeMode(mode);
     void sessionClient.setWindowTheme(mode).catch(() => {});
     set({ theme: mode });
-  },
-
-  toggleTheme() {
-    const next: ThemeMode = get().theme === "dark" ? "light" : "dark";
-    get().setTheme(next);
   },
 
   markPaneOutput(paneId) {
@@ -459,6 +493,15 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     }
 
     get().applyPayload(payload);
+    // Name new sessions as they are created: open the TabBar inline editor on the new tab.
+    if (
+      target.kind === "tab" &&
+      payload.createdId &&
+      useSettingsStore.getState().config.name_new_sessions
+    ) {
+      get().setRenamingTabId(payload.createdId);
+      return;
+    }
     const focusedPaneId =
       target.kind === "tab" ? payload.secondaryId : payload.createdId;
     if (focusedPaneId) {
@@ -478,12 +521,63 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     set({ renamingTabId: tabId });
   },
 
+  setIntegrationOffer(offer) {
+    set({ integrationOffer: offer && offer.length > 0 ? offer : null, contextMenu: null });
+  },
+
   setMultilinePaste(prompt) {
     set({ multilinePaste: prompt });
   },
 
   setContextMenu(menu) {
     set({ contextMenu: menu });
+  },
+
+  setSectionContextMenu(menu) {
+    set({ sectionContextMenu: menu, contextMenu: null });
+  },
+
+  // ---------------------------------------------------------------------------
+  // Spec 06: Managed git worktrees
+  // ---------------------------------------------------------------------------
+
+  openNewWorktreeModal(repoSectionId) {
+    set({
+      newWorktreeModal: repoSectionId ? { repoSectionId } : {},
+      sectionContextMenu: null,
+      contextMenu: null,
+    });
+  },
+
+  closeNewWorktreeModal() {
+    set({ newWorktreeModal: null });
+  },
+
+  openRemoveWorktreeModal(sectionId) {
+    set({ removeWorktreeSectionId: sectionId, sectionContextMenu: null, contextMenu: null });
+  },
+
+  closeRemoveWorktreeModal() {
+    set({ removeWorktreeSectionId: null });
+  },
+
+  async createWorktree(request) {
+    // Errors propagate so the modal can show them inline and stay open.
+    const res = await sessionClient.worktreeCreate(request);
+    set({ newWorktreeModal: null });
+    get().applyPayload(res.payload);
+    if (res.paneId) {
+      requestAnimationFrame(() => terminalManager.focus(res.paneId));
+    }
+    return res;
+  },
+
+  async removeWorktree({ sectionId, path, force }) {
+    // A `dirty:` error propagates so the modal shows it and stays open.
+    const res = await sessionClient.worktreeRemove({ sectionId, path, force });
+    set({ removeWorktreeSectionId: null });
+    get().applyPayload(res.payload);
+    return res;
   },
 
   // ---------------------------------------------------------------------------

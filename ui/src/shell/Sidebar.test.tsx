@@ -13,8 +13,13 @@ vi.mock("../terminal/TerminalManager", () => ({
   },
 }));
 
+vi.mock("../terminal/PtyClient", () => ({
+  tauriPtyTransport: new Proxy({}, { get: () => () => Promise.resolve() }),
+}));
+
 import { useSessionStore } from "../store/sessionStore";
 import type { Pane, Session, Tab, Workspace } from "../store/sessionTypes";
+import { RENAME_SECTION_EVENT, SectionContextMenu } from "./SectionContextMenu";
 import { Sidebar } from "./Sidebar";
 
 // Older jsdom builds lack PointerEvent; fall back to MouseEvent so button/clientX survive.
@@ -142,9 +147,15 @@ beforeEach(() => {
     sidebar: [{ kind: "section", sectionId: "ws1" }],
     unreadPaneIds: {},
     recentSessions: [],
+    sectionContextMenu: null,
     ...actions,
   });
-  render(<Sidebar />);
+  render(
+    <>
+      <Sidebar />
+      <SectionContextMenu />
+    </>,
+  );
 });
 
 afterEach(() => {
@@ -241,6 +252,13 @@ describe("Sidebar hold-to-rename", () => {
   it("context menu Rename… opens the input", () => {
     fireEvent.contextMenu(sectionRow());
     fireEvent.click(screen.getByRole("button", { name: "Rename…" }));
+    expect(renameInput("Rename section").value).toBe("Alpha");
+  });
+
+  it("RENAME_SECTION_EVENT opens the input", () => {
+    act(() => {
+      window.dispatchEvent(new CustomEvent(RENAME_SECTION_EVENT, { detail: "ws1" }));
+    });
     expect(renameInput("Rename section").value).toBe("Alpha");
   });
 

@@ -1,5 +1,7 @@
 //! Core session, section/workspace, tab, pane, and layout data types.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::agents::AgentState;
@@ -185,6 +187,28 @@ pub struct Workspace {
     pub next_tab_number: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_pane_number: Option<u32>,
+    /// Bootstrap metadata recorded when AtlasTerm created this section as a managed
+    /// git worktree. Its `env` is applied to every pane spawned in the section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_bootstrap: Option<WorktreeBootstrapState>,
+}
+
+/// Persisted result of a worktree bootstrap (`.atlasterm.yaml` / `.aifactory/project.yaml`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeBootstrapState {
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub setup: Option<String>,
+    #[serde(default)]
+    pub copied: u32,
+    #[serde(default)]
+    pub linked: Vec<String>,
+    #[serde(default)]
+    pub skipped: u32,
+    #[serde(default)]
+    pub config_source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

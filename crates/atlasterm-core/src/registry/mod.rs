@@ -288,6 +288,7 @@ mod tests {
                 number: None,
                 next_tab_number: None,
                 next_pane_number: None,
+                worktree_bootstrap: None,
             }],
             focused_workspace_id: Some("ws-1".into()),
             sidebar_visible: true,

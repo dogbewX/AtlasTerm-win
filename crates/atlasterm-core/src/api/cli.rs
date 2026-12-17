@@ -23,6 +23,14 @@ Usage: atlas <area> <verb> [positionals...] [--flag value...] [--json]
        atlas commands delete <id>
        atlas commands run <name-or-id> [--pane <id>] [--enter]
        atlas ping
+       atlas worktree list [--repo <path>]
+       atlas worktree create <branch> [--repo <path>] [--base <b>] [--location <p>]
+                             [--bootstrap|--no-bootstrap] [--agent <kind>]
+       atlas worktree open <path> [--label <l>]
+       atlas worktree remove <path> [--force]
+       atlas integration status [--json]
+       atlas integration install <kind>|--detected [--yes] [--json]
+       atlas integration uninstall <kind> [--restore-backup] [--json]
 
 Areas:
   server        ping, version, schema
@@ -41,6 +49,8 @@ Areas:
   sessions      list [--agent <k>] [--workspace <path>] [--since 7d|24h|30m|YYYY-MM-DD] [--open]
                 [--resumable] [--search <text>] [--limit <n>], show <id>, resume <id> [--split],
                 rename <id> <title>, forget <id>, prune --older-than <7d|24h|30m|YYYY-MM-DD>
+  worktree      list, create <branch>, open <path>, remove <path> [--force]
+                (--repo defaults to the current directory; the branch is never deleted)
 
 Options:
   --json        Output raw JSON result
@@ -160,6 +170,8 @@ const BOOLEAN_FLAGS: &[&str] = &[
     "output",
     "enter",
     "wait",
+    "bootstrap",
+    "no-bootstrap",
 ];
 
 const PANE_SCOPED_VERBS: &[&str] = &[
@@ -259,6 +271,7 @@ impl CliParser {
             "help" => Err(UsageError::help()),
             "commands" => parse_commands(&p, rest),
             "sessions" => parse_sessions(&p, rest, now),
+            "worktree" => parse_worktree(&p, rest),
             "snapshot" => finish(&p, env, "session", "snapshot", rest),
             "ps" => finish(&p, env, "pane", "processes", rest),
             "stop" => finish(&p, env, "pane", "signal", rest),
@@ -702,6 +715,117 @@ fn parse_sessions(p: &Parsed, pos: Vec<String>, now: f64) -> Result<CliCommand, 
     Ok(cmd(method, params, p.json))
 }
 
+/// Absolute form of `path` against the process cwd, with `.` components dropped.
+fn resolve_cwd_path(path: &str) -> String {
+    let abs = absolute_path(path);
+    let cleaned: std::path::PathBuf = std::path::Path::new(&abs)
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect();
+    let out = cleaned.to_string_lossy().into_owned();
+    if out.is_empty() {
+        abs
+    } else {
+        out
+    }
+}
+
+fn parse_worktree(p: &Parsed, pos: Vec<String>) -> Result<CliCommand, UsageError> {
+    let Some(verb) = pos.first().cloned() else {
+        return usage(format!("Missing verb for area 'worktree'\n\n{HELP_TEXT}"));
+    };
+    let pos = &pos[1..];
+    let allowed: &[&str] = match verb.as_str() {
+        "list" => &["repo"],
+        "create" => &[
+            "repo",
+            "base",
+            "location",
+            "bootstrap",
+            "no-bootstrap",
+            "agent",
+        ],
+        "open" => &["label"],
+        "remove" => &["force"],
+        other => {
+            return usage(format!(
+                "Unknown verb '{other}' for area 'worktree'\n\n{HELP_TEXT}"
+            ))
+        }
+    };
+    for name in p.flags.keys().chain(p.bools.iter()) {
+        if !allowed.contains(&name.as_str()) {
+            return usage(format!("Unknown option '--{name}' for 'worktree {verb}'"));
+        }
+    }
+    let mut params = Map::new();
+    let repo = |params: &mut Map<String, Value>| {
+        let r = last(p, "repo").map_or(".", String::as_str);
+        set(params, "repo", &resolve_cwd_path(r));
+    };
+    let method = match verb.as_str() {
+        "list" => {
+            if !pos.is_empty() {
+                return usage(format!(
+                    "Unexpected argument '{}' for 'worktree list'",
+                    pos[0]
+                ));
+            }
+            repo(&mut params);
+            "worktree.list"
+        }
+        "create" => {
+            let Some(branch) = pos.first() else {
+                return usage("Missing branch for 'worktree create'");
+            };
+            if pos.len() > 1 {
+                return usage(format!(
+                    "Unexpected argument '{}' for 'worktree create'",
+                    pos[1]
+                ));
+            }
+            if p.bools.contains("bootstrap") && p.bools.contains("no-bootstrap") {
+                return usage("Use either --bootstrap or --no-bootstrap, not both");
+            }
+            set(&mut params, "branch", branch);
+            repo(&mut params);
+            if let Some(b) = last(p, "base") {
+                set(&mut params, "base", b);
+            }
+            if let Some(l) = last(p, "location") {
+                set(&mut params, "location", &resolve_cwd_path(l));
+            }
+            if p.bools.contains("bootstrap") {
+                params.insert("bootstrap".into(), json!(true));
+            } else if p.bools.contains("no-bootstrap") {
+                params.insert("bootstrap".into(), json!(false));
+            }
+            if let Some(a) = last(p, "agent") {
+                set(&mut params, "agent", a);
+            }
+            "worktree.create"
+        }
+        _ => {
+            if pos.is_empty() {
+                return usage(format!("Missing path for 'worktree {verb}'"));
+            }
+            set(&mut params, "path", &resolve_cwd_path(&pos.join(" ")));
+            if verb == "open" {
+                if let Some(l) = last(p, "label") {
+                    set(&mut params, "label", l);
+                }
+                "worktree.open"
+            } else {
+                if p.bools.contains("force") {
+                    params.insert("force".into(), json!(true));
+                }
+                "worktree.remove"
+            }
+        }
+    };
+    Ok(cmd(method, params, p.json))
+}
+
 fn finish<E: EnvSource + ?Sized>(
     p: &Parsed,
     env: &E,
@@ -1093,6 +1217,48 @@ mod tests {
     fn p(args: &[&str], pane: Option<&str>) -> Result<CliCommand, UsageError> {
         let env: Vec<(&str, &str)> = pane.map(|v| ("ATLASTERM_PANE", v)).into_iter().collect();
         CliParser::parse(args, &env)
+    }
+
+    #[test]
+    fn worktree_commands_resolve_paths_against_cwd() {
+        let cwd = std::env::current_dir().unwrap();
+        let c = p(&["worktree", "list"], None).unwrap();
+        assert_eq!(c.method, "worktree.list");
+        assert_eq!(c.params["repo"], json!(cwd.to_string_lossy()));
+
+        let c = p(&["worktree", "remove", ".\\wt", "--force"], None).unwrap();
+        assert_eq!(c.method, "worktree.remove");
+        assert_eq!(c.params["path"], json!(cwd.join("wt").to_string_lossy()));
+        assert_eq!(c.params["force"], json!(true));
+
+        let c = p(
+            &[
+                "worktree",
+                "create",
+                "feat/x",
+                "--base",
+                "main",
+                "--agent",
+                "claude",
+                "--no-bootstrap",
+                "--json",
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(c.method, "worktree.create");
+        assert!(c.json);
+        assert_eq!(c.params["branch"], json!("feat/x"));
+        assert_eq!(c.params["base"], json!("main"));
+        assert_eq!(c.params["agent"], json!("claude"));
+        assert_eq!(c.params["bootstrap"], json!(false));
+
+        let c = p(&["worktree", "open", "C:\\a b", "--label", "X"], None).unwrap();
+        assert_eq!(c.params, json!({"path": "C:\\a b", "label": "X"}));
+
+        assert!(p(&["worktree", "create"], None).is_err());
+        assert!(p(&["worktree", "remove"], None).is_err());
+        assert!(p(&["worktree", "open"], None).is_err());
     }
 
     #[test]

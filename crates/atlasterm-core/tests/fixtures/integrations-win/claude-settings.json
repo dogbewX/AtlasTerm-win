@@ -1,0 +1,9 @@
+{
+  "model": "opus",
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [ { "type": "command", "command": "echo mine", "timeout": 5 } ] }
+    ],
+    "Stop": [ { "hooks": [ { "type": "command", "command": "echo stop" } ] } ]
+  }
+}

@@ -6,11 +6,18 @@
 
 pub mod conpty;
 pub mod git_probe;
+pub mod git_runner;
+pub mod http_fetch;
+pub mod path_install;
 pub mod pipe_client;
 pub mod pipe_server;
 pub mod process_stop;
 pub mod process_tree;
+pub mod shell_ui;
 pub mod shells;
+pub mod sound;
+pub mod toast;
+pub mod worktree_fs;
 
 use std::path::PathBuf;
 
@@ -38,6 +45,16 @@ pub fn default_cwd() -> PathBuf {
         }
     }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Returns the default base folder for managed worktrees:
+/// `%USERPROFILE%\.atlasterm\worktrees` (falling back to [`default_cwd`]).
+pub fn default_worktrees_dir() -> PathBuf {
+    let base = match std::env::var("USERPROFILE") {
+        Ok(home) if !home.trim().is_empty() => PathBuf::from(home.trim()),
+        _ => default_cwd(),
+    };
+    base.join(".atlasterm").join("worktrees")
 }
 
 /// Returns the default Windows Named Pipe path for local IPC, honouring
@@ -99,5 +116,11 @@ mod tests {
     fn pipe_path_starts_with_named_pipe_prefix() {
         let pipe = default_pipe_path();
         assert!(pipe.starts_with(r"\\.\pipe\atlasterm-") || std::env::var("ATLASTERM_SOCKET").is_ok());
+    }
+
+    #[test]
+    fn worktrees_dir_is_under_dot_atlasterm() {
+        let dir = default_worktrees_dir();
+        assert!(dir.ends_with(r".atlasterm\worktrees"));
     }
 }

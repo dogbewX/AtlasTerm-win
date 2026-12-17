@@ -7,11 +7,16 @@
 pub mod agents;
 pub mod api;
 pub mod command_log;
+pub mod config;
+pub mod eula;
 pub mod git;
+pub mod integrations;
+pub mod notify;
 pub mod registry;
 pub mod session;
 pub mod terminal;
 pub mod theme;
+pub mod update;
 
 pub const APP_NAME: &str = "AtlasTerm";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

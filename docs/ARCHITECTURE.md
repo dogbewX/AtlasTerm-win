@@ -82,7 +82,7 @@ AtlasTerm-win/
 │   │       ├── registry/          # SQLite WAL DB, Migrations v1..v5, Sessions, Commands, SavedCommands
 │   │       ├── api/               # WireCodec, LineFramer, APIRouter, APIEventHub, CLIParser, Formatter
 │   │       ├── integrations/      # Hook targets (Windows), CLI locator, PATH installer, ShellIntegration
-│   │       ├── git/               # Worktree & branch probe (Windows path-safe)
+│   │       ├── git/               # Branch probe, GitWorktrees (list/create/remove/status), MiniYAML, WorktreeBootstrap
 │   │       ├── theme/             # Atlas Dark / Atlas Light + StatusPalette
 │   │       └── update/            # versions.json parser & policy (Windows msi/exe field)
 │   ├── atlasterm-win/             # Windows OS implementations of core traits
@@ -92,6 +92,8 @@ AtlasTerm-win/
 │   │       ├── process_stop.rs    # Interrupt (\x03), Terminate & Force Kill via Job/tree walk
 │   │       ├── pipe_server.rs     # Async Named Pipe server (\\.\pipe\atlasterm-<user>)
 │   │       ├── pipe_client.rs     # Blocking Named Pipe client for atlas.exe
+│   │       ├── git_runner.rs      # WindowsGitRunner: git.exe via CREATE_NO_WINDOW, GIT_TERMINAL_PROMPT=0
+│   │       ├── worktree_fs.rs     # WindowsBootstrapFs: copy, symlink -> junction -> hardlink, safe unlink
 │   │       ├── paths.rs           # %LOCALAPPDATA%\AtlasTerm, %USERPROFILE%, PATHEXT
 │   │       └── path_install.rs    # HKCU\Environment PATH management + WM_SETTINGCHANGE
 │   ├── atlas-cli/                 # Builds `atlas.exe`
@@ -157,13 +159,32 @@ AtlasTerm-win/
 - **Data directory:** `%LOCALAPPDATA%\AtlasTerm\`
   - `session.json` + `session-snapshots/` + `session-backups/`
   - `sessions.db` (SQLite WAL, exact 5-migration schema parity: `agent_sessions`, `shell_commands`, `saved_commands`)
-  - `config.json` (replaces macOS `UserDefaults` + bookmarks)
+  - `config.json` (replaces macOS `UserDefaults` + bookmarks) + `config-backups/` (newest 3 corrupt copies)
   - `shell-integration/` (generated shims)
   - `bin\atlas.exe` (added to User `PATH` via `HKCU\Environment`)
+- **`config.json` preferences** (`atlasterm-core::config`, snake_case keys on disk, over Tauri IPC and in the TS mirror; unknown keys are kept on save):
+  - `eula_accepted_version`, `default_folder`, `default_shell_id`
+  - `appearance` (`system`/`light`/`dark`), `terminal_theme` (`match` or a theme id), `font_family`, `font_size` (9–28)
+  - `group_sessions_by_folder`, `name_new_sessions`, `shell_integration`, `log_command_output`, `command_output_limit_kb` (8/32/128), `session_history_days` (0/30/90/365)
+  - `mouse` { `report_mouse_to_apps`, `copy_on_select`, `middle_click_paste`, `right_click`, `allow_app_clipboard_write`, `warn_on_multiline_paste` }
+  - `update_automatically_check`, `update_skipped_version`, `update_last_check_unix`
+  - `offered_integrations` (shared with the agent hook offer, `integrations::offer`), `agent_launch_overrides`
+  - Ownership rule: `ConfigStore` re-reads the file from disk before every write (temp file + rename), so a key written by another writer between calls — for example `offered_integrations` from the integration offer — is never lost. Settings patches reject the Rust-owned keys `eula_accepted_version`, `offered_integrations`, `update_last_check_unix` and `agent_launch_overrides`; only their dedicated functions write them.
+- **EULA gate:** the Atlas Suite End User License Agreement (`crates/atlasterm-core/assets/eula/atlas-suite-eula.md`, `EULA_VERSION = 1`) is shown on first launch before any shell spawns; until it is accepted `pane_spawn` fails with `license agreement not accepted`. Accepting stores `eula_accepted_version`; quitting exits without saving the session. Automated launches pass `--accept-eula` or set `ATLASTERM_ACCEPT_EULA=1`, which count as accepted for that process only and are never written to `config.json`. Tests never launch the GUI; they cover the gate through `atlasterm-core::eula` unit tests.
+- **Update notice:** the app reads `https://raw.githubusercontent.com/dogbewX/AtlasSuite/main/versions.json` (at most 64 KB; 5 s after launch, then every 24 h, 1 h backoff after a failure, 404 = up to date) and uses `apps.atlasterm.windows` (`version`, `released`, `installer`, optional `zip`), falling back to flat `exe`/`msi`/`win_zip`; the mac `dmg` is never used. Download URLs must be `https://github.com/dogbewX/AtlasSuite/...`. A launch or manual check shows a dialog, a scheduled one the 28 pt banner. The app only opens the allow-listed URL in the browser and never downloads or installs updates itself. Releases are published with `scripts/sync-suite.ps1` ([RELEASING.md](RELEASING.md)).
 - **Local IPC:** Windows Named Pipe `\\.\pipe\atlasterm-<username>` (configurable via `ATLASTERM_SOCKET`), carrying newline-delimited JSON-RPC + `events.subscribe` streaming.
 - **Agent Hooks on Windows:**
   - Resolve `%USERPROFILE%` (and env overrides `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`).
-  - Invoke `"<path-to-atlas.exe>" pane report-agent-session --agent <kind> --stdin-json` directly (`atlas.exe` silently exits `0` when `ATLASTERM_PANE` is unset).
+  - Targets (`atlasterm-core::integrations`): `claude` (`settings.json`, `hooks.SessionStart`), `codex` (`hooks.json`, `hooks.SessionStart`), `antigravity` (`.gemini\config\hooks.json`, `atlasterm.PreInvocation`), `copilot` (`hooks\atlasterm.json`, `hooks.sessionStart`).
+  - Every hook runs the installed copy `%LOCALAPPDATA%\AtlasTerm\bin\atlas.exe` directly, with no `/bin/sh` syntax. The `cmd.exe`/Git Bash form (used for `command` and Copilot's `bash` key):
+    `"<atlas_path>" pane report-agent-session --agent <kind> --stdin-json --hook-marker atlasterm-integration:<kind>:v1`
+  - Copilot's `powershell` key needs the call operator:
+    `& "<atlas_path>" pane report-agent-session --agent <kind> --stdin-json --hook-marker atlasterm-integration:<kind>:v1`
+  - `--hook-marker` identifies our entry for refresh and uninstall; `atlas.exe` ignores it. In hook mode `atlas.exe` exits `0` silently when `ATLASTERM_PANE` is unset and on any error, and reads at most 64 KB of stdin for 2 s.
+  - Before the first edit of an existing agent config, the installer copies it once to `<file>.atlasterm-bak`; invalid JSON is left unchanged. `uninstall --restore-backup` copies the backup back.
+  - First-launch offer: kinds already offered are kept in the `offered_integrations` array of `%LOCALAPPDATA%\AtlasTerm\config.json` (other keys are preserved). The main window's `Resume agent sessions later` modal lists detected agents without a hook, and can also add `atlas` to the user `PATH`.
+  - On startup the app refreshes an outdated installed `atlas.exe` and rewrites stale hook commands in the background.
+  - CLI (works with the GUI closed): `atlas integration status [--json]`, `atlas integration install <kind>|--detected [--yes] [--json]`, `atlas integration uninstall <kind> [--restore-backup] [--json]`.
 
 ### 4.5 Windows Keyboard Shortcut Map
 Because Windows terminals consume `Ctrl+C`, `Ctrl+W`, `Ctrl+R`, `Ctrl+D`, etc., app chords use `Ctrl+Shift` / `Alt` / `Ctrl+Alt`:
@@ -188,6 +209,13 @@ Because Windows terminals consume `Ctrl+C`, `Ctrl+W`, `Ctrl+R`, `Ctrl+D`, etc., 
 | Settings | `⌘,` | `Ctrl+,` |
 | Copy / Paste / Paste selection | `⌘C` / `⌘V` / `⇧⌘V` | `Ctrl+Shift+C` / `Ctrl+Shift+V` / `Alt+Shift+V` |
 | Interrupt running process | `⌘.` | `Ctrl+Shift+.` |
+
+### 4.6 Notifications & System Tray
+- **Pure policy.** `atlasterm-core::notify` decides everything headlessly: `NotificationPolicy` (Blocked/Done transitions, seeding, delay up to 10 s, flip-back and focused-pane suppression, 10 s per-pane coalescing), `route` (style → in-app / system channels), `effective_sound` (prefs, per-agent mutes, env switch), the tray menu/tooltip model, the `[● N] AtlasTerm — <label>` window title and the toast XML.
+- **Service loop.** `crates/atlasterm-app/src/notifications.rs` runs one 250 ms `NotificationService` loop. Each tick reads `SessionManager::snapshot()` (so detector ticks, `pane.report_agent` RPCs and UI focus changes all flow through one path), feeds the policy, flashes the taskbar for Blocked while the window is inactive, and re-applies the tray menu, tooltip and `main` window title only when they change. `notification.show` / `atlas notify` call the same service's `show`, skipping transition rules but honouring routing and sound gating.
+- **Events.** In-app toasts arrive as `notification-toast` (`ToastPayload`, rendered by `ToastStack`). Tray menu actions that need the UI arrive as `tray-action` (`newAgent`, `openSettings`).
+- **Windows integration.** Native toasts use WinRT on a dedicated MTA thread under AUMID `com.atlasterm.windows` (set with `SetCurrentProcessExplicitAppUserModelID`; dev runs without a registered AUMID fall back to a taskbar flash). Audio cues use `PlaySoundW` system aliases (`SystemExclamation` for blocked, `SystemAsterisk` for done); native toasts are silent so only one cue plays. Set `ATLASTERM_DISABLE_SOUND=1` to silence all cues.
+- **Tray.** `src/tray.rs` owns the always-present tray icon. Left click jumps to the next blocked agent when the window is shown, otherwise restores it. With `keep_running_in_tray`, closing the main window hides it and panes keep running.
 
 ---
 

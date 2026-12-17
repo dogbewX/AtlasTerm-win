@@ -4,8 +4,13 @@ import type {
   AgentExplanation,
   AgentManifest,
   Axis,
+  BootstrapPreview,
+  CreateWorktreeRequest,
+  CreateWorktreeResponse,
   Direction,
+  GitStatus,
   GridOrientation,
+  OpenWorktreeResponse,
   PaneCommandsPayload,
   PickSlotTarget,
   ResumeSessionResponse,
@@ -18,11 +23,18 @@ import type {
   SessionStatePayload,
   SessionsWindowParams,
   RankedCommand,
+  RemoveWorktreeResponse,
   ShellCommandWithSession,
   StopResult,
   StopSignal,
   StopTargets,
+  WorktreeInfo,
 } from "./sessionTypes";
+import type {
+  AtlasPathStatus,
+  IntegrationActionResult,
+  IntegrationStatus,
+} from "./integrationTypes";
 
 function fallbackSessionPayload(): SessionStatePayload {
   const sectionId = "browser-section-1";
@@ -79,6 +91,8 @@ function fallbackSessionPayload(): SessionStatePayload {
     closedPaneIds: [],
   };
 }
+
+const WORKTREE_UNAVAILABLE = "unsupported: worktrees need the desktop app";
 
 function callSession<T = SessionStatePayload>(
   cmd: string,
@@ -338,5 +352,76 @@ export const sessionClient = {
   openSessionsWindow: (params?: SessionsWindowParams): Promise<void> =>
     isTauriRuntime()
       ? invoke<void>("open_sessions_window", { params: params ?? null })
+      : Promise.resolve(),
+
+  // Managed git worktrees (spec 06)
+  worktreeStatus: (path: string): Promise<GitStatus | null> =>
+    isTauriRuntime()
+      ? invoke<GitStatus | null>("worktree_status", { path })
+      : Promise.resolve(null),
+  worktreeList: (repo: string): Promise<WorktreeInfo[]> =>
+    isTauriRuntime() ? invoke<WorktreeInfo[]>("worktree_list", { repo }) : Promise.resolve([]),
+  worktreeBootstrapPreview: (
+    repo: string,
+    branch: string,
+    location?: string | null,
+  ): Promise<BootstrapPreview | null> =>
+    isTauriRuntime()
+      ? invoke<BootstrapPreview>("worktree_bootstrap_preview", {
+          repo,
+          branch,
+          location: location ?? null,
+        })
+      : Promise.resolve(null),
+  worktreeCreate: (request: CreateWorktreeRequest): Promise<CreateWorktreeResponse> =>
+    isTauriRuntime()
+      ? invoke<CreateWorktreeResponse>("worktree_create", { request })
+      : Promise.reject(new Error(WORKTREE_UNAVAILABLE)),
+  worktreeOpen: (path: string, label?: string | null): Promise<OpenWorktreeResponse> =>
+    isTauriRuntime()
+      ? invoke<OpenWorktreeResponse>("worktree_open", { path, label: label ?? null })
+      : Promise.reject(new Error(WORKTREE_UNAVAILABLE)),
+  worktreeRemove: (target: {
+    path?: string | null;
+    sectionId?: string | null;
+    force: boolean;
+  }): Promise<RemoveWorktreeResponse> =>
+    isTauriRuntime()
+      ? invoke<RemoveWorktreeResponse>("worktree_remove", {
+          path: target.path ?? null,
+          sectionId: target.sectionId ?? null,
+          force: target.force,
+        })
+      : Promise.reject(new Error(WORKTREE_UNAVAILABLE)),
+  worktreeReveal: (path: string): Promise<void> =>
+    isTauriRuntime() ? invoke<void>("worktree_reveal", { path }) : Promise.resolve(),
+  worktreeRerunSetup: (sectionId: string): Promise<void> =>
+    isTauriRuntime()
+      ? invoke<void>("worktree_rerun_setup", { sectionId })
+      : Promise.reject(new Error(WORKTREE_UNAVAILABLE)),
+};
+
+export const integrationClient = {
+  status: (): Promise<IntegrationStatus[]> =>
+    isTauriRuntime() ? invoke<IntegrationStatus[]>("integrations_status") : Promise.resolve([]),
+  pendingOffer: (): Promise<IntegrationStatus[]> =>
+    isTauriRuntime()
+      ? invoke<IntegrationStatus[]>("integrations_pending_offer")
+      : Promise.resolve([]),
+  install: (kinds: string[]): Promise<IntegrationActionResult[]> =>
+    isTauriRuntime()
+      ? invoke<IntegrationActionResult[]>("integrations_install", { kinds })
+      : Promise.resolve([]),
+  uninstall: (kind: string, restoreBackup: boolean): Promise<IntegrationActionResult> =>
+    isTauriRuntime()
+      ? invoke<IntegrationActionResult>("integrations_uninstall", { kind, restoreBackup })
+      : Promise.resolve({ kind, ok: true, message: "" }),
+  pathStatus: (): Promise<AtlasPathStatus | null> =>
+    isTauriRuntime() ? invoke<AtlasPathStatus>("atlas_path_status") : Promise.resolve(null),
+  pathInstall: (): Promise<AtlasPathStatus | null> =>
+    isTauriRuntime() ? invoke<AtlasPathStatus>("atlas_path_install") : Promise.resolve(null),
+  markOffered: (kinds: string[]): Promise<void> =>
+    isTauriRuntime()
+      ? invoke<void>("integrations_mark_offered", { kinds })
       : Promise.resolve(),
 };

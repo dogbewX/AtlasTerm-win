@@ -1,21 +1,36 @@
+import { listen } from "@tauri-apps/api/event";
 import { useEffect, useState } from "react";
 import { matchWindowsShortcut } from "./keys/keymap";
+import { AboutModal } from "./shell/AboutModal";
+import { ClipboardWriteModal } from "./shell/ClipboardWriteModal";
+import { DefaultFolderModal } from "./shell/DefaultFolderModal";
 import { Inspector } from "./shell/Inspector";
+import { IntegrationOfferModal } from "./shell/IntegrationOfferModal";
+import { LicenseGateModal } from "./shell/LicenseGateModal";
 import { MultilinePasteModal } from "./shell/MultilinePasteModal";
 import { NewAgentModal } from "./shell/NewAgentModal";
 import { NewSectionModal } from "./shell/NewSectionModal";
 import { NewSessionPicker } from "./shell/NewSessionPicker";
+import { NewWorktreeModal } from "./shell/NewWorktreeModal";
 import { PaneContextMenu } from "./shell/PaneContextMenu";
+import { SectionContextMenu } from "./shell/SectionContextMenu";
+import { RemoveWorktreeModal } from "./shell/RemoveWorktreeModal";
 import { Sidebar } from "./shell/Sidebar";
 import { SplitTree } from "./shell/SplitTree";
 import { TabBar } from "./shell/TabBar";
+import { ToastStack } from "./shell/ToastStack";
 import { Toolbar } from "./shell/Toolbar";
+import { UpdateBanner } from "./shell/UpdateBanner";
+import { UpdateDialog } from "./shell/UpdateDialog";
 import {
   getFocusedSection,
   getSelectedTab,
   useSessionStore,
 } from "./store/sessionStore";
-import { collectPanes, tabDisplayTitle } from "./store/sessionTypes";
+import { integrationClient } from "./store/SessionClient";
+import { useLaunchPhase, useSettingsStore } from "./store/settingsStore";
+import { collectPanes } from "./store/sessionTypes";
+import { isTauriRuntime } from "./terminal/PtyClient";
 
 const DEFAULT_SIDEBAR_WIDTH = 220;
 const MIN_SIDEBAR_WIDTH = 160;
@@ -46,6 +61,7 @@ export function App() {
   const theme = useSessionStore((s) => s.theme);
   const initialize = useSessionStore((s) => s.initialize);
   const openNewSessionPicker = useSessionStore((s) => s.openNewSessionPicker);
+  const phase = useLaunchPhase();
 
   const [sidebarWidth, setSidebarWidth] = useState(() =>
     readStoredWidth(
@@ -104,19 +120,76 @@ export function App() {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
 
+  // Preferences and the launch gate load before any terminal is created.
+  useEffect(() => {
+    void useSettingsStore.getState().load({ window: "main" });
+  }, []);
+
   useEffect(() => {
     void initialize();
   }, [initialize]);
 
+  // First-launch integration offer: ask Rust once which agent hooks to offer, only after
+  // the EULA gate and the Default Folder prompt have closed.
+  useEffect(() => {
+    if (!initialized || phase !== "ready") {
+      return;
+    }
+    let cancelled = false;
+    integrationClient
+      .pendingOffer()
+      .then((offer) => {
+        if (!cancelled && offer.length > 0) {
+          useSessionStore.getState().setIntegrationOffer(offer);
+        }
+      })
+      .catch((error: unknown) => console.warn("integrations: pending offer failed", error));
+    return () => {
+      cancelled = true;
+    };
+  }, [initialized, phase]);
+
+  // System Tray menu actions that need the main window's UI.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const unlisten = listen<{ action: string }>("tray-action", (event) => {
+      switch (event.payload.action) {
+        case "newAgent":
+          useSessionStore.getState().setNewAgentModalOpen(true);
+          break;
+        case "openSettings":
+          void useSettingsStore.getState().openSettings();
+          break;
+      }
+    });
+    return () => {
+      void unlisten.then((fn) => fn());
+    };
+  }, []);
+
   // Global Windows keyboard shortcut router (docs/ARCHITECTURE.md section 4.5).
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      const settings = useSettingsStore.getState();
+      if (
+        !settings.launch ||
+        settings.launch.phase !== "ready" ||
+        !settings.launch.eula_accepted ||
+        settings.aboutOpen ||
+        settings.updateDialog ||
+        settings.clipboardRequest
+      ) {
+        return;
+      }
       const state = useSessionStore.getState();
       if (
         state.newSessionTarget ||
         state.newSectionModalOpen ||
         state.newAgentModalOpen ||
-        state.multilinePaste
+        state.newWorktreeModal ||
+        state.removeWorktreeSectionId ||
+        state.multilinePaste ||
+        state.integrationOffer
       ) {
         return;
       }
@@ -144,6 +217,9 @@ export function App() {
           break;
         case "newAgent":
           state.setNewAgentModalOpen(true);
+          break;
+        case "newWorktree":
+          state.openNewWorktreeModal(section?.id);
           break;
         case "focusNextBlocked":
           void state.focusNextBlocked();
@@ -214,6 +290,9 @@ export function App() {
             void state.stopPaneProcess(focusedPaneId, "interrupt");
           }
           break;
+        case "openSettings":
+          void settings.openSettings();
+          break;
       }
     };
 
@@ -224,12 +303,24 @@ export function App() {
   const section = getFocusedSection(session);
   const tab = getSelectedTab(session);
 
-  useEffect(() => {
-    const label = tab ? tabDisplayTitle(tab) : section?.name ?? "AtlasTerm";
-    document.title = `AtlasTerm — ${label}`;
-  }, [tab, section]);
 
-  if (!initialized || !session) {
+  if (phase === "eula") {
+    return (
+      <div className="atlas-shell atlas-gate-shell">
+        <LicenseGateModal />
+      </div>
+    );
+  }
+
+  if (phase === "defaultFolder") {
+    return (
+      <div className="atlas-shell atlas-gate-shell">
+        <DefaultFolderModal />
+      </div>
+    );
+  }
+
+  if (phase === null || !initialized || !session) {
     return (
       <div className="atlas-shell atlas-loading">
         <span>Loading session…</span>
@@ -262,6 +353,7 @@ export function App() {
         )}
 
         <main className="atlas-main">
+          <UpdateBanner />
           <TabBar />
           <div className="atlas-stage">
             {tab ? (
@@ -321,9 +413,17 @@ export function App() {
 
       <NewSessionPicker />
       <NewAgentModal />
+      <NewWorktreeModal />
+      <RemoveWorktreeModal />
       <NewSectionModal />
       <MultilinePasteModal />
+      <IntegrationOfferModal />
       <PaneContextMenu />
+      <SectionContextMenu />
+      <AboutModal />
+      <UpdateDialog />
+      <ClipboardWriteModal />
+      <ToastStack />
     </div>
   );
 }

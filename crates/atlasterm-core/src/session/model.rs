@@ -8,7 +8,8 @@ use crate::agents::{AgentObservation, AgentState};
 use crate::git::{normalize_path_display, path_leaf_name, GitProbe, NoopGitProbe};
 use crate::session::split_node::{Axis, Direction, GridCell, GridOrientation, SplitNode};
 use crate::session::types::{
-    AgentRecord, Pane, PaneShellSpec, Session, Tab, Workspace, CURRENT_SESSION_VERSION,
+    AgentRecord, Pane, PaneShellSpec, Session, Tab, Workspace, WorktreeBootstrapState,
+    CURRENT_SESSION_VERSION,
 };
 
 /// Result metadata returned by mutating intents when callers need newly created or closed IDs.
@@ -18,6 +19,36 @@ pub struct MutationOutcome {
     pub secondary_id: Option<String>,
     pub closed_pane_ids: Vec<String>,
     pub changed: bool,
+}
+
+/// One tab relocated by [`SessionModel::reconcile_tabs_by_folder`] (section ids).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabMove {
+    pub tab_id: String,
+    pub from: String,
+    pub to: String,
+}
+
+/// Lowercased, backslash-normalized path used for whole-segment containment checks.
+fn folder_key(path: &str) -> String {
+    normalize_path_display(path).to_ascii_lowercase()
+}
+
+/// True when `path` equals `root` or lies under it on whole path segments.
+fn path_is_within(path_key: &str, root_key: &str) -> bool {
+    if root_key.is_empty() || path_key.is_empty() {
+        return false;
+    }
+    if path_key == root_key {
+        return true;
+    }
+    if root_key.ends_with('\\') {
+        return path_key.starts_with(root_key);
+    }
+    path_key.len() > root_key.len()
+        && path_key.starts_with(root_key)
+        && path_key.as_bytes()[root_key.len()] == b'\\'
 }
 
 /// Pure, UI-agnostic session state machine shared across the desktop host and IPC router.
@@ -77,6 +108,7 @@ impl SessionModel {
             number: None,
             next_tab_number: None,
             next_pane_number: None,
+            worktree_bootstrap: None,
         };
 
         let session = Session {
@@ -237,6 +269,7 @@ impl SessionModel {
             number: None,
             next_tab_number: None,
             next_pane_number: None,
+            worktree_bootstrap: None,
         };
         self.session.workspaces.push(section);
         self.session.focused_workspace_id = Some(id.clone());
@@ -250,6 +283,86 @@ impl SessionModel {
         }
     }
 
+    /// Sets the session-wide default folder used by new sections. Returns `true` if it changed.
+    pub fn set_default_folder(&mut self, folder: &str) -> bool {
+        let normalized = normalize_path_display(folder);
+        if normalized.is_empty() || self.session.default_folder.as_deref() == Some(&normalized) {
+            return false;
+        }
+        self.session.default_folder = Some(normalized);
+        true
+    }
+
+    /// Moves every single-pane, non-grid tab into the existing section whose root contains the
+    /// pane's cwd (longest root wins). Never creates or removes sections; idempotent.
+    /// Selection follows a moved tab only if it was the selected tab of the focused section.
+    pub fn reconcile_tabs_by_folder(&mut self) -> Vec<TabMove> {
+        let mut planned: Vec<TabMove> = Vec::new();
+        for ws in &self.session.workspaces {
+            for tab in &ws.tabs {
+                if tab.is_grid || tab.grid_shape.is_some() {
+                    continue;
+                }
+                let panes = tab.layout.panes();
+                if panes.len() != 1 {
+                    continue;
+                }
+                let cwd_key = folder_key(&panes[0].cwd);
+                let current_key = folder_key(&ws.root);
+                if path_is_within(&cwd_key, &current_key) {
+                    continue;
+                }
+                let best = self
+                    .session
+                    .workspaces
+                    .iter()
+                    .filter(|other| other.id != ws.id)
+                    .map(|other| (other, folder_key(&other.root)))
+                    .filter(|(_, root_key)| path_is_within(&cwd_key, root_key))
+                    .max_by_key(|(_, root_key)| root_key.len());
+                if let Some((target, _)) = best {
+                    planned.push(TabMove {
+                        tab_id: tab.id.clone(),
+                        from: ws.id.clone(),
+                        to: target.id.clone(),
+                    });
+                }
+            }
+        }
+
+        let mut moved = Vec::new();
+        for mv in planned {
+            let prev_focused = self.session.focused_workspace_id.clone();
+            let follows = prev_focused.as_deref() == Some(mv.from.as_str())
+                && self
+                    .session
+                    .workspaces
+                    .iter()
+                    .find(|w| w.id == mv.from)
+                    .and_then(|w| w.selected_tab_id.as_deref())
+                    == Some(mv.tab_id.as_str());
+            let prev_dst_selected = self
+                .session
+                .workspaces
+                .iter()
+                .find(|w| w.id == mv.to)
+                .and_then(|w| w.selected_tab_id.clone());
+            if !self.move_tab(&mv.tab_id, &mv.to) {
+                continue;
+            }
+            if !follows {
+                self.session.focused_workspace_id = prev_focused;
+                if let Some(prev) = prev_dst_selected {
+                    if let Some(dst) = self.session.workspaces.iter_mut().find(|w| w.id == mv.to) {
+                        dst.selected_tab_id = Some(prev);
+                    }
+                }
+            }
+            moved.push(mv);
+        }
+        moved
+    }
+
     pub fn set_section_logging_disabled(&mut self, section_id: &str, disabled: bool) -> bool {
         if let Some(ws) = self.session.workspaces.iter_mut().find(|w| w.id == section_id) {
             if ws.logging_disabled != disabled {
@@ -258,6 +371,28 @@ impl SessionModel {
             }
         }
         false
+    }
+
+    /// Records (or clears) the worktree bootstrap metadata for a section.
+    /// Returns `true` only when the stored value changed.
+    pub fn set_section_worktree_bootstrap(
+        &mut self,
+        section_id: &str,
+        state: Option<WorktreeBootstrapState>,
+    ) -> bool {
+        let Some(ws) = self
+            .session
+            .workspaces
+            .iter_mut()
+            .find(|w| w.id == section_id)
+        else {
+            return false;
+        };
+        if ws.worktree_bootstrap == state {
+            return false;
+        }
+        ws.worktree_bootstrap = state;
+        true
     }
 
     pub fn rename_section(&mut self, section_id: &str, new_name: &str) -> bool {
@@ -1470,6 +1605,98 @@ mod tests {
         }
     }
 
+    fn single_pane_tab_in(model: &mut SessionModel, section_id: &str, cwd: &str) -> String {
+        model
+            .add_tab(Some(section_id), Some(cwd), PaneShellSpec::default())
+            .created_id
+            .expect("tab created")
+    }
+
+    fn section_of_tab(model: &SessionModel, tab_id: &str) -> String {
+        model
+            .session()
+            .workspaces
+            .iter()
+            .find(|w| w.tabs.iter().any(|t| t.id == tab_id))
+            .map(|w| w.id.clone())
+            .expect("tab exists")
+    }
+
+    #[test]
+    fn set_default_folder_is_used_by_new_sections() {
+        let mut model = SessionModel::with_noop_probe(r"C:\Users\me");
+        assert!(model.set_default_folder("D:/projects/"));
+        assert!(!model.set_default_folder(r"D:\projects"));
+        assert!(!model.set_default_folder("  "));
+        let id = model.create_section("New", None).created_id.unwrap();
+        let ws = model.session().workspaces.iter().find(|w| w.id == id).unwrap();
+        assert_eq!(ws.root, r"D:\projects");
+    }
+
+    #[test]
+    fn reconcile_moves_single_pane_tabs_to_longest_containing_root() {
+        let mut model = SessionModel::with_noop_probe(r"C:\Users\me");
+        let home = model.session().workspaces[0].id.clone();
+        let work = model.create_section("Work", Some(r"C:\work")).created_id.unwrap();
+        let proj = model.create_section("Proj", Some(r"C:\work\proj")).created_id.unwrap();
+        model.focus_section(&home);
+        let count_before = model.session().workspaces.len();
+
+        let deep = single_pane_tab_in(&mut model, &home, "c:/Work/proj/src");
+        let work2 = single_pane_tab_in(&mut model, &home, r"C:\work2");
+        let shallow = single_pane_tab_in(&mut model, &home, r"C:\WORK\other");
+        let grid = single_pane_tab_in(&mut model, &home, r"C:\work\proj");
+        model.select_tab(&grid);
+        model.set_layout(2, GridOrientation::Horizontal, None);
+        let grid_tabs: Vec<(String, String)> = model
+            .session()
+            .workspaces
+            .iter()
+            .flat_map(|w| {
+                w.tabs
+                    .iter()
+                    .filter(|t| t.is_grid || t.grid_shape.is_some())
+                    .map(move |t| (t.id.clone(), w.id.clone()))
+            })
+            .collect();
+        assert!(!grid_tabs.is_empty());
+        model.select_tab(&work2);
+        let focused_before = model.session().focused_workspace_id.clone();
+
+        let moves = model.reconcile_tabs_by_folder();
+        assert_eq!(model.session().workspaces.len(), count_before);
+        assert_eq!(section_of_tab(&model, &deep), proj);
+        assert_eq!(section_of_tab(&model, &shallow), work);
+        assert_eq!(section_of_tab(&model, &work2), home);
+        for (tab_id, section_id) in &grid_tabs {
+            assert_eq!(&section_of_tab(&model, tab_id), section_id);
+            assert!(moves.iter().all(|m| &m.tab_id != tab_id));
+        }
+        assert!(moves.contains(&TabMove {
+            tab_id: deep.clone(),
+            from: home.clone(),
+            to: proj.clone()
+        }));
+        // The selected tab did not move, so focus stays put.
+        assert_eq!(model.session().focused_workspace_id, focused_before);
+
+        assert!(model.reconcile_tabs_by_folder().is_empty());
+    }
+
+    #[test]
+    fn reconcile_selection_follows_selected_tab_of_focused_section() {
+        let mut model = SessionModel::with_noop_probe(r"C:\Users\me");
+        let home = model.session().workspaces[0].id.clone();
+        let work = model.create_section("Work", Some(r"C:\work")).created_id.unwrap();
+        model.focus_section(&home);
+        let tab = single_pane_tab_in(&mut model, &home, r"C:\work\a");
+        model.select_tab(&tab);
+        let moves = model.reconcile_tabs_by_folder();
+        assert_eq!(moves.len(), 1);
+        assert_eq!(model.session().focused_workspace_id.as_deref(), Some(work.as_str()));
+        assert_eq!(model.selected_tab().map(|t| t.id.clone()), Some(tab));
+    }
+
     #[test]
     fn public_id_numberless_session_gets_numbered_on_load() {
         let mut model = SessionModel::fresh(
@@ -1659,5 +1886,87 @@ mod tests {
         assert_eq!(model.session().workspaces[0].tabs.len(), 1);
         assert_eq!(model.session().workspaces[0].tabs[0].id, grid_tab);
         assert_eq!(model.session().workspaces[0].tabs[0].grid_shape, Some(3));
+    }
+
+    fn sample_bootstrap_state() -> WorktreeBootstrapState {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("PORT".to_string(), "8170".to_string());
+        WorktreeBootstrapState {
+            env,
+            setup: Some("npm ci".to_string()),
+            copied: 2,
+            linked: vec!["node_modules".to_string()],
+            skipped: 0,
+            config_source: Some(r"C:\Workspace\AtlasTerm\.atlasterm.yaml".to_string()),
+        }
+    }
+
+    #[test]
+    fn worktree_bootstrap_state_missing_key_loads_as_none() {
+        let json = r#"{
+            "v": 2,
+            "workspaces": [{
+                "id": "ws-1",
+                "name": "app",
+                "root": "C:\\Workspace\\app",
+                "tabs": []
+            }],
+            "focusedWorkspaceId": "ws-1",
+            "sidebarVisible": true,
+            "inspectorVisible": true
+        }"#;
+        let session: Session = serde_json::from_str(json).expect("legacy session parses");
+        assert_eq!(session.version, CURRENT_SESSION_VERSION);
+        assert_eq!(session.workspaces[0].worktree_bootstrap, None);
+    }
+
+    #[test]
+    fn worktree_bootstrap_state_round_trips_and_omits_none() {
+        let mut model = SessionModel::fresh(
+            r"C:\Workspace\app",
+            PaneShellSpec::default(),
+            Arc::new(FakeGitProbe),
+        );
+        let section_id = model.session().workspaces[0].id.clone();
+
+        let json = serde_json::to_value(model.session()).expect("serialize");
+        assert!(json["workspaces"][0].get("worktreeBootstrap").is_none());
+
+        assert!(model.set_section_worktree_bootstrap(&section_id, Some(sample_bootstrap_state())));
+        let json = serde_json::to_value(model.session()).expect("serialize");
+        let state = &json["workspaces"][0]["worktreeBootstrap"];
+        assert_eq!(state["env"]["PORT"], "8170");
+        assert_eq!(state["setup"], "npm ci");
+        assert_eq!(state["copied"], 2);
+        assert_eq!(state["linked"][0], "node_modules");
+        assert_eq!(state["skipped"], 0);
+        assert_eq!(
+            state["configSource"],
+            r"C:\Workspace\AtlasTerm\.atlasterm.yaml"
+        );
+
+        let back: Session = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(&back, model.session());
+        assert_eq!(
+            back.workspaces[0].worktree_bootstrap,
+            Some(sample_bootstrap_state())
+        );
+    }
+
+    #[test]
+    fn worktree_bootstrap_state_setter_reports_change_only() {
+        let mut model = SessionModel::fresh(
+            r"C:\Workspace\app",
+            PaneShellSpec::default(),
+            Arc::new(FakeGitProbe),
+        );
+        let section_id = model.session().workspaces[0].id.clone();
+
+        assert!(!model.set_section_worktree_bootstrap(&section_id, None));
+        assert!(model.set_section_worktree_bootstrap(&section_id, Some(sample_bootstrap_state())));
+        assert!(!model.set_section_worktree_bootstrap(&section_id, Some(sample_bootstrap_state())));
+        assert!(!model.set_section_worktree_bootstrap("missing", Some(sample_bootstrap_state())));
+        assert!(model.set_section_worktree_bootstrap(&section_id, None));
+        assert_eq!(model.session().workspaces[0].worktree_bootstrap, None);
     }
 }

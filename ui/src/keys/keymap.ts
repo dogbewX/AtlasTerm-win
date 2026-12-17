@@ -20,8 +20,10 @@ export type ShortcutAction =
   | { type: "openSessionsWindow" }
   | { type: "newSection" }
   | { type: "newAgent" }
+  | { type: "newWorktree" }
   | { type: "focusNextBlocked" }
-  | { type: "interrupt" };
+  | { type: "interrupt" }
+  | { type: "openSettings" };
 
 export interface KeyEventLike {
   key: string;
@@ -69,10 +71,21 @@ export function matchWindowsShortcut(event: KeyEventLike): ShortcutAction | null
       if (key === "h") return { type: "openSessionsWindow" };
       if (key === "b") return { type: "focusNextBlocked" };
       if (key === "n") return { type: "newAgent" };
+      if (key === "g") return { type: "newWorktree" };
     } else if (key === "2" || key === "@" || event.code === "Digit2") {
       return { type: "setLayout", shape: 2, orientation: "vertical" };
     }
     return null;
+  }
+
+  // Ctrl+, -> Settings (plain Ctrl, no Shift/Alt; not a terminal control chord)
+  if (
+    event.ctrlKey &&
+    !event.shiftKey &&
+    !event.altKey &&
+    (event.key === "," || event.code === "Comma")
+  ) {
+    return { type: "openSettings" };
   }
 
   // Ctrl+Shift chords (never plain Ctrl!)

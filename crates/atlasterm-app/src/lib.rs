@@ -2,16 +2,27 @@
 
 pub mod agent_monitor;
 pub mod api_host;
+pub mod integration_commands;
+pub mod notifications;
 pub mod pane_host;
 pub mod pty_protocol;
 pub mod registry_commands;
 pub mod session_manager;
+pub mod settings_commands;
+pub mod tray;
+pub mod update_service;
+pub mod worktree_commands;
+pub mod worktree_service;
 
 use agent_monitor::AgentMonitorService;
+use notifications::NotificationService;
 use atlasterm_core::agents::{
-    build_launch_command, AgentExplanation, AgentManifest, ShellQuotingStyle, StopResult,
-    StopSignal, StopTargets,
+    build_launch_command, format_command, AgentExplanation, AgentManifest, ShellQuotingStyle,
+    StopResult, StopSignal, StopTargets,
 };
+use atlasterm_core::config::{AppConfig, ConfigStore};
+use atlasterm_core::eula::{ensure_spawn_allowed, is_eula_accepted, ACCEPT_EULA_ENV};
+use update_service::UpdateService;
 use atlasterm_core::api::{ApiEventHub, ApiRouter};
 use atlasterm_core::command_log::{CommandLogEvent, MaterializedShims, ShellIntegration};
 use atlasterm_core::registry::{
@@ -36,17 +47,54 @@ pub struct AppState {
     pub sessions: Arc<SessionManager>,
     pub registry: Arc<SessionRegistry>,
     pub monitor: Arc<AgentMonitorService>,
+    pub notifications: Arc<NotificationService>,
     pub event_hub: Arc<ApiEventHub>,
     pub api_router: Mutex<Option<Arc<ApiRouter>>>,
     pub pipe_server: Mutex<Option<PipeServerHandle>>,
     pub shims: Option<MaterializedShims>,
     pub pending_shell_resumes: Arc<Mutex<HashMap<String, String>>>,
     pub input_buffers: Arc<Mutex<HashMap<String, String>>>,
+    pub config: Arc<ConfigStore>,
+    /// `--accept-eula` / `ATLASTERM_ACCEPT_EULA=1` for this process only (never persisted).
+    pub eula_override: bool,
+    pub launch: Mutex<LaunchFlags>,
+    pub updates: Arc<UpdateService>,
+}
+
+/// First-run state for the Default Folder prompt.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LaunchFlags {
+    pub started_fresh: bool,
+    pub folder_prompt_answered: bool,
+}
+
+impl AppState {
+    /// True when the license agreement is accepted (persisted, or overridden for this process).
+    pub fn eula_ok(&self) -> bool {
+        self.eula_ok_for(&self.config.load())
+    }
+
+    pub(crate) fn eula_ok_for(&self, cfg: &AppConfig) -> bool {
+        self.eula_override || is_eula_accepted(cfg.eula_accepted_version, &[], None)
+    }
+}
+
+/// Deletes ended sessions older than `days` (0 = keep forever). Returns the number removed.
+pub(crate) fn prune_session_history(registry: &SessionRegistry, days: u32) -> usize {
+    if days == 0 {
+        return 0;
+    }
+    registry.prune_sessions_older_than(unix_now_secs() - f64::from(days) * 86_400.0)
 }
 
 impl Default for AppState {
     fn default() -> Self {
         let data_dir = atlasterm_win::data_dir();
+        let config = Arc::new(ConfigStore::new(data_dir.join("config.json")));
+        let cfg = config.load();
+        let args: Vec<String> = std::env::args().collect();
+        let eula_override =
+            is_eula_accepted(0, &args, std::env::var(ACCEPT_EULA_ENV).ok().as_deref());
         let db_path = data_dir.join("sessions.db");
         let registry = match SessionRegistry::open(&db_path, CommandLogLimits::default()) {
             Ok(reg) => {
@@ -68,9 +116,20 @@ impl Default for AppState {
                 None
             }
         };
+        prune_session_history(&registry, cfg.session_history_days);
         let panes = Arc::new(PaneRegistry::new());
         let event_hub = Arc::new(ApiEventHub::new());
-        let sessions = Arc::new(SessionManager::load_default().with_event_hub(Arc::clone(&event_hub)));
+        let sessions = Arc::new(
+            SessionManager::load_default(
+                session_manager::resolve_startup_folder(&cfg),
+                cfg.default_shell_id.clone(),
+            )
+            .with_event_hub(Arc::clone(&event_hub)),
+        );
+        let launch = LaunchFlags {
+            started_fresh: sessions.started_fresh(),
+            folder_prompt_answered: false,
+        };
         let monitor = Arc::new(AgentMonitorService::new(
             Arc::clone(&panes),
             Arc::clone(&sessions),
@@ -81,12 +140,17 @@ impl Default for AppState {
             sessions,
             registry,
             monitor,
+            notifications: Arc::new(NotificationService::for_app(Arc::clone(&config))),
             event_hub,
             api_router: Mutex::new(None),
             pipe_server: Mutex::new(None),
             shims,
             pending_shell_resumes: Arc::new(Mutex::new(HashMap::new())),
             input_buffers: Arc::new(Mutex::new(HashMap::new())),
+            updates: Arc::new(UpdateService::new(Arc::clone(&config))),
+            config,
+            eula_override,
+            launch: Mutex::new(launch),
         }
     }
 }
@@ -197,6 +261,13 @@ fn shells_list(state: State<'_, AppState>) -> Vec<ShellProfile> {
 
 #[tauri::command]
 fn set_window_theme(app: AppHandle, theme: String) -> Result<(), String> {
+    apply_window_theme(&app, &theme);
+    Ok(())
+}
+
+/// Sets every window's title-bar theme (`light`, `dark`, anything else = system) and emits
+/// `theme-changed`.
+pub(crate) fn apply_window_theme(app: &AppHandle, theme: &str) {
     let target = match theme.to_ascii_lowercase().as_str() {
         "light" => Some(Theme::Light),
         "dark" => Some(Theme::Dark),
@@ -205,8 +276,7 @@ fn set_window_theme(app: AppHandle, theme: String) -> Result<(), String> {
     for (_, win) in app.webview_windows() {
         let _ = win.set_theme(target);
     }
-    let _ = app.emit("theme-changed", &theme);
-    Ok(())
+    let _ = app.emit("theme-changed", theme);
 }
 
 // -----------------------------------------------------------------------------
@@ -220,6 +290,10 @@ async fn pane_spawn(
     mut request: PaneSpawnRequest,
     on_event: Channel<InvokeResponseBody>,
 ) -> Result<PaneSpawnResponse, String> {
+    let cfg = state.config.load();
+    ensure_spawn_allowed(state.eula_ok_for(&cfg))?;
+    request.output_limit_kb = Some(cfg.command_output_limit_kb);
+
     let pane_id_opt = request
         .pane_id
         .as_deref()
@@ -229,6 +303,11 @@ async fn pane_spawn(
     if let Some(ref pane_id) = pane_id_opt {
         for (key, value) in api_host::pane_spawn_env(&state.sessions, pane_id) {
             request.env.insert(key, value);
+        }
+        let section_env =
+            worktree_service::section_env_for_pane(&state.sessions.snapshot().session, pane_id);
+        if !section_env.is_empty() {
+            request.env = worktree_service::merge_worktree_env(&section_env, &request.env);
         }
     } else {
         let pipe_path = atlasterm_win::default_pipe_path();
@@ -244,7 +323,7 @@ async fn pane_spawn(
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| atlasterm_win::resolve_default_shell().display().to_string());
-    if let Some(ref shims) = state.shims {
+    if let Some(shims) = state.shims.as_ref().filter(|_| cfg.shell_integration) {
         request.args = ShellIntegration::wrap_launch_args(
             &resolved_shell,
             request.args.take(),
@@ -268,6 +347,8 @@ async fn pane_spawn(
     let registry_for_cmd = Arc::clone(&state.registry);
     let sessions_for_cmd = Arc::clone(&state.sessions);
     let app_for_cmd = app.clone();
+    // Read live so Settings changes apply to already-running panes.
+    let config_for_cmd = Arc::clone(&state.config);
     let command_sink: CommandLogSink = Arc::new(move |pane_id, event| {
         let now = unix_now_secs();
         match &event {
@@ -280,6 +361,9 @@ async fn pane_spawn(
                 if changed {
                     let _ = app_for_cmd.emit("session-updated", payload);
                 }
+                if config_for_cmd.load().group_sessions_by_folder {
+                    sessions_for_cmd.schedule_folder_reconcile(app_for_cmd.clone());
+                }
             }
             CommandLogEvent::CommandStarted { .. } => {
                 if let Some(session_id) = registry_for_cmd.shell_session_for_pane(pane_id) {
@@ -288,7 +372,9 @@ async fn pane_spawn(
             }
             CommandLogEvent::CommandEnded { .. } => {
                 if let Some(session_id) = registry_for_cmd.shell_session_for_pane(pane_id) {
-                    registry_for_cmd.command_log().append(&event, &session_id, true);
+                    registry_for_cmd
+                        .command_log()
+                        .append(&event, &session_id, config_for_cmd.load().log_command_output);
                     registry_for_cmd.command_log().flush();
                     let _ = app_for_cmd.emit("registry-changed", ());
                 }
@@ -451,6 +537,11 @@ fn agent_mark_seen(state: State<'_, AppState>, pane_id: String) -> SessionStateP
 }
 
 #[tauri::command]
+fn notification_test(state: State<'_, AppState>) {
+    state.notifications.show_test();
+}
+
+#[tauri::command]
 fn agent_focus_next_blocked(state: State<'_, AppState>) -> SessionStatePayload {
     state.sessions.mutate(|m| {
         let focused = m.focus_next_blocked();
@@ -480,7 +571,12 @@ fn agent_launch_command(
         .or_else(|| shells.iter().find(|s| s.is_default))
         .map(|s| s.kind)
         .unwrap_or(ShellKind::WindowsPowerShell);
-    Ok(build_launch_command(manifest, ShellQuotingStyle::from(kind)))
+    let style = ShellQuotingStyle::from(kind);
+    let overrides = state.config.load().agent_launch_overrides;
+    Ok(match overrides.get(&manifest.id) {
+        Some(argv) if !argv.is_empty() => format_command(argv, style),
+        _ => build_launch_command(manifest, style),
+    })
 }
 
 #[tauri::command]
@@ -869,9 +965,28 @@ pub fn run() {
         .setup(|app| {
             let state = app.state::<AppState>();
             let handle = app.handle().clone();
+            atlasterm_win::toast::set_app_user_model_id(&app.config().identifier);
+            if let Err(err) = tray::create_tray(&handle) {
+                warn!(error = %err, "failed to create tray icon");
+            }
+            state.notifications.start(handle.clone());
             state.monitor.start(handle.clone());
             api_host::start_pipe_server(&state, handle);
+            integration_commands::spawn_startup_refresh();
+            state.updates.start(app.handle().clone());
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let keep = window.state::<AppState>().config.load().keep_running_in_tray;
+                if keep {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_info,
@@ -887,6 +1002,7 @@ pub fn run() {
             agent_explain,
             agent_mark_seen,
             agent_focus_next_blocked,
+            notification_test,
             agent_launch_command,
             pane_processes,
             pane_stop_process,
@@ -942,6 +1058,41 @@ pub fn run() {
             registry_commands::registry_forget_session,
             registry_commands::registry_resume_session,
             registry_commands::open_sessions_window,
+            integration_commands::integrations_status,
+            integration_commands::integrations_pending_offer,
+            integration_commands::integrations_install,
+            integration_commands::integrations_uninstall,
+            integration_commands::atlas_path_status,
+            integration_commands::atlas_path_install,
+            integration_commands::integrations_mark_offered,
+            settings_commands::app_launch_state,
+            settings_commands::eula_accept,
+            settings_commands::app_quit,
+            settings_commands::eula_info,
+            settings_commands::default_folder_pick,
+            settings_commands::default_folder_set,
+            settings_commands::config_get,
+            settings_commands::config_update,
+            settings_commands::themes_list,
+            settings_commands::open_data_folder,
+            settings_commands::agents_reload_manifests,
+            settings_commands::agent_launch_override_set,
+            settings_commands::shell_integration_snippet,
+            settings_commands::registry_clear_ended_history,
+            settings_commands::open_settings_window,
+            update_service::update_check_now,
+            update_service::update_current_notice,
+            update_service::update_show_banner,
+            update_service::update_skip_version,
+            update_service::update_open_download,
+            worktree_commands::worktree_status,
+            worktree_commands::worktree_list,
+            worktree_commands::worktree_bootstrap_preview,
+            worktree_commands::worktree_create,
+            worktree_commands::worktree_open,
+            worktree_commands::worktree_remove,
+            worktree_commands::worktree_reveal,
+            worktree_commands::worktree_rerun_setup,
         ])
         .build(tauri::generate_context!())
         .expect("error while building AtlasTerm");
@@ -950,6 +1101,7 @@ pub fn run() {
         if let RunEvent::Exit = event {
             let state = app_handle.state::<AppState>();
             state.monitor.stop();
+            state.notifications.stop();
             if let Some(handle) = state
                 .pipe_server
                 .lock()
@@ -958,8 +1110,12 @@ pub fn run() {
             {
                 handle.shutdown();
             }
-            state.registry.app_will_terminate(unix_now_secs());
-            state.sessions.flush();
+            // Quitting at the EULA must not write session.json, so the next launch is still
+            // fresh and still shows the Default Folder prompt.
+            if state.eula_ok() {
+                state.registry.app_will_terminate(unix_now_secs());
+                state.sessions.flush();
+            }
             state.panes.close_all();
         }
     });

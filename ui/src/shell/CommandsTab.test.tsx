@@ -23,6 +23,10 @@ vi.mock("../terminal/TerminalManager", () => ({
   },
 }));
 
+vi.mock("../terminal/PtyClient", () => ({
+  tauriPtyTransport: new Proxy({}, { get: () => () => Promise.resolve() }),
+}));
+
 import { sessionClient } from "../store/SessionClient";
 import { useSessionStore } from "../store/sessionStore";
 import type {

@@ -10,7 +10,9 @@ import {
 } from "../design/AtlasIcons";
 import { CollapsibleSection, StatusDot } from "../design/AtlasPrimitives";
 import { useSessionStore } from "../store/sessionStore";
+import { useSettingsStore } from "../store/settingsStore";
 import { createPressHold, type PressHold } from "./pressHold";
+import { RENAME_SECTION_EVENT } from "./SectionContextMenu";
 import "../styles/sidebar-hold.css";
 import {
   collectCells,
@@ -34,6 +36,7 @@ interface RowRef {
 const rowKey = (r: RowRef) => `${r.kind}:${r.id}`;
 
 export function Sidebar({ width }: { width?: number }) {
+  const defaultFolderMissing = useSettingsStore((s) => s.launch?.default_folder_missing ?? false);
   const session = useSessionStore((s) => s.session);
   const sidebar = useSessionStore((s) => s.sidebar);
   const unreadPaneIds = useSessionStore((s) => s.unreadPaneIds);
@@ -51,6 +54,7 @@ export function Sidebar({ width }: { width?: number }) {
   const recentSessions = useSessionStore((s) => s.recentSessions);
   const resumeSession = useSessionStore((s) => s.resumeSession);
   const openSessionsWindow = useSessionStore((s) => s.openSessionsWindow);
+  const setSectionContextMenu = useSessionStore((s) => s.setSectionContextMenu);
 
   const [editing, setEditing] = useState<RowRef | null>(null);
   const [editingName, setEditingName] = useState("");
@@ -80,6 +84,15 @@ export function Sidebar({ width }: { width?: number }) {
     return () => {
       for (const h of holders.values()) h.cancel();
     };
+  }, []);
+
+  useEffect(() => {
+    const onRenameSection = (e: Event) => {
+      const id = (e as CustomEvent<string>).detail;
+      if (typeof id === "string") startRenameRef.current({ kind: "section", id });
+    };
+    window.addEventListener(RENAME_SECTION_EVENT, onRenameSection);
+    return () => window.removeEventListener(RENAME_SECTION_EVENT, onRenameSection);
   }, []);
 
   if (!session || !session.sidebarVisible) {
@@ -238,6 +251,14 @@ export function Sidebar({ width }: { width?: number }) {
         <div
           className={`atlas-sb-section-row${isFocusedSection ? " is-focused" : ""}${holdClass(sectionRow)}`}
           {...rowProps(sectionRow, () => void focusSection(section.id))}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            holdersRef.current.get(rowKey(sectionRow))?.cancel();
+            setLastClicked(sectionRow);
+            setMenu(null);
+            setSectionContextMenu({ sectionId: section.id, x: e.clientX, y: e.clientY });
+          }}
         >
           <button
             type="button"
@@ -590,6 +611,11 @@ export function Sidebar({ width }: { width?: number }) {
           >
             Rename…
           </button>
+        </div>
+      )}
+      {defaultFolderMissing && (
+        <div className="atlas-sidebar-notice" role="status">
+          Saved folder is missing; using Home.
         </div>
       )}
     </aside>
