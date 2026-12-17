@@ -10,7 +10,7 @@ This document is the architectural blueprint for **AtlasTerm-Win**, the Windows 
 |---|---|---|
 | **Core library (`atlasterm-core`)** | Pure Rust (`serde`, `rusqlite`, `regex`, `uuid`, `chrono`) | Direct counterpart to macOS `AtlasTermKit`; shared by both the desktop app and `atlas.exe`, unit-tested headlessly via `cargo test`. |
 | **CLI (`atlas.exe`)** | Rust binary crate depending on `atlasterm-core` | ~2–4 MB standalone `.exe` with ~5 ms startup — critical for agent hooks (`claude`, `codex`, `copilot`) that invoke `atlas` on every session start. |
-| **Windows OS layer (`atlasterm-win`)** | Rust (`windows`, `portable-pty` / ConPTY) | ConPTY pseudo-terminals, Win32 process-tree snapshots, PEB command-line inspection, Windows Job Objects for process-tree stop, Named Pipes IPC, user `PATH` registration. |
+| **Windows OS layer (`atlasterm-win`)** | Rust (`windows`, direct Win32 ConPTY) | ConPTY pseudo-terminals (`CreatePseudoConsole` / `HPCON`), Win32 clipboard, Win32 process-tree snapshots, PEB command-line inspection, Windows Job Objects for process-tree stop, Named Pipes IPC, user `PATH` registration. |
 | **Desktop shell (`atlasterm-app`)** | **Tauri v2** (Windows WebView2) | Lightweight native container (~10–15 MB installer), multi-window support (`Main`, `Sessions`, `Settings`), system tray, Windows Toast notifications, MSI/NSIS packaging, auto-update. |
 | **Frontend UI (`ui/`)** | **React 19 + TypeScript + Vite** | Fast iteration for complex chrome: collapsible Sections sidebar, 2/3/4 layout grids, draggable splits, Inspector (`Info` + `Commands`), sortable Sessions/Commands tables, inline editors. |
 | **Terminal renderer** | **`@xterm/xterm` + WebGL + Fit + Search + WebLinks addons** | Proven Windows/ConPTY terminal engine (same renderer pattern as Orca and VS Code) running inside a single WebView2 process for zero HWND/focus airspace bugs. |
@@ -87,7 +87,8 @@ AtlasTerm-win/
 │   │       └── update/            # versions.json parser & policy (Windows msi/exe field)
 │   ├── atlasterm-win/             # Windows OS implementations of core traits
 │   │   └── src/
-│   │       ├── conpty.rs          # ConPTY spawn, resize, read/write, Job Object binding
+│   │       ├── conpty.rs          # Raw Win32 CreatePseudoConsole spawn, resize, read/write, Job Object binding
+│   │       ├── clipboard.rs       # Win32 CF_UNICODETEXT clipboard + selection buffer
 │   │       ├── process_tree.rs    # Toolhelp32 + PEB cmdline/env snapshot + Windows shim unwrapping
 │   │       ├── process_stop.rs    # Interrupt (\x03), Terminate & Force Kill via Job/tree walk
 │   │       ├── pipe_server.rs     # Async Named Pipe server (\\.\pipe\atlasterm-<user>)
@@ -125,7 +126,8 @@ AtlasTerm-win/
    - Resize calls (`ResizePseudoConsole`) are debounced (50 ms) and serialized per pane to prevent ConPTY full-screen redraw flicker.
 4. **Screen Reading & Command Log in Rust (Zero UI Round-Trips):**
    - Raw ConPTY output passes directly through `CommandLogParser` in Rust before forwarding to the UI.
-   - Maintain a lightweight headless VT buffer in Rust (`vt100` crate, synced with PTY size) per pane so `AgentDetector`, `agent.read`, `pane.read`, and `pane.wait_for_output` work **even when a pane is hidden/unmounted**, with zero WebView round-trips.
+   - Maintain a lightweight headless VT buffer in Rust (`vt100` crate, synced with PTY size, 5,000-line scrollback) per pane so `AgentDetector`, `agent.read`, `pane.read`, and `pane.wait_for_output` work **even when a pane is hidden/unmounted**, with zero WebView round-trips.
+   - `PaneHost::surface_snapshot` converts the VT shadow into a `TerminalSurfaceSnapshot` of resolved `RenderCell`s (`rows*cols`, cursor, mouse mode, `generation` bumped on output/scroll/resize); `PaneHost::scroll_viewport` moves the viewport through scrollback, clamped at both ends.
 
 ### 4.2 Windows Process Tree, Agent Detection & Stop Process
 - **Process Tree (`process_tree.rs`):**
