@@ -1,3 +1,4 @@
+import { listen } from "@tauri-apps/api/event";
 import { useEffect, useState } from "react";
 import { matchWindowsShortcut } from "./keys/keymap";
 import { AboutModal } from "./shell/AboutModal";
@@ -14,6 +15,7 @@ import { PaneContextMenu } from "./shell/PaneContextMenu";
 import { Sidebar } from "./shell/Sidebar";
 import { SplitTree } from "./shell/SplitTree";
 import { TabBar } from "./shell/TabBar";
+import { ToastStack } from "./shell/ToastStack";
 import { Toolbar } from "./shell/Toolbar";
 import { UpdateBanner } from "./shell/UpdateBanner";
 import { UpdateDialog } from "./shell/UpdateDialog";
@@ -24,7 +26,8 @@ import {
 } from "./store/sessionStore";
 import { integrationClient } from "./store/SessionClient";
 import { useLaunchPhase, useSettingsStore } from "./store/settingsStore";
-import { collectPanes, tabDisplayTitle } from "./store/sessionTypes";
+import { collectPanes } from "./store/sessionTypes";
+import { isTauriRuntime } from "./terminal/PtyClient";
 
 const DEFAULT_SIDEBAR_WIDTH = 220;
 const MIN_SIDEBAR_WIDTH = 160;
@@ -142,6 +145,24 @@ export function App() {
       cancelled = true;
     };
   }, [initialized, phase]);
+
+  // System Tray menu actions that need the main window's UI.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const unlisten = listen<{ action: string }>("tray-action", (event) => {
+      switch (event.payload.action) {
+        case "newAgent":
+          useSessionStore.getState().setNewAgentModalOpen(true);
+          break;
+        case "openSettings":
+          void useSettingsStore.getState().openSettings();
+          break;
+      }
+    });
+    return () => {
+      void unlisten.then((fn) => fn());
+    };
+  }, []);
 
   // Global Windows keyboard shortcut router (docs/ARCHITECTURE.md section 4.5).
   useEffect(() => {
@@ -274,10 +295,6 @@ export function App() {
   const section = getFocusedSection(session);
   const tab = getSelectedTab(session);
 
-  useEffect(() => {
-    const label = tab ? tabDisplayTitle(tab) : section?.name ?? "AtlasTerm";
-    document.title = `AtlasTerm — ${label}`;
-  }, [tab, section]);
 
   if (phase === "eula") {
     return (
@@ -395,6 +412,7 @@ export function App() {
       <AboutModal />
       <UpdateDialog />
       <ClipboardWriteModal />
+      <ToastStack />
     </div>
   );
 }

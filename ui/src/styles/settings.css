@@ -317,3 +317,23 @@
 .atlas-settings-override-error {
   grid-column: 2 / -1;
 }
+
+.atlas-settings-number {
+  width: 96px;
+}
+
+.atlas-settings-checklist {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--atlas-space-4);
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.atlas-settings-check {
+  display: flex;
+  align-items: center;
+  gap: var(--atlas-space-6);
+  font-size: 12px;
+}
