@@ -3,46 +3,36 @@ import type { ShortcutAction } from "./keymap";
 export interface ShortcutRow {
   action: string;
   keys: string;
-  /** The `matchWindowsShortcut` action this chord routes to; absent when TerminalManager handles it. */
+  /** The `matchWindowsShortcut` action this row routes to; absent when TerminalManager handles it. */
   shortcut?: ShortcutAction["type"];
 }
 
 /**
- * Read-only shortcut table for Settings ▸ Shortcuts, following docs/ARCHITECTURE.md §4.5.
- * Rows that pair two actions in the doc table are split so each row has one chord.
+ * Read-only shortcut table for Settings ▸ Shortcuts: one row per action row of
+ * the docs/ARCHITECTURE.md §4.5 table, with the same Windows chords. Rows that
+ * pair two actions carry the first action's route.
  */
 export const SHORTCUTS: ShortcutRow[] = [
   { action: "New tab", keys: "Ctrl+Shift+T", shortcut: "newTab" },
-  { action: "Close pane", keys: "Ctrl+Shift+W", shortcut: "closePane" },
-  { action: "Close tab", keys: "Ctrl+Alt+W", shortcut: "closeTab" },
-  { action: "Focus pane left", keys: "Alt+←", shortcut: "focusPaneDirection" },
-  { action: "Focus pane up", keys: "Alt+↑", shortcut: "focusPaneDirection" },
-  { action: "Focus pane right", keys: "Alt+→", shortcut: "focusPaneDirection" },
-  { action: "Focus pane down", keys: "Alt+↓", shortcut: "focusPaneDirection" },
-  { action: "Next tab", keys: "Ctrl+Tab", shortcut: "nextTab" },
-  { action: "Previous tab", keys: "Ctrl+Shift+Tab", shortcut: "prevTab" },
-  { action: "Select tab 1…9", keys: "Alt+1…9", shortcut: "selectTabIndex" },
-  { action: "Next section", keys: "Ctrl+Alt+↓", shortcut: "nextSection" },
-  { action: "Previous section", keys: "Ctrl+Alt+↑", shortcut: "prevSection" },
-  { action: "Layout: 2", keys: "Ctrl+Alt+2", shortcut: "setLayout" },
-  { action: "Layout: 2 stacked", keys: "Ctrl+Alt+Shift+2", shortcut: "setLayout" },
-  { action: "Layout: 3", keys: "Ctrl+Alt+3", shortcut: "setLayout" },
-  { action: "Layout: 4", keys: "Ctrl+Alt+4", shortcut: "setLayout" },
+  { action: "Close pane / Close tab", keys: "Ctrl+Shift+W / Ctrl+Alt+W", shortcut: "closePane" },
+  { action: "Focus pane in direction", keys: "Alt+← ↑ → ↓", shortcut: "focusPaneDirection" },
+  { action: "Next / previous tab", keys: "Ctrl+Tab / Ctrl+Shift+Tab · Alt+1…9", shortcut: "nextTab" },
+  { action: "Next / previous section", keys: "Ctrl+Alt+↓ / Ctrl+Alt+↑", shortcut: "nextSection" },
+  {
+    action: "Layout: 2 / 2 stacked / 3 / 4",
+    keys: "Ctrl+Alt+2 / Ctrl+Alt+Shift+2 / Ctrl+Alt+3 / Ctrl+Alt+4",
+    shortcut: "setLayout",
+  },
   { action: "Expand session", keys: "Ctrl+Shift+Enter", shortcut: "expandSession" },
   { action: "Rename tab", keys: "Ctrl+Shift+R", shortcut: "renameTab" },
   { action: "Jump to next blocked agent", keys: "Ctrl+Alt+B", shortcut: "focusNextBlocked" },
-  { action: "Toggle sidebar", keys: "Ctrl+Alt+S", shortcut: "toggleSidebar" },
-  { action: "Toggle inspector", keys: "Ctrl+Alt+I", shortcut: "toggleInspector" },
+  { action: "Toggle sidebar / inspector", keys: "Ctrl+Alt+S / Ctrl+Alt+I", shortcut: "toggleSidebar" },
   { action: "Show commands (Inspector)", keys: "Ctrl+Alt+C", shortcut: "showCommands" },
   { action: "Save selection as command", keys: "Ctrl+Shift+S", shortcut: "saveSelectionAsCommand" },
-  { action: "New section", keys: "Ctrl+Shift+N", shortcut: "newSection" },
-  { action: "Open folder", keys: "Ctrl+Shift+O" },
-  { action: "New agent", keys: "Ctrl+Alt+N", shortcut: "newAgent" },
-  { action: "New worktree", keys: "Ctrl+Alt+G" },
+  { action: "New section / Open folder", keys: "Ctrl+Shift+N / Ctrl+Shift+O", shortcut: "newSection" },
+  { action: "New agent / New worktree", keys: "Ctrl+Alt+N / Ctrl+Alt+G", shortcut: "newAgent" },
   { action: "Sessions window", keys: "Ctrl+Alt+H", shortcut: "openSessionsWindow" },
   { action: "Settings", keys: "Ctrl+,", shortcut: "openSettings" },
-  { action: "Copy", keys: "Ctrl+Shift+C" },
-  { action: "Paste", keys: "Ctrl+Shift+V" },
-  { action: "Paste selection", keys: "Alt+Shift+V" },
+  { action: "Copy / Paste / Paste selection", keys: "Ctrl+Shift+C / Ctrl+Shift+V / Alt+Shift+V" },
   { action: "Interrupt running process", keys: "Ctrl+Shift+." },
 ];
