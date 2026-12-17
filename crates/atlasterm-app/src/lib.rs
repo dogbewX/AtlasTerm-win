@@ -286,8 +286,6 @@ async fn pane_spawn(
     let cfg = state.config.load();
     ensure_spawn_allowed(state.eula_ok_for(&cfg))?;
     request.output_limit_kb = Some(cfg.command_output_limit_kb);
-    let log_output = cfg.log_command_output;
-    let group_by_folder = cfg.group_sessions_by_folder;
 
     let pane_id_opt = request
         .pane_id
@@ -337,6 +335,8 @@ async fn pane_spawn(
     let registry_for_cmd = Arc::clone(&state.registry);
     let sessions_for_cmd = Arc::clone(&state.sessions);
     let app_for_cmd = app.clone();
+    // Read live so Settings changes apply to already-running panes.
+    let config_for_cmd = Arc::clone(&state.config);
     let command_sink: CommandLogSink = Arc::new(move |pane_id, event| {
         let now = unix_now_secs();
         match &event {
@@ -349,7 +349,7 @@ async fn pane_spawn(
                 if changed {
                     let _ = app_for_cmd.emit("session-updated", payload);
                 }
-                if group_by_folder {
+                if config_for_cmd.load().group_sessions_by_folder {
                     sessions_for_cmd.schedule_folder_reconcile(app_for_cmd.clone());
                 }
             }
@@ -362,7 +362,7 @@ async fn pane_spawn(
                 if let Some(session_id) = registry_for_cmd.shell_session_for_pane(pane_id) {
                     registry_for_cmd
                         .command_log()
-                        .append(&event, &session_id, log_output);
+                        .append(&event, &session_id, config_for_cmd.load().log_command_output);
                     registry_for_cmd.command_log().flush();
                     let _ = app_for_cmd.emit("registry-changed", ());
                 }

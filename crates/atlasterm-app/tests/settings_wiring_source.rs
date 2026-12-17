@@ -60,6 +60,25 @@ fn pane_spawn_honours_shell_integration_and_output_logging_prefs() {
 }
 
 #[test]
+fn pane_command_sink_reads_live_prefs() {
+    let lib = src("lib.rs");
+    let body = fn_body(&lib, "pane_spawn");
+    let sink = &body[body
+        .find("let command_sink")
+        .expect("pane_spawn must build a command sink")..];
+    assert!(
+        sink.contains(".load().group_sessions_by_folder"),
+        "group-by-folder must be read from config when CwdChanged arrives"
+    );
+    assert!(
+        sink.contains(".load().log_command_output"),
+        "log_command_output must be read from config when CommandEnded arrives"
+    );
+    assert!(!body.contains("let group_by_folder"), "no per-spawn group-by-folder snapshot");
+    assert!(!body.contains("let log_output"), "no per-spawn log-output snapshot");
+}
+
+#[test]
 fn pane_host_builds_parser_with_output_limit() {
     let host = src("pane_host.rs");
     assert!(host.contains("with_output_limit"));
