@@ -2,9 +2,9 @@
 //! syncing agent lifecycles into `SessionRegistry`, and executing whole-tree Stop Process.
 
 use atlasterm_core::agents::{
-    compiled_bundled_manifests, split_command_tokens, AgentDetector, AgentExplanation,
-    AgentManifest, AgentObservation, ProcessInfoRecord, ProcessStop, ProcessTreeProvider,
-    StopResult, StopSignal, StopTargets,
+    bundled_manifests, load_user_manifests, merge_manifests, split_command_tokens, AgentDetector,
+    AgentExplanation, AgentManifest, AgentObservation, CompiledManifest, ManifestLoadError,
+    ProcessInfoRecord, ProcessStop, ProcessTreeProvider, StopResult, StopSignal, StopTargets,
 };
 use atlasterm_core::registry::{
     unix_now_secs, SessionEndReason, SessionRegistry, SessionWorkspaceInfo,
@@ -12,12 +12,14 @@ use atlasterm_core::registry::{
 use atlasterm_core::session::MutationOutcome;
 use atlasterm_win::process_stop::WindowsProcessSignaler;
 use atlasterm_win::process_tree::WindowsProcessTree;
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::Emitter;
+use tracing::warn;
 
 use crate::pane_host::PaneRegistry;
 use crate::session_manager::{SessionManager, SessionStatePayload};
@@ -34,6 +36,36 @@ fn epoch_ms_now() -> u64 {
 /// Predicate returning `true` when screen-regex detection may override a pane's agent state.
 /// Returns `false` while a directly reported state holds `ReportPrecedence`.
 pub type DetectionGate = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Result of `agents_reload_manifests`: the active manifest set plus per-file load errors.
+#[derive(Debug, Clone, Serialize)]
+pub struct ManifestReloadResult {
+    pub manifests: Vec<AgentManifest>,
+    pub errors: Vec<ManifestLoadError>,
+}
+
+/// Bundled manifests with user manifests from `dir` merged over them.
+fn merged_manifests(dir: &Path) -> (Vec<AgentManifest>, Vec<ManifestLoadError>) {
+    let bundled = bundled_manifests().expect("bundled manifests must be valid JSON");
+    let (user, errors) = load_user_manifests(dir);
+    (merge_manifests(bundled, user), errors)
+}
+
+fn compile_manifests(manifests: Vec<AgentManifest>) -> Vec<CompiledManifest> {
+    manifests
+        .into_iter()
+        .filter_map(|m| {
+            let id = m.id.clone();
+            match CompiledManifest::compile(m) {
+                Ok(c) => Some(c),
+                Err(err) => {
+                    warn!(manifest = %id, error = %err, "failed compiling agent manifest");
+                    None
+                }
+            }
+        })
+        .collect()
+}
 
 pub struct AgentMonitorService {
     detector: Arc<Mutex<AgentDetector>>,
@@ -55,7 +87,11 @@ impl AgentMonitorService {
         registry: Arc<SessionRegistry>,
     ) -> Self {
         let tree = Arc::new(WindowsProcessTree::new());
-        let manifests = compiled_bundled_manifests();
+        let (merged, errors) = merged_manifests(&atlasterm_win::data_dir().join("agents"));
+        for err in &errors {
+            warn!(file = %err.file, error = %err.message, "skipping user agent manifest");
+        }
+        let manifests = compile_manifests(merged);
         let detector = AgentDetector::new(
             manifests,
             Arc::clone(&tree) as Arc<dyn ProcessTreeProvider>,
@@ -103,6 +139,22 @@ impl AgentMonitorService {
             .iter()
             .map(|c| c.manifest.clone())
             .collect()
+    }
+
+    /// Re-reads user manifests from `dir`, merges them over the bundled set and swaps them into
+    /// the detector.
+    pub fn reload_manifests(&self, dir: &Path) -> ManifestReloadResult {
+        let (merged, errors) = merged_manifests(dir);
+        for err in &errors {
+            warn!(file = %err.file, error = %err.message, "skipping user agent manifest");
+        }
+        let compiled = compile_manifests(merged);
+        let manifests = compiled.iter().map(|c| c.manifest.clone()).collect();
+        self.detector
+            .lock()
+            .expect("detector mutex poisoned")
+            .set_manifests(compiled);
+        ManifestReloadResult { manifests, errors }
     }
 
     /// Starts the 1-second background monitor emitting `"session-updated"` and `"registry-changed"`.
