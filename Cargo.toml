@@ -27,5 +27,5 @@ tracing = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
 vt100 = "0.15"
 portable-pty = "0.8"
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-build = { version = "2", features = [] }
