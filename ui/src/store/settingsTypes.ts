@@ -11,6 +11,7 @@ export type AppearanceMode = "system" | "light" | "dark";
 export type ClipboardTarget = "off" | "selectionBuffer" | "clipboard";
 export type RightClickAction = "contextMenu" | "paste";
 export type AppClipboardWrite = "ask" | "always" | "never";
+export type NotificationStyle = "auto" | "toast_only" | "system_only" | "both" | "off";
 
 export interface MousePreferencesConfig {
   report_mouse_to_apps: boolean;
@@ -41,6 +42,13 @@ export interface AppConfig {
   update_last_check_unix: number | null;
   offered_integrations: string[];
   agent_launch_overrides: Record<string, string[]>;
+  notify_blocked: boolean;
+  notify_done: boolean;
+  notification_style: NotificationStyle;
+  notify_delay_ms: number;
+  sound_enabled: boolean;
+  sound_muted_agents: string[];
+  keep_running_in_tray: boolean;
   [extra: string]: unknown;
 }
 
@@ -132,7 +140,7 @@ export interface ManifestReloadResult {
   errors: ManifestLoadError[];
 }
 
-export type SettingsTab = "general" | "mouse" | "agents" | "shortcuts";
+export type SettingsTab = "general" | "mouse" | "agents" | "notifications" | "shortcuts";
 export type SnippetKind = "powershell" | "bash" | "zsh" | "fish";
 export type DataFolderKind = "themes" | "agents";
 
@@ -165,4 +173,11 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
   update_last_check_unix: null,
   offered_integrations: [],
   agent_launch_overrides: {},
+  notify_blocked: true,
+  notify_done: true,
+  notification_style: "auto",
+  notify_delay_ms: 1500,
+  sound_enabled: true,
+  sound_muted_agents: [],
+  keep_running_in_tray: false,
 };

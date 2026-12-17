@@ -3,12 +3,13 @@
  */
 
 import type { IntegrationStatus } from "../../store/integrationTypes";
-import type { SettingsTab, SnippetKind } from "../../store/settingsTypes";
+import type { NotificationStyle, SettingsTab, SnippetKind } from "../../store/settingsTypes";
 
 export const SETTINGS_TABS: { id: SettingsTab; label: string }[] = [
   { id: "general", label: "General" },
   { id: "mouse", label: "Mouse" },
   { id: "agents", label: "Agents" },
+  { id: "notifications", label: "Notifications" },
   { id: "shortcuts", label: "Shortcuts" },
 ];
 
@@ -67,3 +68,32 @@ export function overrideToText(argv: string[] | undefined): string {
 
 export const CLEAR_HISTORY_CONFIRM_TEXT =
   "Remove all ended sessions from history? Running sessions are kept.";
+
+export const NOTIFICATION_STYLE_OPTIONS: { value: NotificationStyle; label: string }[] = [
+  { value: "auto", label: "Auto" },
+  { value: "toast_only", label: "In-app only" },
+  { value: "system_only", label: "System only" },
+  { value: "both", label: "Both" },
+  { value: "off", label: "Off" },
+];
+
+export const MAX_NOTIFY_DELAY_MS = 10_000;
+
+/** Parses the delay input into an integer in `0..=MAX_NOTIFY_DELAY_MS`; `null` when not a number. */
+export function clampNotifyDelay(raw: string | number): number | null {
+  const value = typeof raw === "number" ? raw : Number(raw.trim());
+  if (!Number.isFinite(value) || (typeof raw === "string" && raw.trim() === "")) {
+    return null;
+  }
+  return Math.min(MAX_NOTIFY_DELAY_MS, Math.max(0, Math.round(value)));
+}
+
+/** Adds or removes `id` from the muted list (case-insensitive), keeping the other entries. */
+export function toggleMutedAgent(list: readonly string[], id: string, muted: boolean): string[] {
+  const rest = list.filter((entry) => entry.toLowerCase() !== id.toLowerCase());
+  return muted ? [...rest, id] : rest;
+}
+
+export function isAgentMuted(list: readonly string[], id: string): boolean {
+  return list.some((entry) => entry.toLowerCase() === id.toLowerCase());
+}

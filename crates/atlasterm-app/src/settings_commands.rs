@@ -301,7 +301,7 @@ pub async fn registry_clear_ended_history(
 // Settings window
 // -----------------------------------------------------------------------------
 
-const SETTINGS_TABS: [&str; 4] = ["general", "mouse", "agents", "shortcuts"];
+const SETTINGS_TABS: [&str; 5] = ["general", "mouse", "agents", "notifications", "shortcuts"];
 
 fn settings_tab(tab: Option<&str>) -> &'static str {
     tab.and_then(|t| {
