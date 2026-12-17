@@ -18,9 +18,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::Emitter;
 use tracing::warn;
 
+use crate::api_host::UiEventSink;
 use crate::pane_host::PaneRegistry;
 use crate::session_manager::{SessionManager, SessionStatePayload};
 
@@ -157,33 +157,31 @@ impl AgentMonitorService {
         ManifestReloadResult { manifests, errors }
     }
 
-    /// Starts the 1-second background monitor emitting `"session-updated"` and `"registry-changed"`.
-    pub fn start(self: &Arc<Self>, app_handle: tauri::AppHandle) {
+    /// Starts the 1-second background monitor thread emitting `"session-updated"` and
+    /// `"registry-changed"` through `ui` (which wakes the native shell).
+    pub fn start(self: &Arc<Self>, ui: Arc<dyn UiEventSink>) {
         let service = Arc::clone(self);
-        tauri::async_runtime::spawn(async move {
-            let mut interval = tokio::time::interval(POLL_INTERVAL);
-            while !service.stopped.load(Ordering::SeqCst) {
-                interval.tick().await;
-                if service.stopped.load(Ordering::SeqCst) {
-                    break;
-                }
-                let svc = Arc::clone(&service);
-                let tick = tokio::task::spawn_blocking(move || {
-                    svc.registry.command_log().flush();
-                    svc.poll_once()
-                })
-                .await
-                .ok();
-                if let Some((maybe_payload, registry_changed)) = tick {
+        let spawned = std::thread::Builder::new()
+            .name("agent-monitor".into())
+            .spawn(move || {
+                while !service.stopped.load(Ordering::SeqCst) {
+                    std::thread::sleep(POLL_INTERVAL);
+                    if service.stopped.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    service.registry.command_log().flush();
+                    let (maybe_payload, registry_changed) = service.poll_once();
                     if let Some(payload) = maybe_payload {
-                        let _ = app_handle.emit("session-updated", payload);
+                        ui.emit_session_updated(&payload);
                     }
                     if registry_changed {
-                        let _ = app_handle.emit("registry-changed", ());
+                        ui.emit_registry_changed();
                     }
                 }
-            }
-        });
+            });
+        if let Err(err) = spawned {
+            warn!(error = %err, "could not start agent monitor thread");
+        }
     }
 
     pub fn stop(&self) {

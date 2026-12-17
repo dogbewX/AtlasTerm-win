@@ -1,5 +1,5 @@
-//! Tauri commands for the first-run launch gate (EULA, Default Folder), durable `config.json`
-//! preferences, custom themes, user agent manifests and the Settings window.
+//! Shell actions for the first-run launch gate (EULA, Default Folder), durable `config.json`
+//! preferences, custom themes, user agent manifests and the Settings window hook.
 
 use atlasterm_core::command_log::{BASH_SNIPPET, FISH_SNIPPET, POWERSHELL_SNIPPET, ZSH_SNIPPET};
 use atlasterm_core::config::{needs_first_launch_prompt, resolve_default_folder, AppConfig};
@@ -11,11 +11,10 @@ use atlasterm_core::theme::{load_custom_themes, AppearanceMode, CustomTheme};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::path::Path;
-use tauri::{
-    AppHandle, Emitter, Manager, State, Theme, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
-};
+use std::sync::Arc;
 
 use crate::agent_monitor::ManifestReloadResult;
+use crate::api_host::{emit_json, UiEventSink};
 use crate::{apply_window_theme, prune_session_history, AppState};
 
 /// Which first-run screen the main window shows, plus the resolved default folder.
@@ -60,35 +59,28 @@ pub(crate) fn launch_state(state: &AppState) -> LaunchState {
     }
 }
 
-fn emit_config(app: &AppHandle, cfg: &AppConfig) {
-    let _ = app.emit("config-changed", cfg);
+fn emit_config(ui: &dyn UiEventSink, cfg: &AppConfig) {
+    emit_json(ui, "config-changed", cfg);
 }
 
 // -----------------------------------------------------------------------------
 // Launch gate
 // -----------------------------------------------------------------------------
-
-#[tauri::command]
-pub fn app_launch_state(state: State<'_, AppState>) -> LaunchState {
-    launch_state(&state)
+pub fn app_launch_state(state: &AppState) -> LaunchState {
+    launch_state(state)
 }
-
-#[tauri::command]
-pub fn eula_accept(app: AppHandle, state: State<'_, AppState>) -> Result<LaunchState, String> {
+pub fn eula_accept(ui: &dyn UiEventSink, state: &AppState) -> Result<LaunchState, String> {
     let cfg = state
         .config
         .update(|cfg| cfg.eula_accepted_version = EULA_VERSION)
         .map_err(|err| err.to_string())?;
-    emit_config(&app, &cfg);
-    Ok(launch_state(&state))
+    emit_config(ui, &cfg);
+    Ok(launch_state(state))
 }
-
-#[tauri::command]
-pub fn app_quit(app: AppHandle) {
-    app.exit(0);
+/// Asks the shell to run `graceful_shutdown` and exit.
+pub fn app_quit(ui: &dyn UiEventSink) {
+    ui.emit_event("app-quit", Value::Null);
 }
-
-#[tauri::command]
 pub fn eula_info() -> EulaInfo {
     EulaInfo {
         version: EULA_VERSION,
@@ -101,38 +93,21 @@ pub fn eula_info() -> EulaInfo {
 // -----------------------------------------------------------------------------
 // Default folder
 // -----------------------------------------------------------------------------
-
-#[tauri::command]
-pub async fn default_folder_pick(
-    window: WebviewWindow,
+/// Shows the native folder picker owned by `owner` (blocking; call on the UI thread).
+pub fn default_folder_pick(
+    owner: Option<isize>,
     start: Option<String>,
 ) -> Result<Option<String>, String> {
-    let owner = window_hwnd(&window);
-    tokio::task::spawn_blocking(move || {
-        let start = start.filter(|s| !s.trim().is_empty());
-        atlasterm_win::shell_ui::pick_folder(owner, start.as_deref().map(Path::new))
-            .map(|picked| picked.map(|p| p.display().to_string()))
-    })
-    .await
-    .map_err(|err| err.to_string())?
-}
-
-#[cfg(windows)]
-fn window_hwnd(window: &WebviewWindow) -> Option<isize> {
-    window.hwnd().ok().map(|h| h.0 as isize)
-}
-
-#[cfg(not(windows))]
-fn window_hwnd(_window: &WebviewWindow) -> Option<isize> {
-    None
+    let start = start.filter(|s| !s.trim().is_empty());
+    atlasterm_win::shell_ui::pick_folder(owner, start.as_deref().map(Path::new))
+        .map(|picked| picked.map(|p| p.display().to_string()))
 }
 
 /// Saves the default folder (`None` = `%USERPROFILE%`) and applies it to the session. On the
 /// first-launch prompt it also points the starter section and pane at it.
-#[tauri::command]
 pub fn default_folder_set(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    ui: &dyn UiEventSink,
+    state: &AppState,
     path: Option<String>,
 ) -> Result<LaunchState, String> {
     let folder = match path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
@@ -159,24 +134,20 @@ pub fn default_folder_set(
     if first_launch {
         payload = state.sessions.apply_first_launch_folder(folder);
     }
-    let _ = app.emit("session-updated", payload);
-    emit_config(&app, &cfg);
-    Ok(launch_state(&state))
+    ui.emit_session_updated(&payload);
+    emit_config(ui, &cfg);
+    Ok(launch_state(state))
 }
 
 // -----------------------------------------------------------------------------
 // Config
 // -----------------------------------------------------------------------------
-
-#[tauri::command]
-pub fn config_get(state: State<'_, AppState>) -> AppConfig {
+pub fn config_get(state: &AppState) -> AppConfig {
     state.config.load()
 }
-
-#[tauri::command]
 pub fn config_update(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    ui: &Arc<dyn UiEventSink>,
+    state: &AppState,
     patch: Map<String, Value>,
 ) -> Result<AppConfig, String> {
     let before = state.config.load();
@@ -191,19 +162,19 @@ pub fn config_update(
             .set_default_shell_id(cfg.default_shell_id.clone());
     }
     if cfg.session_history_days != before.session_history_days {
-        let registry = std::sync::Arc::clone(&state.registry);
+        let registry = Arc::clone(&state.registry);
         let days = cfg.session_history_days;
-        let app_for_prune = app.clone();
-        tauri::async_runtime::spawn_blocking(move || {
+        let ui_for_prune = Arc::clone(ui);
+        std::thread::spawn(move || {
             if prune_session_history(&registry, days) > 0 {
-                let _ = app_for_prune.emit("registry-changed", ());
+                ui_for_prune.emit_registry_changed();
             }
         });
     }
     if cfg.appearance != before.appearance {
-        apply_window_theme(&app, appearance_name(cfg.appearance));
+        apply_window_theme(ui.as_ref(), appearance_name(cfg.appearance));
     }
-    emit_config(&app, &cfg);
+    emit_config(ui.as_ref(), &cfg);
     Ok(cfg)
 }
 
@@ -218,8 +189,6 @@ fn appearance_name(mode: AppearanceMode) -> &'static str {
 // -----------------------------------------------------------------------------
 // Themes, data folders and agents
 // -----------------------------------------------------------------------------
-
-#[tauri::command]
 pub async fn themes_list() -> Result<Vec<CustomTheme>, String> {
     tokio::task::spawn_blocking(|| load_custom_themes(&atlasterm_win::data_dir().join("themes")))
         .await
@@ -227,7 +196,6 @@ pub async fn themes_list() -> Result<Vec<CustomTheme>, String> {
 }
 
 /// Opens `%LOCALAPPDATA%\AtlasTerm\<kind>` in Explorer. Only `themes` and `agents` are allowed.
-#[tauri::command]
 pub fn open_data_folder(kind: String) -> Result<(), String> {
     let sub = match kind.as_str() {
         "themes" => "themes",
@@ -236,26 +204,22 @@ pub fn open_data_folder(kind: String) -> Result<(), String> {
     };
     atlasterm_win::shell_ui::open_folder(&atlasterm_win::data_dir().join(sub))
 }
-
-#[tauri::command]
 pub async fn agents_reload_manifests(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    ui: &dyn UiEventSink,
+    state: &AppState,
 ) -> Result<ManifestReloadResult, String> {
-    let monitor = std::sync::Arc::clone(&state.monitor);
+    let monitor = Arc::clone(&state.monitor);
     let result = tokio::task::spawn_blocking(move || {
         monitor.reload_manifests(&atlasterm_win::data_dir().join("agents"))
     })
     .await
     .map_err(|err| err.to_string())?;
-    let _ = app.emit("manifests-changed", &result);
+    emit_json(ui, "manifests-changed", &result);
     Ok(result)
 }
-
-#[tauri::command]
 pub fn agent_launch_override_set(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    ui: &dyn UiEventSink,
+    state: &AppState,
     manifest_id: String,
     command_line: Option<String>,
 ) -> Result<AppConfig, String> {
@@ -263,15 +227,13 @@ pub fn agent_launch_override_set(
         .config
         .set_launch_override(&manifest_id, command_line.as_deref())
         .map_err(|err| err.to_string())?;
-    emit_config(&app, &cfg);
+    emit_config(ui, &cfg);
     Ok(cfg)
 }
 
 // -----------------------------------------------------------------------------
 // Snippets and history
 // -----------------------------------------------------------------------------
-
-#[tauri::command]
 pub fn shell_integration_snippet(kind: String) -> Result<String, String> {
     match kind.as_str() {
         "powershell" => Ok(POWERSHELL_SNIPPET.to_string()),
@@ -281,19 +243,18 @@ pub fn shell_integration_snippet(kind: String) -> Result<String, String> {
         other => Err(format!("unknown shell kind: {other}")),
     }
 }
-
-#[tauri::command]
 pub async fn registry_clear_ended_history(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    ui: &dyn UiEventSink,
+    state: &AppState,
 ) -> Result<usize, String> {
-    let registry = std::sync::Arc::clone(&state.registry);
+    let registry = Arc::clone(&state.registry);
     let removed = tokio::task::spawn_blocking(move || {
         registry.prune_sessions_older_than(unix_now_secs() + 1.0)
     })
     .await
     .map_err(|err| err.to_string())?;
-    let _ = app.emit("registry-changed", ());
+    // "registry-changed": the Recent panel and Sessions list re-read the registry.
+    ui.emit_registry_changed();
     Ok(removed)
 }
 
@@ -312,33 +273,23 @@ fn settings_tab(tab: Option<&str>) -> &'static str {
     })
     .unwrap_or("general")
 }
-
-#[tauri::command]
+/// Opens (or focuses) the Settings window on `tab`. The native Settings window is not built
+/// yet (#046), so the request goes to the shell as a `settings-window-tab` event, which the
+/// shell treats as a placeholder hook.
 pub fn open_settings_window(
-    app: AppHandle,
+    ui: &dyn UiEventSink,
     tab: Option<String>,
-    theme: Option<String>,
+    _theme: Option<String>,
 ) -> Result<(), String> {
     let tab = settings_tab(tab.as_deref());
-    if let Some(existing) = app.get_webview_window("settings") {
-        let _ = existing.emit("settings-window-tab", tab);
-        let _ = existing.unminimize();
-        let _ = existing.set_focus();
-        return Ok(());
-    }
-
-    let url = format!("index.html?window=settings&tab={tab}");
-    let win_theme = match theme.as_deref() {
-        Some("light") => Theme::Light,
-        _ => Theme::Dark,
-    };
-    WebviewWindowBuilder::new(&app, "settings", WebviewUrl::App(url.into()))
-        .title("AtlasTerm — Settings")
-        .inner_size(760.0, 600.0)
-        .min_inner_size(640.0, 480.0)
-        .theme(Some(win_theme))
-        .build()
-        .map_err(|err| err.to_string())?;
+    // Same contract as the Sessions window: label `settings`, query `window=settings&tab=..`.
+    let label = "settings";
+    let query = format!("window=settings&tab={tab}");
+    emit_json(
+        ui,
+        "settings-window-tab",
+        &serde_json::json!({ "label": label, "query": query, "tab": tab }),
+    );
     Ok(())
 }
 

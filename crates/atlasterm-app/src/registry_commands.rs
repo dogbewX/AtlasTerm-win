@@ -1,4 +1,5 @@
-//! Phase 4 Tauri commands: command log, saved commands, session registry, resume, and Sessions window.
+//! Phase 4 shell services: command log, saved commands, session registry, resume, and the
+//! Sessions window hook. Called in-process by the native shell.
 
 use atlasterm_core::agents::{format_command, ShellQuotingStyle};
 use atlasterm_core::command_log::SelectionToCommand;
@@ -13,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
-use tauri::{AppHandle, Emitter, Manager, State, Theme, WebviewUrl, WebviewWindowBuilder};
 
+use crate::api_host::{emit_json, UiEventSink};
 use crate::session_manager::{SessionManager, SessionStatePayload};
 use crate::AppState;
 
@@ -73,16 +74,8 @@ pub struct ResumeSessionResponse {
     pub resume_line: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ResumePaneCommandEvent {
-    pub(crate) pane_id: String,
-    pub(crate) command: String,
-}
-
-#[tauri::command]
 pub fn commands_for_pane(
-    state: State<'_, AppState>,
+    state: &AppState,
     pane_id: String,
     limit: Option<usize>,
     matching: Option<String>,
@@ -139,10 +132,8 @@ pub fn commands_for_pane(
         saved_source_ids,
     }
 }
-
-#[tauri::command]
 pub fn commands_search(
-    state: State<'_, AppState>,
+    state: &AppState,
     text: String,
     limit: Option<usize>,
     session_id: Option<String>,
@@ -154,9 +145,8 @@ pub fn commands_search(
 }
 
 /// Global history ranked by run frequency (capped at 10) then recency.
-#[tauri::command]
 pub fn registry_ranked_commands(
-    state: State<'_, AppState>,
+    state: &AppState,
     limit: Option<usize>,
     matching: Option<String>,
 ) -> Vec<RankedCommand> {
@@ -165,10 +155,8 @@ pub fn registry_ranked_commands(
         .command_log()
         .ranked_unique_commands(limit.unwrap_or(10), matching.as_deref())
 }
-
-#[tauri::command]
 pub fn saved_commands_list(
-    state: State<'_, AppState>,
+    state: &AppState,
     pane_id: Option<String>,
     section_id: Option<String>,
     agent_kind: Option<String>,
@@ -182,11 +170,9 @@ pub fn saved_commands_list(
         agent_kind.as_deref(),
     )
 }
-
-#[tauri::command]
 pub fn saved_command_save(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    ui: &dyn UiEventSink,
+    state: &AppState,
     input: SaveCommandInput,
 ) -> SavedCommand {
     let saved = state.registry.saved_commands().save(SavedCommand {
@@ -200,23 +186,19 @@ pub fn saved_command_save(
         updated_at: 0.0,
         source_command_id: input.source_command_id,
     });
-    let _ = app.emit("registry-changed", ());
+    ui.emit_registry_changed();
     saved
 }
-
-#[tauri::command]
-pub fn saved_command_delete(app: AppHandle, state: State<'_, AppState>, id: String) -> bool {
+pub fn saved_command_delete(ui: &dyn UiEventSink, state: &AppState, id: String) -> bool {
     let deleted = state.registry.saved_commands().delete(&id);
     if deleted {
-        let _ = app.emit("registry-changed", ());
+        ui.emit_registry_changed();
     }
     deleted
 }
-
-#[tauri::command]
 pub fn saved_command_delete_by_source(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    ui: &dyn UiEventSink,
+    state: &AppState,
     source_command_id: i64,
 ) -> usize {
     let count = state
@@ -224,35 +206,29 @@ pub fn saved_command_delete_by_source(
         .saved_commands()
         .delete_by_source_command_id(source_command_id);
     if count > 0 {
-        let _ = app.emit("registry-changed", ());
+        ui.emit_registry_changed();
     }
     count
 }
-
-#[tauri::command]
 pub fn saved_command_move(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    ui: &dyn UiEventSink,
+    state: &AppState,
     id: String,
     scope: SavedCommandScope,
     owner: Option<String>,
 ) -> Option<SavedCommand> {
     let moved = state.registry.saved_commands().move_scope(&id, scope, owner);
     if moved.is_some() {
-        let _ = app.emit("registry-changed", ());
+        ui.emit_registry_changed();
     }
     moved
 }
-
-#[tauri::command]
-pub fn saved_command_reorder(app: AppHandle, state: State<'_, AppState>, ids: Vec<String>) {
+pub fn saved_command_reorder(ui: &dyn UiEventSink, state: &AppState, ids: Vec<String>) {
     state.registry.saved_commands().reorder(&ids);
-    let _ = app.emit("registry-changed", ());
+    ui.emit_registry_changed();
 }
-
-#[tauri::command]
 pub fn saved_command_run(
-    state: State<'_, AppState>,
+    state: &AppState,
     pane_id: String,
     text: String,
     enter: bool,
@@ -265,23 +241,17 @@ pub fn saved_command_run(
     };
     host.write(payload.as_bytes()).map_err(|err| err.to_string())
 }
-
-#[tauri::command]
 pub fn selection_to_command(selection: String) -> SelectionToCommandPayload {
     let text = SelectionToCommand::strip(&selection);
     let default_name = SelectionToCommand::default_name(&text);
     SelectionToCommandPayload { text, default_name }
 }
-
-#[tauri::command]
-pub fn section_saved_command_count(state: State<'_, AppState>, section_id: String) -> usize {
+pub fn section_saved_command_count(state: &AppState, section_id: String) -> usize {
     state.registry.saved_commands().count_section(&section_id)
 }
-
-#[tauri::command]
 pub fn session_set_section_logging_disabled(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    ui: &dyn UiEventSink,
+    state: &AppState,
     section_id: String,
     disabled: bool,
 ) -> SessionStatePayload {
@@ -299,30 +269,24 @@ pub fn session_set_section_logging_disabled(
             }
         }
     }
-    let _ = app.emit("session-updated", payload.clone());
-    let _ = app.emit("registry-changed", ());
+    ui.emit_session_updated(&payload);
+    ui.emit_registry_changed();
     payload
 }
-
-#[tauri::command]
 pub fn registry_list_sessions(
-    state: State<'_, AppState>,
+    state: &AppState,
     query: Option<SessionQuery>,
 ) -> Vec<SessionRecord> {
     state.registry.list(&query.unwrap_or_default())
 }
-
-#[tauri::command]
 pub fn registry_recent_sessions(
-    state: State<'_, AppState>,
+    state: &AppState,
     limit: Option<usize>,
 ) -> Vec<SessionRecord> {
     state.registry.recent_resumable(limit.unwrap_or(5))
 }
-
-#[tauri::command]
 pub fn registry_pane_session(
-    state: State<'_, AppState>,
+    state: &AppState,
     pane_id: String,
 ) -> Option<SessionRecord> {
     let id = state
@@ -331,48 +295,40 @@ pub fn registry_pane_session(
         .or_else(|| state.registry.shell_session_for_pane(&pane_id))?;
     state.registry.get(&id)
 }
-
-#[tauri::command]
 pub fn registry_rename_session(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    ui: &dyn UiEventSink,
+    state: &AppState,
     id: String,
     title: String,
 ) -> Option<SessionRecord> {
     let updated = state.registry.rename(&id, &title);
     if updated.is_some() {
-        let _ = app.emit("registry-changed", ());
+        ui.emit_registry_changed();
     }
     updated
 }
-
-#[tauri::command]
 pub fn registry_relocate_session(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    ui: &dyn UiEventSink,
+    state: &AppState,
     id: String,
     root: String,
 ) -> Option<SessionRecord> {
     let updated = state.registry.relocate(&id, &root);
     if updated.is_some() {
-        let _ = app.emit("registry-changed", ());
+        ui.emit_registry_changed();
     }
     updated
 }
-
-#[tauri::command]
-pub fn registry_forget_session(app: AppHandle, state: State<'_, AppState>, id: String) -> bool {
+pub fn registry_forget_session(ui: &dyn UiEventSink, state: &AppState, id: String) -> bool {
     let removed = state.registry.forget(&id);
     if removed {
-        let _ = app.emit("registry-changed", ());
+        ui.emit_registry_changed();
     }
     removed
 }
-
-#[tauri::command]
 pub fn registry_resume_session(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    ui: &dyn UiEventSink,
+    state: &AppState,
     id: String,
     pick_target: Option<PickSlotTarget>,
 ) -> Result<ResumeSessionResponse, String> {
@@ -382,11 +338,11 @@ pub fn registry_resume_session(
         &state.pending_shell_resumes,
         &id,
         pick_target,
-        Some(&app),
+        Some(ui),
     )
 }
 
-/// Shared history-session resume helper used by both the `registry_resume_session` Tauri command
+/// Shared history-session resume helper used by both the `registry_resume_session` shell action
 /// and `ApiHost`'s `SessionResumer` implementation.
 pub fn resume_session(
     sessions: &SessionManager,
@@ -394,7 +350,7 @@ pub fn resume_session(
     pending_shell_resumes: &Mutex<HashMap<String, String>>,
     id: &str,
     pick_target: Option<PickSlotTarget>,
-    app: Option<&AppHandle>,
+    ui: Option<&dyn UiEventSink>,
 ) -> Result<ResumeSessionResponse, String> {
     let record = registry
         .get(id)
@@ -434,9 +390,9 @@ pub fn resume_session(
                         changed: m.fill_slot(&pick.tab_id, pick.slot, existing_pane_id),
                         ..MutationOutcome::default()
                     });
-                    if let Some(app) = app {
-                        let _ = app.emit("session-updated", payload.clone());
-                        focus_main_window(app);
+                    if let Some(ui) = ui {
+                        ui.emit_session_updated(&payload);
+                        focus_main_window(ui);
                     }
                     return Ok(ResumeSessionResponse {
                         target: ResumeTarget::FocusPane {
@@ -458,19 +414,13 @@ pub fn resume_session(
         if let Some(ref pid) = new_pane_id {
             bind_resumed_record(registry, pending_shell_resumes, &record, pid);
         }
-        if let Some(app) = app {
-            let _ = app.emit("session-updated", payload.clone());
-            let _ = app.emit("registry-changed", ());
+        if let Some(ui) = ui {
+            ui.emit_session_updated(&payload);
+            ui.emit_registry_changed();
             if let (Some(pid), Some(cmd)) = (&new_pane_id, &resume_line) {
-                let _ = app.emit(
-                    "resume-pane-command",
-                    ResumePaneCommandEvent {
-                        pane_id: pid.clone(),
-                        command: cmd.clone(),
-                    },
-                );
+                ui.emit_resume_pane_command(pid, cmd);
             }
-            focus_main_window(app);
+            focus_main_window(ui);
         }
         return Ok(ResumeSessionResponse {
             target: ResumeTarget::NewTab {
@@ -492,9 +442,9 @@ pub fn resume_session(
                 changed: m.focus_pane(&pane_id),
                 ..MutationOutcome::default()
             });
-            if let Some(app) = app {
-                let _ = app.emit("session-updated", payload.clone());
-                focus_main_window(app);
+            if let Some(ui) = ui {
+                ui.emit_session_updated(&payload);
+                focus_main_window(ui);
             }
             Ok(ResumeSessionResponse {
                 target: ResumeTarget::FocusPane {
@@ -513,19 +463,13 @@ pub fn resume_session(
             if let Some(ref pid) = new_pane_id {
                 bind_resumed_record(registry, pending_shell_resumes, &record, pid);
             }
-            if let Some(app) = app {
-                let _ = app.emit("session-updated", payload.clone());
-                let _ = app.emit("registry-changed", ());
+            if let Some(ui) = ui {
+                ui.emit_session_updated(&payload);
+                ui.emit_registry_changed();
                 if let (Some(pid), Some(cmd)) = (&new_pane_id, &resume_line) {
-                    let _ = app.emit(
-                        "resume-pane-command",
-                        ResumePaneCommandEvent {
-                            pane_id: pid.clone(),
-                            command: cmd.clone(),
-                        },
-                    );
+                    ui.emit_resume_pane_command(pid, cmd);
                 }
-                focus_main_window(app);
+                focus_main_window(ui);
             }
             Ok(ResumeSessionResponse {
                 target: ResumeTarget::NewTab { workspace_id },
@@ -553,19 +497,13 @@ pub fn resume_session(
             if let Some(ref pid) = new_pane_id {
                 bind_resumed_record(registry, pending_shell_resumes, &record, pid);
             }
-            if let Some(app) = app {
-                let _ = app.emit("session-updated", payload.clone());
-                let _ = app.emit("registry-changed", ());
+            if let Some(ui) = ui {
+                ui.emit_session_updated(&payload);
+                ui.emit_registry_changed();
                 if let (Some(pid), Some(cmd)) = (&new_pane_id, &resume_line) {
-                    let _ = app.emit(
-                        "resume-pane-command",
-                        ResumePaneCommandEvent {
-                            pane_id: pid.clone(),
-                            command: cmd.clone(),
-                        },
-                    );
+                    ui.emit_resume_pane_command(pid, cmd);
                 }
-                focus_main_window(app);
+                focus_main_window(ui);
             }
             Ok(ResumeSessionResponse {
                 target: ResumeTarget::NewWorkspace { root },
@@ -600,67 +538,18 @@ fn bind_resumed_record(
     }
 }
 
-fn focus_main_window(app: &AppHandle) {
-    if let Some(main_win) = app.get_webview_window("main") {
-        let _ = main_win.unminimize();
-        let _ = main_win.set_focus();
-    }
+fn focus_main_window(ui: &dyn UiEventSink) {
+    ui.emit_event("focus-main-window", serde_json::Value::Null);
 }
 
-#[tauri::command]
+/// Opens (or focuses) the Sessions window. The native Sessions window is not built yet
+/// (#046), so this forwards the request to the shell as a `sessions-window-params` event; the
+/// shell treats it as a placeholder hook and never crashes on it.
 pub fn open_sessions_window(
-    app: AppHandle,
+    ui: &dyn UiEventSink,
     params: Option<SessionsWindowParams>,
 ) -> Result<(), String> {
     let p = params.unwrap_or_default();
-    if let Some(existing) = app.get_webview_window("sessions") {
-        let _ = existing.emit("sessions-window-params", &p);
-        let _ = existing.unminimize();
-        let _ = existing.set_focus();
-        return Ok(());
-    }
-
-    let mut qs = vec!["window=sessions".to_string()];
-    if let Some(tab) = p.tab.as_deref().filter(|s| !s.is_empty()) {
-        qs.push(format!("tab={}", url_encode(tab)));
-    }
-    if let Some(search) = p.search.as_deref().filter(|s| !s.is_empty()) {
-        qs.push(format!("search={}", url_encode(search)));
-    }
-    if let Some(session_id) = p.session_id.as_deref().filter(|s| !s.is_empty()) {
-        qs.push(format!("sessionId={}", url_encode(session_id)));
-    }
-    if let Some(pick) = &p.pick_target {
-        qs.push(format!("pickSectionId={}", url_encode(&pick.section_id)));
-        qs.push(format!("pickTabId={}", url_encode(&pick.tab_id)));
-        qs.push(format!("pickSlot={}", pick.slot));
-    }
-    let url = format!("index.html?{}", qs.join("&"));
-
-    let win_theme = match p.theme.as_deref() {
-        Some("light") => Theme::Light,
-        _ => Theme::Dark,
-    };
-
-    WebviewWindowBuilder::new(&app, "sessions", WebviewUrl::App(url.into()))
-        .title("AtlasTerm — Sessions")
-        .inner_size(1060.0, 680.0)
-        .min_inner_size(760.0, 460.0)
-        .theme(Some(win_theme))
-        .build()
-        .map_err(|err| err.to_string())?;
-
+    emit_json(ui, "sessions-window-params", &p);
     Ok(())
-}
-
-fn url_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
 }

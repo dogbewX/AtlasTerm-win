@@ -1,4 +1,4 @@
-//! Managed git worktree orchestration shared by the Tauri commands (`worktree_commands.rs`)
+//! Managed git worktree orchestration shared by the native shell actions (`worktree_commands.rs`)
 //! and the `worktree.*` RPC adapter (`api_host.rs`).
 //!
 //! Every git call goes through an injected [`CommandRunner`] and every filesystem change
@@ -54,7 +54,7 @@ pub fn section_env_for_pane(session: &Session, pane_id: &str) -> BTreeMap<String
         .unwrap_or_default()
 }
 
-/// Stable, code-prefixed error string for the Tauri layer (`dirty: 3 uncommitted changes`).
+/// Stable, code-prefixed error string for the shell layer (`dirty: 3 uncommitted changes`).
 pub fn worktree_error_string(err: &WorktreeRuntimeError) -> String {
     match err {
         WorktreeRuntimeError::Git(e) => match e {
