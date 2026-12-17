@@ -155,4 +155,19 @@ describe("Windows keymap", () => {
       }),
     ).toEqual({ type: "openSessionsWindow" });
   });
+
+  it("maps Ctrl+Alt+G to newWorktree only without Shift", () => {
+    expect(
+      matchWindowsShortcut({ key: "g", ctrlKey: true, altKey: true, shiftKey: false }),
+    ).toEqual({ type: "newWorktree" });
+    expect(
+      matchWindowsShortcut({ key: "g", ctrlKey: true, altKey: false, shiftKey: false }),
+    ).toBeNull();
+    expect(
+      matchWindowsShortcut({ key: "G", ctrlKey: true, altKey: false, shiftKey: true }),
+    ).toBeNull();
+    expect(
+      matchWindowsShortcut({ key: "G", ctrlKey: true, altKey: true, shiftKey: true }),
+    ).toBeNull();
+  });
 });

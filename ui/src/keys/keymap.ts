@@ -20,6 +20,7 @@ export type ShortcutAction =
   | { type: "openSessionsWindow" }
   | { type: "newSection" }
   | { type: "newAgent" }
+  | { type: "newWorktree" }
   | { type: "focusNextBlocked" }
   | { type: "interrupt" }
   | { type: "openSettings" };
@@ -70,6 +71,7 @@ export function matchWindowsShortcut(event: KeyEventLike): ShortcutAction | null
       if (key === "h") return { type: "openSessionsWindow" };
       if (key === "b") return { type: "focusNextBlocked" };
       if (key === "n") return { type: "newAgent" };
+      if (key === "g") return { type: "newWorktree" };
     } else if (key === "2" || key === "@" || event.code === "Digit2") {
       return { type: "setLayout", shape: 2, orientation: "vertical" };
     }
