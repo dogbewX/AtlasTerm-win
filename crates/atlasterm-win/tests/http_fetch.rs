@@ -37,7 +37,8 @@ mod http_fetch {
         use super::*;
         use std::io::{Read, Write};
         use std::net::{TcpListener, TcpStream};
-        use std::sync::mpsc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc};
         use std::thread::{self, JoinHandle};
         use std::time::{Duration, Instant};
 
@@ -110,6 +111,52 @@ mod http_fetch {
                 let (n, v) = line.split_once(':')?;
                 n.trim().eq_ignore_ascii_case(name).then(|| v.trim())
             })
+        }
+
+        /// Starts a loopback listener that waits for one connection and returns the first bytes
+        /// the client sends (`None` if no connection arrived). It stops waiting once `stop` is set
+        /// (after one final accept attempt, so a queued connection is never missed) or after 60 s.
+        fn probe_listener() -> (u16, Arc<AtomicBool>, JoinHandle<Option<Vec<u8>>>) {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking listener");
+            let port = listener.local_addr().unwrap().port();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                loop {
+                    let stopping = stop_flag.load(Ordering::SeqCst) || Instant::now() >= deadline;
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            stream.set_nonblocking(false).ok();
+                            stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+                            let mut buf = Vec::new();
+                            let mut chunk = [0u8; 512];
+                            while buf.len() < 2 {
+                                match stream.read(&mut chunk) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                                }
+                            }
+                            let _ = stream.shutdown(std::net::Shutdown::Both);
+                            return Some(buf);
+                        }
+                        Err(_) if stopping => return None,
+                        Err(_) => thread::sleep(Duration::from_millis(20)),
+                    }
+                }
+            });
+            (port, stop, handle)
+        }
+
+        fn redirect_response(location: String) -> Vec<u8> {
+            response(
+                "302 Found",
+                &[("Location", location), ("Content-Length", "0".to_string())],
+                b"",
+            )
         }
 
         const MANIFEST: &[u8] =
@@ -297,6 +344,67 @@ mod http_fetch {
             assert!(elapsed < Duration::from_secs(45), "timeout took {elapsed:?}");
             let _ = stop_tx.send(());
             let _ = server.join();
+        }
+
+        #[test]
+        fn follows_http_to_http_redirect() {
+            let (target, server_b) = one_shot_server(fixed_response("200 OK", MANIFEST));
+            let (base, server_a) =
+                one_shot_server(redirect_response(format!("{target}/versions.json")));
+            let (status, body) =
+                fetch_with_deadline(format!("{base}/versions.json"), Duration::from_secs(30))
+                    .expect("redirect is followed");
+            assert_eq!(status, 200);
+            assert_eq!(body, MANIFEST);
+            server_a.join().unwrap();
+            let head = server_b.join().unwrap();
+            let request_line = head.lines().next().unwrap_or_default();
+            assert!(
+                request_line.starts_with("GET /versions.json "),
+                "unexpected request line at redirect target: {request_line:?}"
+            );
+        }
+
+        #[test]
+        fn follows_http_to_https_redirect() {
+            let (port_b, stop, probe) = probe_listener();
+            let (base, server_a) = one_shot_server(redirect_response(format!(
+                "https://127.0.0.1:{port_b}/versions.json"
+            )));
+            let result =
+                fetch_with_deadline(format!("{base}/versions.json"), Duration::from_secs(45));
+            stop.store(true, Ordering::SeqCst);
+            server_a.join().unwrap();
+            let first = probe
+                .join()
+                .unwrap()
+                .expect("redirect target received no connection; HTTPS redirect not followed");
+            assert!(
+                first.len() >= 2 && first[0] == 0x16 && first[1] == 0x03,
+                "expected a TLS handshake record at the HTTPS target, got {first:02x?}"
+            );
+            assert!(
+                result.is_err(),
+                "TLS handshake to a plain listener must fail, got {result:?}"
+            );
+        }
+
+        #[test]
+        #[ignore = "needs network: real HTTPS origin"]
+        fn refuses_https_to_http_redirect() {
+            // httpbin.org rejects redirect targets that resolve to loopback or private addresses
+            // (403 "redirect target is an internal address"), so the plain-HTTP target is a
+            // public httpbin endpoint with a distinctive status: following the redirect would
+            // return 299, refusing it returns the bare 302 or an Err.
+            let url = "https://httpbin.org/redirect-to?url=http%3A%2F%2Fhttpbin.org%2Fstatus%2F299&status_code=302";
+            let result = fetch_with_deadline(url.to_string(), Duration::from_secs(60));
+            if let Ok((status, _)) = result {
+                assert_ne!(status, 299, "HTTPS-to-HTTP redirect was followed");
+                assert!(
+                    (300..400).contains(&status),
+                    "expected the 3xx to be returned unfollowed, got status {status}"
+                );
+            }
         }
     }
 }
