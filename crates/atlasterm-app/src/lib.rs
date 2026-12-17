@@ -3,16 +3,19 @@
 pub mod agent_monitor;
 pub mod api_host;
 pub mod integration_commands;
+pub mod notifications;
 pub mod pane_host;
 pub mod pty_protocol;
 pub mod registry_commands;
 pub mod session_manager;
 pub mod settings_commands;
+pub mod tray;
 pub mod update_service;
 pub mod worktree_commands;
 pub mod worktree_service;
 
 use agent_monitor::AgentMonitorService;
+use notifications::NotificationService;
 use atlasterm_core::agents::{
     build_launch_command, format_command, AgentExplanation, AgentManifest, ShellQuotingStyle,
     StopResult, StopSignal, StopTargets,
@@ -44,6 +47,7 @@ pub struct AppState {
     pub sessions: Arc<SessionManager>,
     pub registry: Arc<SessionRegistry>,
     pub monitor: Arc<AgentMonitorService>,
+    pub notifications: Arc<NotificationService>,
     pub event_hub: Arc<ApiEventHub>,
     pub api_router: Mutex<Option<Arc<ApiRouter>>>,
     pub pipe_server: Mutex<Option<PipeServerHandle>>,
@@ -136,6 +140,7 @@ impl Default for AppState {
             sessions,
             registry,
             monitor,
+            notifications: Arc::new(NotificationService::for_app(Arc::clone(&config))),
             event_hub,
             api_router: Mutex::new(None),
             pipe_server: Mutex::new(None),
@@ -529,6 +534,11 @@ fn agent_explain(state: State<'_, AppState>, pane_id: String) -> Option<AgentExp
 #[tauri::command]
 fn agent_mark_seen(state: State<'_, AppState>, pane_id: String) -> SessionStatePayload {
     state.monitor.mark_seen(&pane_id)
+}
+
+#[tauri::command]
+fn notification_test(state: State<'_, AppState>) {
+    state.notifications.show_test();
 }
 
 #[tauri::command]
@@ -955,11 +965,28 @@ pub fn run() {
         .setup(|app| {
             let state = app.state::<AppState>();
             let handle = app.handle().clone();
+            atlasterm_win::toast::set_app_user_model_id(&app.config().identifier);
+            if let Err(err) = tray::create_tray(&handle) {
+                warn!(error = %err, "failed to create tray icon");
+            }
+            state.notifications.start(handle.clone());
             state.monitor.start(handle.clone());
             api_host::start_pipe_server(&state, handle);
             integration_commands::spawn_startup_refresh();
             state.updates.start(app.handle().clone());
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let keep = window.state::<AppState>().config.load().keep_running_in_tray;
+                if keep {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_info,
@@ -975,6 +1002,7 @@ pub fn run() {
             agent_explain,
             agent_mark_seen,
             agent_focus_next_blocked,
+            notification_test,
             agent_launch_command,
             pane_processes,
             pane_stop_process,
@@ -1073,6 +1101,7 @@ pub fn run() {
         if let RunEvent::Exit = event {
             let state = app_handle.state::<AppState>();
             state.monitor.stop();
+            state.notifications.stop();
             if let Some(handle) = state
                 .pipe_server
                 .lock()
