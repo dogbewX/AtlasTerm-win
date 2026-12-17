@@ -1,9 +1,10 @@
 //! Windows OS integration layer for AtlasTerm-Win.
 //!
 //! Implements ConPTY hosting, Win32 process-tree/PEB snapshots, foreground
-//! descendant process stop, Named Pipe IPC, Windows path conventions, and user
-//! `PATH` registration.
+//! descendant process stop, Named Pipe IPC, Windows path conventions, user
+//! `PATH` registration, and the native Win32 clipboard.
 
+pub mod clipboard;
 pub mod conpty;
 pub mod git_probe;
 pub mod git_runner;
