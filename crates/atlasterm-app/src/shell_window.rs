@@ -23,7 +23,30 @@ pub fn run(_state: crate::AppState) -> i32 {
 /// Pure helpers shared by the shell (no HWND), unit-tested below.
 pub mod logic {
     use atlasterm_core::agents::AgentState;
+    use atlasterm_core::config::AppConfig;
     use atlasterm_core::session::{Session, Workspace};
+    use atlasterm_win::tray::{close_action, CloseAction};
+
+    /// What `WM_CLOSE` on the main window does.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CloseDecision {
+        /// Let the window close; the message loop ends and `graceful_shutdown` runs.
+        Close,
+        /// Hide the window and keep panes running in the tray.
+        HideToTray,
+    }
+
+    /// `quitting` (tray *Quit AtlasTerm*, File > Exit) always closes; otherwise
+    /// `keep_running_in_tray` decides via [`close_action`].
+    pub fn close_decision(quitting: bool, config: &AppConfig) -> CloseDecision {
+        if quitting {
+            return CloseDecision::Close;
+        }
+        match close_action(config) {
+            CloseAction::HideToTray => CloseDecision::HideToTray,
+            CloseAction::Shutdown => CloseDecision::Close,
+        }
+    }
 
     /// Rolled-up attention state of a set of agent states: Blocked > Working > Done > Idle.
     pub fn rollup<I: IntoIterator<Item = AgentState>>(states: I) -> Option<AgentState> {
@@ -125,7 +148,7 @@ mod imp {
     };
     use atlasterm_win::terminal_painter::{paint_terminal, ScrollbackInfo, TermCell, TermFrame};
     use atlasterm_win::tray::{
-        close_action, decode_tray_callback, hide_window, restore_window, tray_command_close_action,
+        decode_tray_callback, hide_window, restore_window, tray_command_close_action,
         window_shown, CloseAction, TrayIcon, TrayMouse, WM_ATLAS_TRAY,
     };
     use serde_json::{json, Value};
@@ -3102,15 +3125,12 @@ mod imp {
         }
 
         fn can_close(&mut self) -> bool {
-            if self.quitting {
-                return true;
-            }
-            match close_action(&self.state.config.load()) {
-                CloseAction::HideToTray => {
+            match logic::close_decision(self.quitting, &self.state.config.load()) {
+                logic::CloseDecision::HideToTray => {
                     hide_window(self.hwnd());
                     false
                 }
-                CloseAction::Shutdown => true,
+                logic::CloseDecision::Close => true,
             }
         }
     }
@@ -3142,6 +3162,10 @@ mod imp {
 mod tests {
     use super::logic::*;
     use atlasterm_core::agents::AgentState;
+    use atlasterm_core::config::AppConfig;
+    use atlasterm_core::notify::{build_tray_menu, TrayCommand, TrayEntry};
+    use atlasterm_core::session::Session;
+    use atlasterm_win::tray::{tray_command_close_action, CloseAction};
 
     #[test]
     fn rollup_prefers_blocked_then_working() {
@@ -3168,5 +3192,48 @@ mod tests {
         assert_eq!(stop_countdown_label("node", 9_001), "Stopping node \u{00B7} 10s");
         assert!(!force_kill_needs_confirmation(3));
         assert!(force_kill_needs_confirmation(4));
+    }
+
+    fn config(keep_running_in_tray: bool) -> AppConfig {
+        AppConfig {
+            keep_running_in_tray,
+            ..AppConfig::default()
+        }
+    }
+
+    #[test]
+    fn close_hides_to_tray_when_keep_running_in_tray() {
+        assert_eq!(close_decision(false, &config(true)), CloseDecision::HideToTray);
+    }
+
+    #[test]
+    fn close_shuts_down_without_keep_running_in_tray() {
+        assert_eq!(close_decision(false, &config(false)), CloseDecision::Close);
+        assert_eq!(close_decision(false, &AppConfig::default()), CloseDecision::Close);
+    }
+
+    #[test]
+    fn quitting_bypasses_keep_running_in_tray() {
+        assert_eq!(close_decision(true, &config(true)), CloseDecision::Close);
+        assert_eq!(close_decision(true, &config(false)), CloseDecision::Close);
+    }
+
+    #[test]
+    fn tray_quit_row_leads_to_shutdown_even_with_keep_running_in_tray() {
+        let session: Session = serde_json::from_str("{}").expect("empty session");
+        let entries = build_tray_menu(&session);
+        let quit_id = entries
+            .iter()
+            .find_map(|e| match e {
+                TrayEntry::Action { id, label, .. } if label == "Quit AtlasTerm" => Some(id.clone()),
+                _ => None,
+            })
+            .expect("tray menu has a Quit AtlasTerm row");
+        let cmd = TrayCommand::from_menu_id(&quit_id).expect("Quit row maps to a command");
+        assert_eq!(cmd, TrayCommand::Quit);
+        assert_eq!(tray_command_close_action(&cmd), Some(CloseAction::Shutdown));
+        assert_eq!(tray_command_close_action(&TrayCommand::Open), None);
+        // `quit()` sets `quitting`, so the follow-up WM_CLOSE closes instead of hiding.
+        assert_eq!(close_decision(true, &config(true)), CloseDecision::Close);
     }
 }

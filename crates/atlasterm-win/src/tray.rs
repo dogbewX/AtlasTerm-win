@@ -287,4 +287,19 @@ mod tests {
         );
         assert_eq!(tray_command_for_id(&entries, 1), None);
     }
+
+    #[test]
+    fn close_action_hides_to_tray_only_when_keep_running_in_tray() {
+        let keep = AppConfig {
+            keep_running_in_tray: true,
+            ..AppConfig::default()
+        };
+        assert_eq!(close_action(&keep), CloseAction::HideToTray);
+        let close = AppConfig {
+            keep_running_in_tray: false,
+            ..AppConfig::default()
+        };
+        assert_eq!(close_action(&close), CloseAction::Shutdown);
+        assert_eq!(close_action(&AppConfig::default()), CloseAction::Shutdown);
+    }
 }
