@@ -174,4 +174,73 @@ mod tests {
         let result = sender.show("<not-xml".to_string(), Box::new(|| {}));
         assert!(result.is_err());
     }
+
+    #[test]
+    fn toast_error_display_matches_messages() {
+        assert_eq!(
+            ToastError::Unsupported.to_string(),
+            "native toasts are not supported on this platform"
+        );
+        assert_eq!(ToastError::ThreadUnavailable.to_string(), "toast thread unavailable");
+        assert_eq!(ToastError::Failed("x".to_string()).to_string(), "toast failed: x");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn toast_invalid_xml_returns_failed_and_never_activates() {
+        use std::sync::Arc;
+
+        let sender = ToastSender::new("com.atlasterm.windows.test");
+        for xml in ["<not-xml", ""] {
+            let activated = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&activated);
+            let result = sender.show(
+                xml.to_string(),
+                Box::new(move || flag.store(true, Ordering::SeqCst)),
+            );
+            assert!(matches!(result, Err(ToastError::Failed(_))), "{xml:?}: {result:?}");
+            assert!(!activated.load(Ordering::SeqCst), "{xml:?}: activation ran");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn toast_sender_without_thread_returns_thread_unavailable() {
+        let sender = ToastSender { tx: None };
+        let result = sender.show("<not-xml".to_string(), Box::new(|| {}));
+        assert_eq!(result, Err(ToastError::ThreadUnavailable));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn toast_thread_survives_repeated_failures() {
+        use std::time::{Duration, Instant};
+
+        let sender = ToastSender::new("com.atlasterm.windows.test");
+        for i in 0..3 {
+            let started = Instant::now();
+            let result = sender.show("<not-xml".to_string(), Box::new(|| {}));
+            let elapsed = started.elapsed();
+            assert!(matches!(result, Err(ToastError::Failed(_))), "call {i}: {result:?}");
+            assert!(elapsed < Duration::from_secs(2), "call {i} took {elapsed:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn toast_failed_show_sets_warned() {
+        let sender = ToastSender::new("com.atlasterm.windows.test");
+        let result = sender.show("<not-xml".to_string(), Box::new(|| {}));
+        assert!(result.is_err());
+        assert!(WARNED.load(Ordering::Relaxed));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn toast_show_is_unsupported_off_windows() {
+        set_app_user_model_id("com.atlasterm.windows.test");
+        let sender = ToastSender::new("com.atlasterm.windows.test");
+        let result = sender.show("<not-xml".to_string(), Box::new(|| {}));
+        assert_eq!(result, Err(ToastError::Unsupported));
+    }
 }
