@@ -1,21 +1,23 @@
-# Parity Specifications (`AtlasTerm-win` ↔ macOS `AtlasTerm` `v2.0.6`+)
+# Specifications (`AtlasTerm-win` — Pure Native Windows Edition)
 
-One spec per `aiFactory` job, closing every gap between `AtlasTerm-win` (Phases 1–4 baseline) and macOS `AtlasTerm` `v2.0.6` (plus the remaining macOS specs `06`, `07`, `09`, `19`). Reference macOS source and specs live read-only at `C:\workspaces\AtlasTerm`.
+One spec per `aiFactory` job. Reference macOS source and specs live read-only at `C:\workspaces\AtlasTerm`.
 
-## Dependency Graph
+## Milestone 1: Pure Native Backend & Parity Engine (Merged: `01`–`06`)
+Specs `01` through `06` built the complete headless Rust domain (`atlasterm-core`), Win32 OS integrations (`atlasterm-win`), Named Pipe RPC server, standalone `atlas.exe` CLI, bundled agent hooks, `config.json`, EULA gate logic, `AtlasSuite` update checker, notification policy, and managed git worktrees.
+
+## Milestone 2: 100% Pure Native Win32 + Direct2D + DirectWrite Desktop App (`07`–`11`)
+Eliminates `tauri`, `WebView2`, `portable-pty`, Node.js/npm, React, Vite, and `xterm.js` (`ui/`) completely, replacing them with a fast, lightweight (~4 MB), zero-third-party-UI-framework native Windows application rendered directly with **Win32 + Direct2D + DirectWrite** via Microsoft's official `windows` crate.
 
 ```text
-01-mac-v206-drift-sync ─────────────────────────────┐
-                                                    ├──► 04-settings-eula-and-updates ──► 05-notifications-and-system-tray
-02-ipc-router-and-atlas-cli ──► 03-agent-hooks-and-path-install ─┤
-                                                    └──► 06-git-worktrees-and-bootstrap
+07-native-conpty-and-vt-surface ────────────┐
+                                            ├──► 09-native-main-shell-and-tauri-removal ──► 10-native-sessions-settings-and-modals ──► 11-native-polish-docs-and-release-packaging
+08-direct2d-directwrite-engine-and-ui-kit ──┘
 ```
 
-| Spec | Scope | macOS Parity Targets |
-|---|---|---|
-| `01-mac-v206-drift-sync.md` | SQLite Migration v5 & global ranked command history, Inspector Commands order + saved bookmark delete/undo, Sidebar 3s press-and-hold rename, PEB `ATLASTERM_AGENT` env reader, negative screen fixtures | Mac `v2.0.3`–`v2.0.6` changelog & Specs `13`, `20`, `26`, `27`, `29` |
-| `02-ipc-router-and-atlas-cli.md` | Named Pipe IPC server/client (`\\.\pipe\atlasterm-<user>`), full NDJSON `APIRouter` + `APIEventHub`, short public IDs (`w1`, `w1:t2`, `w1:p3`), standalone `atlas.exe` CLI + offline SQLite queries, `docs/agent-skill/ATLASTERM.md` | Specs `11`, `12`, `16`, `27`, `29`, `30` |
-| `03-agent-hooks-and-path-install.md` | Bundled agent hook targets (`claude`, `codex`, `antigravity`, `copilot`) with zero-shell-dependency `atlas.exe` invocation, `HKCU\Environment` `PATH` installer, `atlas integration` CLI, first-launch Integration Offer modal | Specs `10`, `14`, `18`, `23` |
-| `04-settings-eula-and-updates.md` | Durable `config.json` preferences, first-run Atlas Suite EULA gate + About credits, first-launch Default Folder prompt, Settings window (`General`, `Mouse`, `Agents`, `Shortcuts`), `AtlasSuite` `versions.json` Update Checker + 28pt Update Banner + `scripts/sync-suite.ps1` | Specs `08`, `15`, `28` & Mac `v2.0.6` LicenseGate |
-| `05-notifications-and-system-tray.md` | `NotificationPolicy` (background/unfocused `blocked`/`done` transitions, delay & coalescing), stackable in-app `ToastView` + Windows Toast notifications + audio cues, Windows System Tray icon/menu & blocked badge | Specs `06`, `09` |
-| `06-git-worktrees-and-bootstrap.md` | `GitWorktrees` (`list`/`create`/`remove`/`status`), `WorktreeBootstrap` (`.atlasterm.yaml` / `.aifactory/project.yaml` `copy`, junction/symlink `link`, `setup`, `env`), `New Worktree…` (`Ctrl+Alt+G`) & `Remove Worktree…` modals, `atlas worktree` CLI/RPC | Specs `07`, `19` |
+| Spec | Scope |
+|---|---|
+| `07-native-conpty-and-vt-surface.md` | Direct Win32 `CreatePseudoConsole` (`HPCON`) + Job Objects (removing `portable-pty`), 5,000-line rich VT `RenderCell` surface snapshot, pure selection model, Win32 key/mouse VT encoders, native Win32 clipboard + X11 selection buffer |
+| `08-direct2d-directwrite-engine-and-ui-kit.md` | Per-Monitor-V2 DPI Win32 window host (`0%` idle CPU event-driven message loop), Direct2D + DirectWrite ClearType renderer, pure-Rust `ui_kit` (`UiPalette`, `HitRegistry`, `HoldTracker`, `TextInputState`, `ScrollState`), high-FPS Direct2D terminal cell painter |
+| `09-native-main-shell-and-tauri-removal.md` | Complete 3-column Direct2D main shell (`UpdateBanner`, `Toolbar`, `Sidebar` with 3s press-and-hold rename & `Recent`, `TabBar`, `SplitTree` & `2/3/4` grids, `Inspector` `Info` + `Commands`, `ToastStack`), native Win32 `HMENU` menu bar & `Shell_NotifyIconW` system tray, **deletion of `ui/`, `tauri`, and `tauri-build`**, pure-Cargo `scripts/check.ps1` & `scripts/release.ps1` |
+| `10-native-sessions-settings-and-modals.md` | Native blocking `LicenseGate` (Atlas Suite EULA), `DefaultFolder` & `IntegrationOffer` modals, `New/Remove Section`, `New Agent`, `New/Remove Worktree`, `Multiline Paste` & `OSC 52` prompts, dedicated native Win32 + Direct2D `Sessions` (`Ctrl+Alt+H`) and `Settings` (`Ctrl+,`) windows |
+| `11-native-polish-docs-and-release-packaging.md` | Win32 `IMM32` IME cursor positioning, multi-monitor `WINDOWPLACEMENT` persistence, embedded Win32 `.ico` & PerMonitorV2 DPI manifest, zero-WebView/zero-Node docs & Inno Setup release verification |
