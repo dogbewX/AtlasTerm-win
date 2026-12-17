@@ -101,7 +101,17 @@ fn toast_thread(aumid: String, rx: std::sync::mpsc::Receiver<ToastRequest>) {
     use std::collections::VecDeque;
     use windows::core::HSTRING;
     use windows::UI::Notifications::{ToastNotification, ToastNotifier};
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    use windows::Win32::System::Com::{CoIncrementMTAUsage, CoInitializeEx, COINIT_MULTITHREADED};
+
+    // windows-rs caches agile activation factories (e.g. `XmlDocument`) process-wide.
+    // Pin the MTA for the process lifetime so a toast thread exiting never tears the
+    // apartment down under those cached pointers (which crashed the next toast thread).
+    static MTA_PINNED: std::sync::Once = std::sync::Once::new();
+    MTA_PINNED.call_once(|| {
+        if let Err(err) = unsafe { CoIncrementMTAUsage() } {
+            tracing::warn!("CoIncrementMTAUsage failed: {err}");
+        }
+    });
 
     let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     if init.is_err() {
@@ -120,6 +130,13 @@ fn toast_thread(aumid: String, rx: std::sync::mpsc::Receiver<ToastRequest>) {
             }
         });
         let _ = req.reply.send(result.map_err(|err| ToastError::Failed(err.to_string())));
+    }
+
+    // Release every WinRT object before leaving the apartment, then balance `CoInitializeEx`.
+    drop(alive);
+    drop(notifier);
+    if init.is_ok() {
+        unsafe { windows::Win32::System::Com::CoUninitialize() };
     }
 }
 

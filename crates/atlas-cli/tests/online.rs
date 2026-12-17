@@ -15,12 +15,16 @@ use atlasterm_win::pipe_server::{PipeServer, RequestHandler};
 use serde_json::json;
 
 fn unique_pipe() -> String {
+    // Tests run on parallel threads; the clock alone can repeat, and a second
+    // first-instance pipe with the same name fails with "Access is denied".
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!(
-        r"\\.\pipe\atlasterm-cli-test-{}-{nanos}",
+        r"\\.\pipe\atlasterm-cli-test-{}-{seq}-{nanos}",
         std::process::id()
     )
 }

@@ -1,10 +1,12 @@
 //! Windows OS integration layer for AtlasTerm-Win.
 //!
 //! Implements ConPTY hosting, Win32 process-tree/PEB snapshots, foreground
-//! descendant process stop, Named Pipe IPC, Windows path conventions, and user
-//! `PATH` registration, plus the native Win32 + Direct2D/DirectWrite window host and
-//! painters (`d2d_window`, `d2d_painter`, `terminal_painter`).
+//! descendant process stop, Named Pipe IPC, Windows path conventions, user
+//! `PATH` registration, the native Win32 clipboard, plus the native Win32 +
+//! Direct2D/DirectWrite window host and painters (`d2d_window`, `d2d_painter`,
+//! `terminal_painter`).
 
+pub mod clipboard;
 pub mod conpty;
 #[cfg(windows)]
 pub mod d2d_painter;
