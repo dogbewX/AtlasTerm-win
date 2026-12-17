@@ -392,4 +392,41 @@ mod tests {
         assert_eq!(y, 0.0);
         assert!(h > 0.0 && h < 400.0);
     }
+
+    #[test]
+    fn scrollbar_thumb_mid_scrollback() {
+        let eps = 1e-3;
+        let mid = ScrollbackInfo {
+            offset: 50,
+            history: 100,
+        };
+        let (y, h) = scrollbar_thumb(mid, 20, 400.0).unwrap();
+        assert!((h - 400.0 * 20.0 / 120.0).abs() < eps, "h = {h}");
+        assert!((h - 66.667).abs() < eps, "h = {h}");
+        assert!((y - (400.0 - h) * 50.0 / 100.0).abs() < eps, "y = {y}");
+        assert!((y - 166.667).abs() < eps, "y = {y}");
+        assert!(0.0 < y);
+        assert!(y + h < 400.0);
+    }
+
+    #[test]
+    fn scrollbar_thumb_short_history() {
+        let eps = 1e-3;
+        let cases = [(5usize, 0.0f32), (2, 48.0), (1, 64.0)];
+        for (offset, expected_y) in cases {
+            let info = ScrollbackInfo { offset, history: 5 };
+            let (y, h) = scrollbar_thumb(info, 20, 400.0).unwrap();
+            assert!((h - 320.0).abs() < eps, "offset {offset}: h = {h}");
+            assert!((y - expected_y).abs() < eps, "offset {offset}: y = {y}");
+            assert!(h <= 400.0);
+            assert!(y >= 0.0);
+            assert!(y + h <= 400.0 + eps);
+        }
+        let top = ScrollbackInfo {
+            offset: 5,
+            history: 5,
+        };
+        let (y, _) = scrollbar_thumb(top, 20, 400.0).unwrap();
+        assert_eq!(y, 0.0);
+    }
 }
