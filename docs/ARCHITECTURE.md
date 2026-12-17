@@ -157,9 +157,19 @@ AtlasTerm-win/
 - **Data directory:** `%LOCALAPPDATA%\AtlasTerm\`
   - `session.json` + `session-snapshots/` + `session-backups/`
   - `sessions.db` (SQLite WAL, exact 5-migration schema parity: `agent_sessions`, `shell_commands`, `saved_commands`)
-  - `config.json` (replaces macOS `UserDefaults` + bookmarks)
+  - `config.json` (replaces macOS `UserDefaults` + bookmarks) + `config-backups/` (newest 3 corrupt copies)
   - `shell-integration/` (generated shims)
   - `bin\atlas.exe` (added to User `PATH` via `HKCU\Environment`)
+- **`config.json` preferences** (`atlasterm-core::config`, snake_case keys on disk, over Tauri IPC and in the TS mirror; unknown keys are kept on save):
+  - `eula_accepted_version`, `default_folder`, `default_shell_id`
+  - `appearance` (`system`/`light`/`dark`), `terminal_theme` (`match` or a theme id), `font_family`, `font_size` (9–28)
+  - `group_sessions_by_folder`, `name_new_sessions`, `shell_integration`, `log_command_output`, `command_output_limit_kb` (8/32/128), `session_history_days` (0/30/90/365)
+  - `mouse` { `report_mouse_to_apps`, `copy_on_select`, `middle_click_paste`, `right_click`, `allow_app_clipboard_write`, `warn_on_multiline_paste` }
+  - `update_automatically_check`, `update_skipped_version`, `update_last_check_unix`
+  - `offered_integrations` (shared with the agent hook offer, `integrations::offer`), `agent_launch_overrides`
+  - Ownership rule: `ConfigStore` re-reads the file from disk before every write (temp file + rename), so a key written by another writer between calls — for example `offered_integrations` from the integration offer — is never lost. Settings patches reject the Rust-owned keys `eula_accepted_version`, `offered_integrations`, `update_last_check_unix` and `agent_launch_overrides`; only their dedicated functions write them.
+- **EULA gate:** the Atlas Suite End User License Agreement (`crates/atlasterm-core/assets/eula/atlas-suite-eula.md`, `EULA_VERSION = 1`) is shown on first launch before any shell spawns; until it is accepted `pane_spawn` fails with `license agreement not accepted`. Accepting stores `eula_accepted_version`; quitting exits without saving the session. Automated launches pass `--accept-eula` or set `ATLASTERM_ACCEPT_EULA=1`, which count as accepted for that process only and are never written to `config.json`. Tests never launch the GUI; they cover the gate through `atlasterm-core::eula` unit tests.
+- **Update notice:** the app reads `https://raw.githubusercontent.com/dogbewX/AtlasSuite/main/versions.json` (at most 64 KB; 5 s after launch, then every 24 h, 1 h backoff after a failure, 404 = up to date) and uses `apps.atlasterm.windows` (`version`, `released`, `installer`, optional `zip`), falling back to flat `exe`/`msi`/`win_zip`; the mac `dmg` is never used. Download URLs must be `https://github.com/dogbewX/AtlasSuite/...`. A launch or manual check shows a dialog, a scheduled one the 28 pt banner. The app only opens the allow-listed URL in the browser and never downloads or installs updates itself. Releases are published with `scripts/sync-suite.ps1` ([RELEASING.md](RELEASING.md)).
 - **Local IPC:** Windows Named Pipe `\\.\pipe\atlasterm-<username>` (configurable via `ATLASTERM_SOCKET`), carrying newline-delimited JSON-RPC + `events.subscribe` streaming.
 - **Agent Hooks on Windows:**
   - Resolve `%USERPROFILE%` (and env overrides `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`).
