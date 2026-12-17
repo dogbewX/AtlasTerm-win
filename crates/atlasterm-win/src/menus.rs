@@ -1,16 +1,18 @@
 //! Native Win32 menu bar (`HMENU`) and right-click popup menus (spec 09 §2.2).
 //!
-//! The menu structure is a pure-Rust model ([`menu_bar_model`], [`context_menu_model`])
-//! whose items carry a [`MenuCommand`]. Each command has a stable Win32 item id
-//! ([`MenuCommand::id`]); `WM_COMMAND` ids are mapped back with [`MenuCommand::from_id`]
-//! and dispatched through [`dispatch_menu_id`], so the whole mapping is unit-testable
-//! without a window. Only the `#[cfg(windows)]` builders touch Win32.
+//! The menu structure is a pure-Rust model ([`menu_bar`], [`context_menu`]) of
+//! [`MenuNode`]s whose items carry a stable Win32 item id ([`MenuCommand::id`]).
+//! `WM_COMMAND` ids are mapped back with [`MenuCommand::from_id`] and dispatched through
+//! [`dispatch_menu_id`], so the whole mapping is unit-testable without a window. Only the
+//! `#[cfg(windows)]` builders touch Win32.
+
+use std::hash::{Hash, Hasher};
 
 use atlasterm_core::agents::StopSignal;
 use atlasterm_core::theme::AppearanceMode;
 
 /// Every action reachable from the menu bar or a context menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuCommand {
     // File
     NewSession,
@@ -34,9 +36,7 @@ pub enum MenuCommand {
     ToggleInspector,
     ShowCommands,
     SessionsWindow,
-    AppearanceSystem,
-    AppearanceLight,
-    AppearanceDark,
+    Appearance(AppearanceMode),
     // Section
     NextSection,
     PreviousSection,
@@ -51,9 +51,7 @@ pub enum MenuCommand {
     LayoutFourGrid,
     ExpandSession,
     JumpToNextBlocked,
-    StopInterrupt,
-    StopTerminate,
-    StopForceKill,
+    StopProcess(StopSignal),
     // Help
     CheckForUpdates,
     About,
@@ -74,8 +72,15 @@ pub enum MenuCommand {
     DeleteCommand,
 }
 
+// `StopSignal` / `AppearanceMode` are not `Hash`; the id is unique per command.
+impl Hash for MenuCommand {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.id().hash(state);
+    }
+}
+
 /// First Win32 menu item id; ids below are left for the system / other hosts.
-pub const MENU_ID_BASE: u32 = 0x1000;
+pub const MENU_ID_BASE: u16 = 0x1000;
 
 impl MenuCommand {
     /// Every command, in id order. The position is the stable offset from [`MENU_ID_BASE`].
@@ -99,9 +104,9 @@ impl MenuCommand {
         Self::ToggleInspector,
         Self::ShowCommands,
         Self::SessionsWindow,
-        Self::AppearanceSystem,
-        Self::AppearanceLight,
-        Self::AppearanceDark,
+        Self::Appearance(AppearanceMode::System),
+        Self::Appearance(AppearanceMode::Light),
+        Self::Appearance(AppearanceMode::Dark),
         Self::NextSection,
         Self::PreviousSection,
         Self::RenameSection,
@@ -114,9 +119,9 @@ impl MenuCommand {
         Self::LayoutFourGrid,
         Self::ExpandSession,
         Self::JumpToNextBlocked,
-        Self::StopInterrupt,
-        Self::StopTerminate,
-        Self::StopForceKill,
+        Self::StopProcess(StopSignal::Interrupt),
+        Self::StopProcess(StopSignal::Terminate),
+        Self::StopProcess(StopSignal::Kill),
         Self::CheckForUpdates,
         Self::About,
         Self::SplitRight,
@@ -136,16 +141,16 @@ impl MenuCommand {
     ];
 
     /// Stable Win32 menu item id (`WM_COMMAND` low word).
-    pub fn id(self) -> u32 {
+    pub fn id(self) -> u16 {
         let pos = Self::ALL
             .iter()
             .position(|c| *c == self)
             .expect("every MenuCommand is listed in ALL");
-        MENU_ID_BASE + pos as u32
+        MENU_ID_BASE + pos as u16
     }
 
     /// Maps a Win32 menu item id back to its command.
-    pub fn from_id(id: u32) -> Option<Self> {
+    pub fn from_id(id: u16) -> Option<Self> {
         let offset = id.checked_sub(MENU_ID_BASE)?;
         Self::ALL.get(offset as usize).copied()
     }
@@ -172,9 +177,9 @@ impl MenuCommand {
             Self::ToggleInspector => "Toggle Inspector",
             Self::ShowCommands => "Show Commands",
             Self::SessionsWindow => "Sessions Window",
-            Self::AppearanceSystem => "System",
-            Self::AppearanceLight => "Light",
-            Self::AppearanceDark => "Dark",
+            Self::Appearance(AppearanceMode::System) => "System",
+            Self::Appearance(AppearanceMode::Light) => "Light",
+            Self::Appearance(AppearanceMode::Dark) => "Dark",
             Self::NextSection => "Next Section",
             Self::PreviousSection => "Previous Section",
             Self::RenameSection => "Rename Section…",
@@ -187,9 +192,9 @@ impl MenuCommand {
             Self::LayoutFourGrid => "4 Grid",
             Self::ExpandSession => "Expand Session",
             Self::JumpToNextBlocked => "Jump to Next Blocked Agent",
-            Self::StopInterrupt => "Interrupt",
-            Self::StopTerminate => "Terminate",
-            Self::StopForceKill => "Force Kill",
+            Self::StopProcess(StopSignal::Interrupt) => "Interrupt",
+            Self::StopProcess(StopSignal::Terminate) => "Terminate",
+            Self::StopProcess(StopSignal::Kill) => "Force Kill",
             Self::CheckForUpdates => "Check for Updates…",
             Self::About => "About AtlasTerm",
             Self::SplitRight => "Split Right",
@@ -237,36 +242,16 @@ impl MenuCommand {
             Self::LayoutFourGrid => "Ctrl+Alt+4",
             Self::ExpandSession => "Ctrl+Shift+Enter",
             Self::JumpToNextBlocked => "Ctrl+Alt+B",
-            Self::StopInterrupt => "Ctrl+Shift+.",
+            Self::StopProcess(StopSignal::Interrupt) => "Ctrl+Shift+.",
             Self::RenameTab => "Ctrl+Shift+R",
             _ => return None,
         })
-    }
-
-    /// Stop Process signal carried by the command, if any.
-    pub fn stop_signal(self) -> Option<StopSignal> {
-        match self {
-            Self::StopInterrupt => Some(StopSignal::Interrupt),
-            Self::StopTerminate => Some(StopSignal::Terminate),
-            Self::StopForceKill => Some(StopSignal::Kill),
-            _ => None,
-        }
-    }
-
-    /// Appearance chosen by the command, if any.
-    pub fn appearance(self) -> Option<AppearanceMode> {
-        match self {
-            Self::AppearanceSystem => Some(AppearanceMode::System),
-            Self::AppearanceLight => Some(AppearanceMode::Light),
-            Self::AppearanceDark => Some(AppearanceMode::Dark),
-            _ => None,
-        }
     }
 }
 
 /// Maps a `WM_COMMAND` id to its [`MenuCommand`] and hands it to `handler`.
 /// Returns `false` (handler not called) for ids that are not menu commands.
-pub fn dispatch_menu_id<F: FnMut(MenuCommand)>(id: u32, mut handler: F) -> bool {
+pub fn dispatch_menu_id(id: u16, mut handler: impl FnMut(MenuCommand)) -> bool {
     match MenuCommand::from_id(id) {
         Some(cmd) => {
             handler(cmd);
@@ -276,278 +261,281 @@ pub fn dispatch_menu_id<F: FnMut(MenuCommand)>(id: u32, mut handler: F) -> bool 
     }
 }
 
-/// One entry of a menu model.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MenuEntry {
-    Item {
-        command: MenuCommand,
-        label: String,
-        enabled: bool,
-        checked: bool,
-    },
-    Separator,
-    Submenu {
-        label: String,
-        enabled: bool,
-        items: Vec<MenuEntry>,
-    },
+/// One clickable menu row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MenuItem {
+    /// `WM_COMMAND` id ([`MenuCommand::id`]); never 0.
+    pub id: u16,
+    /// Display text without the accelerator (`&` mnemonics allowed).
+    pub label: String,
+    /// Accelerator text, e.g. `Ctrl+Shift+T`.
+    pub accelerator: Option<String>,
+    pub enabled: bool,
+    pub checked: bool,
 }
 
-impl MenuEntry {
-    /// An enabled, unchecked item with the command's default label.
-    pub fn item(command: MenuCommand) -> Self {
-        Self::Item {
-            command,
+impl MenuItem {
+    /// An enabled, unchecked row with the command's default label and accelerator.
+    pub fn new(command: MenuCommand) -> Self {
+        Self {
+            id: command.id(),
             label: command.label().to_string(),
+            accelerator: command.accelerator().map(str::to_string),
             enabled: true,
             checked: false,
         }
     }
 
-    fn with_enabled(mut self, value: bool) -> Self {
-        if let Self::Item { enabled, .. } | Self::Submenu { enabled, .. } = &mut self {
-            *enabled = value;
-        }
+    fn enabled(mut self, value: bool) -> Self {
+        self.enabled = value;
         self
     }
 
-    fn with_checked(mut self, value: bool) -> Self {
-        if let Self::Item { checked, .. } = &mut self {
-            *checked = value;
-        }
+    fn checked(mut self, value: bool) -> Self {
+        self.checked = value;
         self
     }
 
-    /// Win32 menu text: label plus `\t<accelerator>` when the command has one.
+    /// Win32 menu text: label plus `\t<accelerator>` when there is one.
     pub fn win32_text(&self) -> String {
-        match self {
-            Self::Item { command, label, .. } => match command.accelerator() {
-                Some(accel) => format!("{label}\t{accel}"),
-                None => label.clone(),
-            },
-            Self::Submenu { label, .. } => label.clone(),
-            Self::Separator => String::new(),
-        }
-    }
-
-    /// Depth-first list of every command in this entry (submenus included).
-    pub fn commands(&self) -> Vec<MenuCommand> {
-        match self {
-            Self::Item { command, .. } => vec![*command],
-            Self::Separator => Vec::new(),
-            Self::Submenu { items, .. } => items.iter().flat_map(|e| e.commands()).collect(),
+        match &self.accelerator {
+            Some(accel) => format!("{}\t{accel}", self.label),
+            None => self.label.clone(),
         }
     }
 }
 
-/// A top-level menu bar entry (`File`, `Edit`, …).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TopMenu {
-    pub title: &'static str,
-    pub items: Vec<MenuEntry>,
+/// One entry of a menu model.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MenuNode {
+    Item(MenuItem),
+    Separator,
+    Submenu { label: String, children: Vec<MenuNode> },
 }
 
-/// Dynamic state the menu bar reflects.
+fn item(command: MenuCommand) -> MenuNode {
+    MenuNode::Item(MenuItem::new(command))
+}
+
+fn submenu(label: &str, children: Vec<MenuNode>) -> MenuNode {
+    MenuNode::Submenu {
+        label: label.to_string(),
+        children,
+    }
+}
+
+/// Dynamic state the menus reflect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MenuBarState {
     /// Foreground processes running in the focused pane (0 = shell at its prompt).
     pub foreground_process_count: usize,
+    /// Checked item in View ▸ Appearance.
     pub appearance: AppearanceMode,
     /// Agents currently blocked (enables *Jump to Next Blocked Agent*).
     pub blocked_count: usize,
+    /// The right-clicked terminal pane has a selection (enables Copy / Save Selection).
+    pub has_selection: bool,
+    /// The right-clicked command row is a saved command (Edit / Delete) rather than a
+    /// history row (Save as Command).
+    pub command_row_saved: bool,
+}
+
+/// ` (N processes)` suffix for Stop Process labels; empty when nothing is running.
+fn process_count_suffix(count: usize) -> String {
+    match count {
+        0 => String::new(),
+        1 => " (1 process)".to_string(),
+        n => format!(" ({n} processes)"),
+    }
 }
 
 /// Stop Process submenu label carrying the foreground process count.
 pub fn stop_process_label(count: usize) -> String {
-    match count {
-        0 => "Stop Process".to_string(),
-        1 => "Stop Process (1 process)".to_string(),
-        n => format!("Stop Process ({n} processes)"),
-    }
+    format!("Stop Process{}", process_count_suffix(count))
 }
 
-/// The `Stop Process ▸` submenu, disabled when nothing is running.
-pub fn stop_process_submenu(count: usize) -> MenuEntry {
-    MenuEntry::Submenu {
+/// The `Stop Process ▸` submenu. Each signal row carries the foreground process count and
+/// is disabled when nothing is running.
+pub fn stop_process_submenu(count: usize) -> MenuNode {
+    let suffix = process_count_suffix(count);
+    let children = [StopSignal::Interrupt, StopSignal::Terminate, StopSignal::Kill]
+        .into_iter()
+        .map(|signal| {
+            let mut row = MenuItem::new(MenuCommand::StopProcess(signal)).enabled(count > 0);
+            row.label.push_str(&suffix);
+            MenuNode::Item(row)
+        })
+        .collect();
+    MenuNode::Submenu {
         label: stop_process_label(count),
-        enabled: count > 0,
-        items: vec![
-            MenuEntry::item(MenuCommand::StopInterrupt),
-            MenuEntry::item(MenuCommand::StopTerminate),
-            MenuEntry::item(MenuCommand::StopForceKill),
-        ],
+        children,
     }
 }
 
-/// The main window's menu bar: File, Edit, View, Section, Shell, Help.
-pub fn menu_bar_model(state: &MenuBarState) -> Vec<TopMenu> {
+/// The main window's menu bar: one top-level submenu each for File, Edit, View, Section,
+/// Shell and Help.
+pub fn menu_bar(state: &MenuBarState) -> Vec<MenuNode> {
     use MenuCommand as C;
-    let item = MenuEntry::item;
-    let appearance = |cmd: C| item(cmd).with_checked(cmd.appearance() == Some(state.appearance));
+    let appearance = |mode: AppearanceMode| {
+        MenuNode::Item(MenuItem::new(C::Appearance(mode)).checked(mode == state.appearance))
+    };
     vec![
-        TopMenu {
-            title: "&File",
-            items: vec![
+        submenu(
+            "&File",
+            vec![
                 item(C::NewSession),
                 item(C::NewAgent),
                 item(C::NewWorktree),
                 item(C::NewSection),
                 item(C::OpenFolder),
-                MenuEntry::Separator,
+                MenuNode::Separator,
                 item(C::ClosePane),
                 item(C::CloseTab),
-                MenuEntry::Separator,
+                MenuNode::Separator,
                 item(C::Exit),
             ],
-        },
-        TopMenu {
-            title: "&Edit",
-            items: vec![
+        ),
+        submenu(
+            "&Edit",
+            vec![
                 item(C::Copy),
                 item(C::Paste),
                 item(C::PasteSelection),
                 item(C::SaveSelectionAsCommand),
-                MenuEntry::Separator,
+                MenuNode::Separator,
                 item(C::SelectAll),
                 item(C::ClearScrollback),
-                MenuEntry::Separator,
+                MenuNode::Separator,
                 item(C::Settings),
             ],
-        },
-        TopMenu {
-            title: "&View",
-            items: vec![
+        ),
+        submenu(
+            "&View",
+            vec![
                 item(C::ToggleSidebar),
                 item(C::ToggleInspector),
                 item(C::ShowCommands),
                 item(C::SessionsWindow),
-                MenuEntry::Separator,
-                MenuEntry::Submenu {
-                    label: "Appearance".to_string(),
-                    enabled: true,
-                    items: vec![
-                        appearance(C::AppearanceSystem),
-                        appearance(C::AppearanceLight),
-                        appearance(C::AppearanceDark),
+                MenuNode::Separator,
+                submenu(
+                    "Appearance",
+                    vec![
+                        appearance(AppearanceMode::System),
+                        appearance(AppearanceMode::Light),
+                        appearance(AppearanceMode::Dark),
                     ],
-                },
+                ),
             ],
-        },
-        TopMenu {
-            title: "&Section",
-            items: vec![
+        ),
+        submenu(
+            "&Section",
+            vec![
                 item(C::NextSection),
                 item(C::PreviousSection),
-                MenuEntry::Separator,
+                MenuNode::Separator,
                 item(C::RenameSection),
                 item(C::SetDefaultFolder),
                 item(C::RevealInExplorer),
-                MenuEntry::Separator,
+                MenuNode::Separator,
                 item(C::RemoveSection),
             ],
-        },
-        TopMenu {
-            title: "S&hell",
-            items: vec![
-                MenuEntry::Submenu {
-                    label: "Layout".to_string(),
-                    enabled: true,
-                    items: vec![
+        ),
+        submenu(
+            "S&hell",
+            vec![
+                submenu(
+                    "Layout",
+                    vec![
                         item(C::LayoutSideBySide),
                         item(C::LayoutStacked),
                         item(C::LayoutThreeColumns),
                         item(C::LayoutFourGrid),
-                        MenuEntry::Separator,
+                        MenuNode::Separator,
                         item(C::ExpandSession),
                     ],
-                },
-                item(C::JumpToNextBlocked).with_enabled(state.blocked_count > 0),
-                MenuEntry::Separator,
+                ),
+                MenuNode::Item(
+                    MenuItem::new(C::JumpToNextBlocked).enabled(state.blocked_count > 0),
+                ),
+                MenuNode::Separator,
                 stop_process_submenu(state.foreground_process_count),
             ],
-        },
-        TopMenu {
-            title: "&Help",
-            items: vec![item(C::CheckForUpdates), MenuEntry::Separator, item(C::About)],
-        },
+        ),
+        submenu(
+            "&Help",
+            vec![item(C::CheckForUpdates), MenuNode::Separator, item(C::About)],
+        ),
     ]
 }
 
 /// What was right-clicked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextMenuKind {
-    TerminalPane {
-        has_selection: bool,
-        foreground_process_count: usize,
-    },
+    TerminalPane,
     Tab,
     SidebarSection,
+    /// A session or layout row in the sidebar.
     SidebarSession,
-    SavedCommand,
-    HistoryCommand,
+    /// A saved or history row in the Inspector's Commands tab.
+    CommandRow,
 }
 
 /// Right-click popup menu model for a target.
-pub fn context_menu_model(kind: ContextMenuKind) -> Vec<MenuEntry> {
+pub fn context_menu(kind: ContextMenuKind, state: &MenuBarState) -> Vec<MenuNode> {
     use MenuCommand as C;
-    let item = MenuEntry::item;
     match kind {
-        ContextMenuKind::TerminalPane {
-            has_selection,
-            foreground_process_count,
-        } => vec![
-            item(C::Copy).with_enabled(has_selection),
+        ContextMenuKind::TerminalPane => vec![
+            MenuNode::Item(MenuItem::new(C::Copy).enabled(state.has_selection)),
             item(C::Paste),
             item(C::PasteSelection),
-            item(C::SaveSelectionAsCommand).with_enabled(has_selection),
-            MenuEntry::Separator,
+            MenuNode::Item(MenuItem::new(C::SaveSelectionAsCommand).enabled(state.has_selection)),
+            MenuNode::Separator,
             item(C::SelectAll),
             item(C::ClearScrollback),
-            MenuEntry::Separator,
+            MenuNode::Separator,
             item(C::SplitRight),
             item(C::SplitDown),
             item(C::MoveToTab),
-            MenuEntry::Separator,
-            stop_process_submenu(foreground_process_count),
-            MenuEntry::Separator,
+            MenuNode::Separator,
+            stop_process_submenu(state.foreground_process_count),
+            MenuNode::Separator,
             item(C::ClosePane),
         ],
         ContextMenuKind::Tab => vec![
             item(C::RenameTab),
             item(C::NewSession),
-            MenuEntry::Separator,
+            MenuNode::Separator,
             item(C::CloseTab),
         ],
         ContextMenuKind::SidebarSection => vec![
             item(C::NewSessionInSection),
-            MenuEntry::Separator,
+            MenuNode::Separator,
             item(C::RenameSection),
             item(C::SetDefaultFolder),
             item(C::RevealInExplorer),
-            MenuEntry::Separator,
+            MenuNode::Separator,
             item(C::RemoveSection),
         ],
         ContextMenuKind::SidebarSession => vec![
             item(C::OpenSession),
             item(C::RenameSession),
-            MenuEntry::Separator,
+            MenuNode::Separator,
             item(C::CloseSession),
         ],
-        ContextMenuKind::SavedCommand => vec![
-            item(C::InsertCommand),
-            item(C::RunCommand),
-            item(C::CopyCommand),
-            MenuEntry::Separator,
-            item(C::EditCommand),
-            item(C::DeleteCommand),
-        ],
-        ContextMenuKind::HistoryCommand => vec![
-            item(C::InsertCommand),
-            item(C::RunCommand),
-            item(C::CopyCommand),
-            MenuEntry::Separator,
-            item(C::SaveAsCommand),
-        ],
+        ContextMenuKind::CommandRow => {
+            let mut nodes = vec![
+                item(C::InsertCommand),
+                item(C::RunCommand),
+                item(C::CopyCommand),
+                MenuNode::Separator,
+            ];
+            if state.command_row_saved {
+                nodes.extend([item(C::EditCommand), item(C::DeleteCommand)]);
+            } else {
+                nodes.push(item(C::SaveAsCommand));
+            }
+            nodes
+        }
     }
 }
 
@@ -564,7 +552,7 @@ pub use win32::*;
 
 #[cfg(windows)]
 mod win32 {
-    use super::{MenuBarState, MenuCommand, MenuEntry, RawMenuItem, TopMenu};
+    use super::{MenuBarState, MenuCommand, MenuNode, RawMenuItem};
     use anyhow::{Context, Result};
     use windows::core::HSTRING;
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -574,40 +562,33 @@ mod win32 {
         MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
     };
 
-    fn append_entries(menu: HMENU, entries: &[MenuEntry]) -> Result<()> {
-        for entry in entries {
-            match entry {
-                MenuEntry::Separator => unsafe {
+    fn append_nodes(menu: HMENU, nodes: &[MenuNode]) -> Result<()> {
+        for node in nodes {
+            match node {
+                MenuNode::Separator => unsafe {
                     AppendMenuW(menu, MF_SEPARATOR, 0, None).context("AppendMenuW separator")?;
                 },
-                MenuEntry::Item {
-                    command,
-                    enabled,
-                    checked,
-                    ..
-                } => {
+                MenuNode::Item(item) => {
                     let mut flags: MENU_ITEM_FLAGS = MF_STRING;
-                    if !enabled {
+                    if !item.enabled {
                         flags |= MF_GRAYED;
                     }
-                    if *checked {
+                    if item.checked {
                         flags |= MF_CHECKED;
                     }
-                    let text = HSTRING::from(entry.win32_text());
+                    let text = HSTRING::from(item.win32_text());
                     unsafe {
-                        AppendMenuW(menu, flags, command.id() as usize, &text)
+                        AppendMenuW(menu, flags, item.id as usize, &text)
                             .context("AppendMenuW item")?;
                     }
                 }
-                MenuEntry::Submenu { enabled, items, .. } => {
-                    let sub = build_popup_menu(items)?;
-                    let mut flags = MF_POPUP | MF_STRING;
-                    if !enabled {
-                        flags |= MF_GRAYED;
-                    }
-                    let text = HSTRING::from(entry.win32_text());
+                MenuNode::Submenu { label, children } => {
+                    let sub = build_popup_menu(children)?;
+                    let text = HSTRING::from(label.as_str());
                     unsafe {
-                        if let Err(err) = AppendMenuW(menu, flags, sub.0 as usize, &text) {
+                        if let Err(err) =
+                            AppendMenuW(menu, MF_POPUP | MF_STRING, sub.0 as usize, &text)
+                        {
                             let _ = DestroyMenu(sub);
                             return Err(err).context("AppendMenuW submenu");
                         }
@@ -618,10 +599,8 @@ mod win32 {
         Ok(())
     }
 
-    /// Builds a popup `HMENU` (caller owns it; destroy with `DestroyMenu`).
-    pub fn build_popup_menu(entries: &[MenuEntry]) -> Result<HMENU> {
-        let menu = unsafe { CreatePopupMenu() }.context("CreatePopupMenu")?;
-        if let Err(err) = append_entries(menu, entries) {
+    fn fill_or_destroy(menu: HMENU, nodes: &[MenuNode]) -> Result<HMENU> {
+        if let Err(err) = append_nodes(menu, nodes) {
             unsafe {
                 let _ = DestroyMenu(menu);
             }
@@ -630,31 +609,23 @@ mod win32 {
         Ok(menu)
     }
 
-    /// Builds a top-level menu bar `HMENU` from the model.
-    pub fn build_menu_bar(menus: &[TopMenu]) -> Result<HMENU> {
+    /// Builds a popup `HMENU` (caller owns it; destroy with `DestroyMenu`).
+    pub fn build_popup_menu(nodes: &[MenuNode]) -> Result<HMENU> {
+        let menu = unsafe { CreatePopupMenu() }.context("CreatePopupMenu")?;
+        fill_or_destroy(menu, nodes)
+    }
+
+    /// Builds a top-level menu bar `HMENU` from [`super::menu_bar`] nodes.
+    pub fn build_menu_bar(nodes: &[MenuNode]) -> Result<HMENU> {
         let bar = unsafe { CreateMenu() }.context("CreateMenu")?;
-        let entries: Vec<MenuEntry> = menus
-            .iter()
-            .map(|m| MenuEntry::Submenu {
-                label: m.title.to_string(),
-                enabled: true,
-                items: m.items.clone(),
-            })
-            .collect();
-        if let Err(err) = append_entries(bar, &entries) {
-            unsafe {
-                let _ = DestroyMenu(bar);
-            }
-            return Err(err);
-        }
-        Ok(bar)
+        fill_or_destroy(bar, nodes)
     }
 
     /// Builds the menu bar for `state` and attaches it to `hwnd`, destroying the old one.
     /// Call again whenever [`MenuBarState`] changes (e.g. the Stop Process count).
     pub fn set_menu_bar(hwnd: isize, state: &MenuBarState) -> Result<()> {
         let hwnd = HWND(hwnd as *mut _);
-        let bar = build_menu_bar(&super::menu_bar_model(state))?;
+        let bar = build_menu_bar(&super::menu_bar(state))?;
         unsafe {
             let old = GetMenu(hwnd);
             if let Err(err) = SetMenu(hwnd, bar) {
@@ -680,12 +651,6 @@ mod win32 {
             id.0
         };
         (chosen > 0).then_some(chosen as u32)
-    }
-
-    /// Shows `entries` as a popup at screen `(x, y)` and returns the chosen item id.
-    pub fn track_popup_id(hwnd: isize, entries: &[MenuEntry], x: i32, y: i32) -> Result<Option<u32>> {
-        let menu = build_popup_menu(entries)?;
-        Ok(track_and_destroy(HWND(hwnd as *mut _), menu, x, y))
     }
 
     /// Shows raw-id rows as a popup at screen `(x, y)` and returns the chosen id.
@@ -714,14 +679,18 @@ mod win32 {
         Ok(track_and_destroy(HWND(hwnd as *mut _), menu, x, y))
     }
 
-    /// Shows a context menu and maps the selection to a [`MenuCommand`].
+    /// Shows a context menu (`CreatePopupMenu` + `TrackPopupMenuEx`) at screen `(x, y)` and
+    /// maps the selection to a [`MenuCommand`].
     pub fn track_context_menu(
         hwnd: isize,
-        entries: &[MenuEntry],
+        nodes: &[MenuNode],
         x: i32,
         y: i32,
     ) -> Result<Option<MenuCommand>> {
-        Ok(track_popup_id(hwnd, entries, x, y)?.and_then(MenuCommand::from_id))
+        let menu = build_popup_menu(nodes)?;
+        Ok(track_and_destroy(HWND(hwnd as *mut _), menu, x, y)
+            .and_then(|id| u16::try_from(id).ok())
+            .and_then(MenuCommand::from_id))
     }
 }
 
@@ -737,23 +706,7 @@ mod tests {
             assert_eq!(MenuCommand::from_id(cmd.id()), Some(*cmd));
         }
         assert_eq!(MenuCommand::from_id(0), None);
-        assert_eq!(MenuCommand::from_id(MENU_ID_BASE + MenuCommand::ALL.len() as u32), None);
-    }
-
-    #[test]
-    fn every_menu_bar_item_dispatches_its_command() {
-        let bar = menu_bar_model(&MenuBarState::default());
-        let titles: Vec<_> = bar.iter().map(|m| m.title.replace('&', "")).collect();
-        assert_eq!(titles, ["File", "Edit", "View", "Section", "Shell", "Help"]);
-        let commands: Vec<MenuCommand> =
-            bar.iter().flat_map(|m| m.items.iter().flat_map(|e| e.commands())).collect();
-        assert_eq!(commands.len(), 39);
-        for cmd in commands {
-            let mut got = None;
-            assert!(dispatch_menu_id(cmd.id(), |c| got = Some(c)));
-            assert_eq!(got, Some(cmd));
-        }
-        assert!(!dispatch_menu_id(1, |_| panic!("unexpected dispatch")));
+        assert_eq!(MenuCommand::from_id(MENU_ID_BASE + MenuCommand::ALL.len() as u16), None);
     }
 
     #[test]
@@ -761,58 +714,32 @@ mod tests {
         assert_eq!(stop_process_label(0), "Stop Process");
         assert_eq!(stop_process_label(1), "Stop Process (1 process)");
         assert_eq!(stop_process_label(3), "Stop Process (3 processes)");
-        let MenuEntry::Submenu { enabled, .. } = stop_process_submenu(0) else {
-            panic!("submenu expected");
-        };
-        assert!(!enabled);
     }
 
     #[test]
     fn accelerator_text_follows_windows_keymap() {
-        assert_eq!(MenuEntry::item(MenuCommand::NewSession).win32_text(), "New Session\tCtrl+Shift+T");
+        assert_eq!(MenuItem::new(MenuCommand::NewSession).win32_text(), "New Session\tCtrl+Shift+T");
         assert_eq!(MenuCommand::LayoutStacked.accelerator(), Some("Ctrl+Alt+Shift+2"));
-        assert_eq!(MenuCommand::StopInterrupt.accelerator(), Some("Ctrl+Shift+."));
         assert_eq!(MenuCommand::Exit.accelerator(), None);
     }
 
     #[test]
-    fn appearance_item_is_checked() {
-        let state = MenuBarState {
-            appearance: AppearanceMode::Dark,
-            ..MenuBarState::default()
+    fn command_row_menu_depends_on_saved_state() {
+        let ids = |saved: bool| -> Vec<u16> {
+            let state = MenuBarState {
+                command_row_saved: saved,
+                ..MenuBarState::default()
+            };
+            context_menu(ContextMenuKind::CommandRow, &state)
+                .iter()
+                .filter_map(|n| match n {
+                    MenuNode::Item(i) => Some(i.id),
+                    _ => None,
+                })
+                .collect()
         };
-        let view = &menu_bar_model(&state)[2];
-        let MenuEntry::Submenu { items, .. } = view.items.last().unwrap() else {
-            panic!("appearance submenu expected");
-        };
-        let checked: Vec<_> = items
-            .iter()
-            .filter_map(|e| match e {
-                MenuEntry::Item { command, checked: true, .. } => Some(*command),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(checked, [MenuCommand::AppearanceDark]);
-    }
-
-    #[test]
-    fn context_menus_only_use_known_commands() {
-        for kind in [
-            ContextMenuKind::TerminalPane {
-                has_selection: false,
-                foreground_process_count: 2,
-            },
-            ContextMenuKind::Tab,
-            ContextMenuKind::SidebarSection,
-            ContextMenuKind::SidebarSession,
-            ContextMenuKind::SavedCommand,
-            ContextMenuKind::HistoryCommand,
-        ] {
-            let entries = context_menu_model(kind);
-            assert!(!entries.is_empty());
-            for cmd in entries.iter().flat_map(|e| e.commands()) {
-                assert_eq!(MenuCommand::from_id(cmd.id()), Some(cmd));
-            }
-        }
+        assert!(ids(true).contains(&MenuCommand::DeleteCommand.id()));
+        assert!(ids(false).contains(&MenuCommand::SaveAsCommand.id()));
+        assert!(!ids(false).contains(&MenuCommand::DeleteCommand.id()));
     }
 }

@@ -120,8 +120,11 @@ mod menu {
         }
     }
 
+    /// (label, accelerator) of one expected menu item.
+    type Expected = (&'static str, Option<&'static str>);
+
     /// Expected leaf items per top-level menu: (label, accelerator) in display order.
-    fn expected() -> Vec<(&'static str, Vec<(&'static str, Option<&'static str>)>)> {
+    fn expected() -> Vec<(&'static str, Vec<Expected>)> {
         vec![
             (
                 "File",
@@ -243,9 +246,11 @@ mod menu {
         assert_eq!(appearance, ["System", "Light", "Dark"]);
 
         let shell = top(&bar, "Shell");
-        let layout = all_items(&submenu(&shell, "Layout"));
+        let layout_menu = submenu(&shell, "Layout");
+        let layout = all_items(&layout_menu);
         assert_eq!(layout.len(), 5, "Layout ▸ has 2 / 2 stacked / 3 / 4 / Expand");
-        let stop = all_items(&submenu(&shell, "Stop Process"));
+        let stop_menu = submenu(&shell, "Stop Process");
+        let stop = all_items(&stop_menu);
         assert_eq!(stop.len(), 3, "Stop Process ▸ has Interrupt / Terminate / Force Kill");
         assert!(label_and_accel(stop[0]).0.starts_with("Interrupt"));
         assert!(label_and_accel(stop[1]).0.starts_with("Terminate"));
@@ -321,7 +326,8 @@ mod menu {
         for count in [2usize, 3, 7, 12] {
             let bar = menu_bar(&state(count));
             let shell = top(&bar, "Shell");
-            let stop = all_items(&submenu(&shell, "Stop Process"));
+            let stop_menu = submenu(&shell, "Stop Process");
+        let stop = all_items(&stop_menu);
             for (item, base) in stop.iter().zip(["Interrupt", "Terminate", "Force Kill"]) {
                 let (label, _) = label_and_accel(item);
                 assert!(label.starts_with(base), "`{label}` should start with `{base}`");

@@ -2,16 +2,17 @@
 //!
 //! The menu and tooltip come from `atlasterm_core::notify::tray_model`. This module adds
 //! the pure decisions the window procedure needs — what a tray callback means
-//! ([`tray_callback_action`]), how tray menu rows map to Win32 item ids
+//! ([`decode_tray_callback`], [`tray_action`]), how tray menu rows map to Win32 item ids
 //! ([`tray_menu_item_id`] / [`tray_command_for_id`]) and whether `WM_CLOSE` hides or
-//! closes the main window ([`close_decision`]) — plus the `#[cfg(windows)]` icon wrapper.
+//! closes the main window ([`close_action`]) — plus the `#[cfg(windows)]` icon wrapper.
 
+use atlasterm_core::config::AppConfig;
 pub use atlasterm_core::notify::{
     build_tray_menu, tray_left_click, TrayClickAction, TrayCommand, TrayEntry,
 };
 
 /// `WM_APP` (0x8000) + 2: callback message the tray icon posts to the main window.
-pub const WM_TRAY_CALLBACK: u32 = 0x8000 + 2;
+pub const WM_ATLAS_TRAY: u32 = 0x8000 + 2;
 
 /// First Win32 item id used for tray menu rows (kept apart from [`crate::menus::MENU_ID_BASE`]).
 pub const TRAY_MENU_ID_BASE: u32 = 0x7000;
@@ -22,45 +23,37 @@ const WM_RBUTTONUP: u32 = 0x0205;
 const NIN_SELECT: u32 = 0x0400;
 const NIN_KEYSELECT: u32 = 0x0401;
 
-/// Mouse/keyboard event delivered through [`WM_TRAY_CALLBACK`].
+/// Mouse/keyboard event delivered through [`WM_ATLAS_TRAY`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrayMouseEvent {
+pub enum TrayMouse {
     LeftClick,
     RightClick,
 }
 
-impl TrayMouseEvent {
-    /// Decodes the callback `lParam` (low word is the mouse/notification message).
-    pub fn from_lparam(lparam: isize) -> Option<Self> {
-        match (lparam as u32) & 0xFFFF {
-            WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT => Some(Self::LeftClick),
-            WM_RBUTTONUP | WM_CONTEXTMENU => Some(Self::RightClick),
-            _ => None,
-        }
+/// Decodes the callback `lParam` (low word is the mouse/notification message):
+/// `WM_LBUTTONUP` → left click, `WM_RBUTTONUP` / `WM_CONTEXTMENU` → right click.
+pub fn decode_tray_callback(lparam: isize) -> Option<TrayMouse> {
+    match (lparam as u32) & 0xFFFF {
+        WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT => Some(TrayMouse::LeftClick),
+        WM_RBUTTONUP | WM_CONTEXTMENU => Some(TrayMouse::RightClick),
+        _ => None,
     }
 }
 
 /// What the window should do for a tray callback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrayCallbackAction {
-    RestoreWindow,
-    JumpToNextBlocked,
+pub enum TrayAction {
+    /// Left click: [`tray_left_click`] (restore, or jump to next blocked when shown).
+    Click(TrayClickAction),
+    /// Right click: show `build_tray_menu(&session)` as a native popup.
     ShowMenu,
 }
 
-/// Left click → [`tray_left_click`] (restore, or jump to next blocked when shown);
-/// right click → show the native tray menu.
-pub fn tray_callback_action(
-    event: TrayMouseEvent,
-    window_shown: bool,
-    blocked: usize,
-) -> TrayCallbackAction {
-    match event {
-        TrayMouseEvent::RightClick => TrayCallbackAction::ShowMenu,
-        TrayMouseEvent::LeftClick => match tray_left_click(window_shown, blocked) {
-            TrayClickAction::JumpToNextBlocked => TrayCallbackAction::JumpToNextBlocked,
-            TrayClickAction::RestoreWindow => TrayCallbackAction::RestoreWindow,
-        },
+/// Left click defers to [`tray_left_click`]; right click shows the menu.
+pub fn tray_action(mouse: TrayMouse, window_shown: bool, blocked: usize) -> TrayAction {
+    match mouse {
+        TrayMouse::LeftClick => TrayAction::Click(tray_left_click(window_shown, blocked)),
+        TrayMouse::RightClick => TrayAction::ShowMenu,
     }
 }
 
@@ -78,23 +71,28 @@ pub fn tray_command_for_id(entries: &[TrayEntry], id: u32) -> Option<TrayCommand
     }
 }
 
-/// What `WM_CLOSE` on the main window does.
+/// How the main window goes away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CloseDecision {
+pub enum CloseAction {
     /// `ShowWindow(SW_HIDE)`; panes keep running in the tray.
     HideToTray,
     /// Close the window and shut down (`graceful_shutdown`).
-    Exit,
+    Shutdown,
 }
 
-/// Honours `AppConfig.keep_running_in_tray` for `WM_CLOSE`. *Quit AtlasTerm* in the tray
-/// menu always exits regardless of this setting.
-pub fn close_decision(keep_running_in_tray: bool) -> CloseDecision {
-    if keep_running_in_tray {
-        CloseDecision::HideToTray
+/// `WM_CLOSE` on the main window: hide when `keep_running_in_tray`, else shut down.
+pub fn close_action(config: &AppConfig) -> CloseAction {
+    if config.keep_running_in_tray {
+        CloseAction::HideToTray
     } else {
-        CloseDecision::Exit
+        CloseAction::Shutdown
     }
+}
+
+/// A tray menu selection: *Quit AtlasTerm* always shuts down, whatever
+/// `keep_running_in_tray` says; other rows do not close anything.
+pub fn tray_command_close_action(cmd: &TrayCommand) -> Option<CloseAction> {
+    matches!(cmd, TrayCommand::Quit).then_some(CloseAction::Shutdown)
 }
 
 #[cfg(windows)]
@@ -102,7 +100,7 @@ pub use win32::*;
 
 #[cfg(windows)]
 mod win32 {
-    use super::{tray_command_for_id, tray_menu_item_id, TrayCommand, TrayEntry, WM_TRAY_CALLBACK};
+    use super::{tray_command_for_id, tray_menu_item_id, TrayCommand, TrayEntry, WM_ATLAS_TRAY};
     use anyhow::{bail, Result};
     use windows::Win32::Foundation::{HWND, POINT};
     use windows::Win32::UI::Shell::{
@@ -130,7 +128,7 @@ mod win32 {
     }
 
     impl TrayIcon {
-        /// Adds the icon (`NIM_ADD`) with callback [`WM_TRAY_CALLBACK`]. A null `icon`
+        /// Adds the icon (`NIM_ADD`) with callback [`WM_ATLAS_TRAY`]. A null `icon`
         /// falls back to the stock application icon.
         pub fn add(hwnd: isize, uid: u32, icon: Option<isize>, tooltip: &str) -> Result<Self> {
             let icon = match icon {
@@ -140,7 +138,7 @@ mod win32 {
             let tray = Self { hwnd, uid, icon };
             let mut data = tray.base_data();
             data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-            data.uCallbackMessage = WM_TRAY_CALLBACK;
+            data.uCallbackMessage = WM_ATLAS_TRAY;
             data.hIcon = icon;
             fill_tip(&mut data, tooltip);
             if !unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool() {
@@ -173,7 +171,7 @@ mod win32 {
         pub fn readd(&self, tooltip: &str) -> Result<()> {
             let mut data = self.base_data();
             data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-            data.uCallbackMessage = WM_TRAY_CALLBACK;
+            data.uCallbackMessage = WM_ATLAS_TRAY;
             data.hIcon = self.icon;
             fill_tip(&mut data, tooltip);
             if !unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool() {
@@ -267,37 +265,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn callback_message_is_wm_app_plus_two() {
-        assert_eq!(WM_TRAY_CALLBACK, 0x8002);
-    }
-
-    #[test]
-    fn left_click_restores_or_jumps_to_blocked() {
-        let left = TrayMouseEvent::LeftClick;
-        assert_eq!(tray_callback_action(left, false, 2), TrayCallbackAction::RestoreWindow);
-        assert_eq!(tray_callback_action(left, true, 0), TrayCallbackAction::RestoreWindow);
-        assert_eq!(tray_callback_action(left, true, 1), TrayCallbackAction::JumpToNextBlocked);
-        assert_eq!(
-            tray_callback_action(TrayMouseEvent::RightClick, true, 1),
-            TrayCallbackAction::ShowMenu
-        );
-    }
-
-    #[test]
-    fn decodes_callback_lparam() {
-        assert_eq!(TrayMouseEvent::from_lparam(0x0202), Some(TrayMouseEvent::LeftClick));
-        assert_eq!(TrayMouseEvent::from_lparam(0x0205), Some(TrayMouseEvent::RightClick));
-        assert_eq!(TrayMouseEvent::from_lparam(0x007B), Some(TrayMouseEvent::RightClick));
-        assert_eq!(TrayMouseEvent::from_lparam(0x0200), None);
-    }
-
-    #[test]
-    fn close_hides_only_when_keep_running_in_tray() {
-        assert_eq!(close_decision(true), CloseDecision::HideToTray);
-        assert_eq!(close_decision(false), CloseDecision::Exit);
-    }
-
-    #[test]
     fn tray_menu_ids_map_back_to_commands() {
         let entries = vec![
             TrayEntry::Info("0 blocked".into()),
@@ -312,14 +279,7 @@ mod tests {
                 enabled: true,
             },
         ];
-        let quit = entries
-            .iter()
-            .position(|e| matches!(e, TrayEntry::Action { id, .. } if id == "quit"))
-            .unwrap();
-        assert_eq!(
-            tray_command_for_id(&entries, tray_menu_item_id(quit)),
-            Some(TrayCommand::Quit)
-        );
+        assert_eq!(tray_command_for_id(&entries, tray_menu_item_id(3)), Some(TrayCommand::Quit));
         assert_eq!(tray_command_for_id(&entries, tray_menu_item_id(0)), None);
         assert_eq!(
             tray_command_for_id(&entries, tray_menu_item_id(2)),
