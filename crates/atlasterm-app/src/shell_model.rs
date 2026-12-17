@@ -6,8 +6,8 @@ use atlasterm_core::ui_kit::{HoldStatus, HoldTracker, Point};
 
 use crate::keymap::ShellCommand;
 use crate::shell_layout::{
-    inspector_width_for_drag, sidebar_width_for_drag, GridShape, ShellLayoutInput, INSPECTOR_WIDTH,
-    RECENT_HEIGHT, SIDEBAR_WIDTH,
+    inspector_width_for_drag, sidebar_width_for_drag, GridPreset, ShellLayoutInput,
+    INSPECTOR_DEFAULT_WIDTH, RECENT_HEIGHT, SIDEBAR_DEFAULT_WIDTH,
 };
 
 /// Inspector segmented tabs.
@@ -18,70 +18,73 @@ pub enum InspectorTab {
     Commands,
 }
 
-/// Phase of the sidebar press-and-hold rename.
-#[derive(Debug, Clone, PartialEq)]
-pub enum RenamePhase {
-    Idle,
-    /// Pointer held on `target`; `progress` in `[0, 1]` drives the tint fill.
-    Holding {
-        target: String,
-        progress: f32,
-    },
-    /// Inline rename editor open on `target`.
-    Editing {
-        target: String,
-    },
-}
+/// Press-and-hold duration that enters inline rename.
+pub const RENAME_HOLD_MS: u64 = 3_000;
 
-/// 3-second press-and-hold inline rename for sidebar section rows.
+/// Sidebar 3-second press-and-hold inline rename (never double-click). Time is injected (ms).
 ///
-/// Releasing before 3 s cancels; holding 3 s or more enters rename (either on the next
-/// [`tick`](Self::tick) while still held or on release). Double-clicks never rename.
-#[derive(Debug, Clone, Default)]
-pub struct HoldRename {
+/// Releasing before 3 s cancels; holding 3 s or more enters rename, either on the next
+/// [`poll`](Self::poll) while still held or on release.
+#[derive(Debug, Clone)]
+pub struct HoldToRename {
     tracker: HoldTracker,
     target: Option<String>,
     editing: Option<String>,
 }
 
-impl HoldRename {
+impl Default for HoldToRename {
+    fn default() -> Self {
+        Self {
+            tracker: HoldTracker::with_duration(RENAME_HOLD_MS),
+            target: None,
+            editing: None,
+        }
+    }
+}
+
+impl HoldToRename {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Pointer pressed on `target`. A double-click press cancels any pending hold instead.
-    pub fn press(&mut self, target: &str, pos: Point, now_ms: u64, double_click: bool) {
-        if double_click {
-            self.cancel_hold();
-            return;
-        }
+    /// Pointer pressed on `target`; (re)starts the hold timer.
+    pub fn press(&mut self, target: &str, pos: Point, now_ms: u64) {
         self.target = Some(target.to_string());
         self.tracker.press(pos, now_ms);
     }
 
-    /// Pointer moved; moving more than 4 px cancels the hold.
+    /// Movement beyond the ui_kit hold tolerance (4 DIP) cancels the pending hold.
     pub fn pointer_move(&mut self, pos: Point) {
         if self.tracker.pointer_move(pos) {
             self.target = None;
         }
     }
 
-    /// Advances the hold; enters rename once 3 s have elapsed.
-    pub fn tick(&mut self, now_ms: u64) -> RenamePhase {
+    /// Returns `Some(target)` exactly once, when a still-held press reaches 3 s; rename begins.
+    pub fn poll(&mut self, now_ms: u64) -> Option<String> {
         if self.target.is_some() && self.tracker.poll(now_ms) == HoldStatus::Completed {
             self.enter_editing();
+            return self.editing.clone();
         }
-        self.phase(now_ms)
+        None
     }
 
-    /// Pointer released; completes the rename when held for 3 s or more, else cancels.
-    pub fn release(&mut self, now_ms: u64) -> RenamePhase {
+    /// Release before 3 s cancels (plain click); release at or after 3 s enters rename.
+    pub fn release(&mut self, now_ms: u64) {
         if self.target.is_some() && self.tracker.is_complete(now_ms) {
             self.enter_editing();
         } else {
             self.cancel_hold();
         }
-        self.phase(now_ms)
+    }
+
+    /// Progressive tint fill in `[0, 1]`; `0` when no hold is pending.
+    pub fn progress(&self, now_ms: u64) -> f32 {
+        if self.target.is_some() {
+            self.tracker.progress(now_ms)
+        } else {
+            0.0
+        }
     }
 
     /// Milliseconds until the hold completes (for a one-shot timer).
@@ -91,33 +94,19 @@ impl HoldRename {
             .and_then(|_| self.tracker.remaining_ms(now_ms))
     }
 
-    pub fn phase(&self, now_ms: u64) -> RenamePhase {
-        if let Some(target) = &self.editing {
-            return RenamePhase::Editing {
-                target: target.clone(),
-            };
-        }
-        match &self.target {
-            Some(target) if self.tracker.is_active() => RenamePhase::Holding {
-                target: target.clone(),
-                progress: self.tracker.progress(now_ms),
-            },
-            _ => RenamePhase::Idle,
-        }
-    }
-
-    pub fn editing(&self) -> Option<&str> {
+    /// Target currently in inline-rename mode.
+    pub fn renaming(&self) -> Option<&str> {
         self.editing.as_deref()
     }
 
     /// Starts rename directly (context menu, Enter, name-on-create).
-    pub fn begin_editing(&mut self, target: &str) {
+    pub fn begin_rename(&mut self, target: &str) {
         self.cancel_hold();
         self.editing = Some(target.to_string());
     }
 
-    /// Ends the inline editor (commit or Escape); returns the target that was being renamed.
-    pub fn finish_editing(&mut self) -> Option<String> {
+    /// Leaves rename mode (commit or Escape); returns the target that was being renamed.
+    pub fn finish_rename(&mut self) -> Option<String> {
         self.editing.take()
     }
 
@@ -231,7 +220,7 @@ pub struct ShellModel {
     /// `×` on the banner hides it for the rest of the session.
     pub banner_dismissed: bool,
     pub blocked_count: usize,
-    pub rename: HoldRename,
+    pub rename: HoldToRename,
     pub toasts: ToastStack,
 }
 
@@ -240,14 +229,14 @@ impl Default for ShellModel {
         Self {
             sidebar_visible: true,
             inspector_visible: true,
-            sidebar_width: SIDEBAR_WIDTH,
-            inspector_width: INSPECTOR_WIDTH,
+            sidebar_width: SIDEBAR_DEFAULT_WIDTH,
+            inspector_width: INSPECTOR_DEFAULT_WIDTH,
             recent_height: RECENT_HEIGHT,
             inspector_tab: InspectorTab::Info,
             update_version: None,
             banner_dismissed: false,
             blocked_count: 0,
-            rename: HoldRename::new(),
+            rename: HoldToRename::new(),
             toasts: ToastStack::new(),
         }
     }
@@ -259,7 +248,7 @@ pub enum ShellEffect {
     /// Purely visual; repaint.
     Repaint,
     /// Apply a layout-first grid to the active tab.
-    ApplyGrid(GridShape),
+    ApplyGrid(GridPreset),
     /// Needs session / host work outside the view-model.
     Dispatch(ShellCommand),
 }
@@ -336,10 +325,10 @@ impl ShellModel {
                 self.show_commands();
                 ShellEffect::Repaint
             }
-            ShellCommand::LayoutSideBySide => ShellEffect::ApplyGrid(GridShape::Two),
-            ShellCommand::LayoutStacked => ShellEffect::ApplyGrid(GridShape::TwoStacked),
-            ShellCommand::LayoutThreeColumns => ShellEffect::ApplyGrid(GridShape::Three),
-            ShellCommand::LayoutFourGrid => ShellEffect::ApplyGrid(GridShape::Four),
+            ShellCommand::LayoutSideBySide => ShellEffect::ApplyGrid(GridPreset::Two),
+            ShellCommand::LayoutStacked => ShellEffect::ApplyGrid(GridPreset::TwoStacked),
+            ShellCommand::LayoutThreeColumns => ShellEffect::ApplyGrid(GridPreset::Three),
+            ShellCommand::LayoutFourGrid => ShellEffect::ApplyGrid(GridPreset::Four),
             other => ShellEffect::Dispatch(other),
         }
     }
@@ -358,27 +347,14 @@ mod tests {
 
     #[test]
     fn hold_rename_requires_three_seconds() {
-        let mut r = HoldRename::new();
-        r.press("s1", P, 1_000, false);
-        assert_eq!(r.release(3_999), RenamePhase::Idle);
+        let mut r = HoldToRename::new();
+        r.press("s1", P, 1_000);
+        r.release(3_999);
+        assert_eq!(r.renaming(), None);
 
-        r.press("s1", P, 10_000, false);
-        assert_eq!(
-            r.tick(13_000),
-            RenamePhase::Editing {
-                target: "s1".into()
-            }
-        );
-    }
-
-    #[test]
-    fn double_click_never_renames() {
-        let mut r = HoldRename::new();
-        r.press("s1", P, 0, false);
-        r.release(100);
-        r.press("s1", P, 200, true);
-        assert_eq!(r.tick(10_000), RenamePhase::Idle);
-        assert_eq!(r.release(10_000), RenamePhase::Idle);
+        r.press("s1", P, 10_000);
+        assert_eq!(r.poll(13_000), Some("s1".into()));
+        assert_eq!(r.renaming(), Some("s1"));
     }
 
     #[test]

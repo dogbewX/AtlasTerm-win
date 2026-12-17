@@ -40,8 +40,8 @@ pub enum ShellCommand {
     FocusPane(Direction),
     NextTab,
     PreviousTab,
-    /// `Alt+1…9`; 1-based tab index.
-    SelectTab(u8),
+    /// `Alt+1…9`; 0-based tab index (`Alt+1` → `0`).
+    SelectTab(usize),
     NextSection,
     PreviousSection,
     LayoutSideBySide,
@@ -84,10 +84,14 @@ pub fn route_key(vk_code: u16, mods: KeyModifiers) -> KeyRoute {
     }
 }
 
-/// Bytes to write to the focused pane's ConPTY for a forwarded key, or `None` when the key
-/// arrives as text through `WM_CHAR` (or has no VT mapping).
+/// Bytes to write to the focused pane's ConPTY: `None` when the chord is a shell command,
+/// otherwise exactly what the core encoder produces (`None` when the key arrives as text through
+/// `WM_CHAR` or has no VT mapping).
 pub fn encode_for_pane(vk_code: u16, mods: KeyModifiers, app_cursor_mode: bool) -> Option<Vec<u8>> {
-    encode_key_down(vk_code, mods, app_cursor_mode)
+    match route_key(vk_code, mods) {
+        KeyRoute::Command(_) => None,
+        KeyRoute::Forward => encode_key_down(vk_code, mods, app_cursor_mode),
+    }
 }
 
 fn lookup(vk_code: u16, m: KeyModifiers) -> Option<ShellCommand> {
@@ -143,7 +147,7 @@ fn lookup(vk_code: u16, m: KeyModifiers) -> Option<ShellCommand> {
             vk::RIGHT => Some(FocusPane(Direction::Right)),
             vk::UP => Some(FocusPane(Direction::Up)),
             vk::DOWN => Some(FocusPane(Direction::Down)),
-            vk::KEY_1..=vk::KEY_9 => Some(SelectTab((vk_code - vk::KEY_0) as u8)),
+            vk::KEY_1..=vk::KEY_9 => Some(SelectTab((vk_code - vk::KEY_1) as usize)),
             _ => None,
         },
         // Alt+Shift
@@ -178,7 +182,7 @@ mod tests {
         );
         assert_eq!(
             route_key(vk::KEY_9, KeyModifiers::ALT),
-            KeyRoute::Command(ShellCommand::SelectTab(9))
+            KeyRoute::Command(ShellCommand::SelectTab(8))
         );
     }
 

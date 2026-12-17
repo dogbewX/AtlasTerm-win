@@ -1,21 +1,21 @@
 //! Pure hit-region geometry for the native 3-column shell (no HWND, all values in DIPs).
 //!
 //! ```text
-//! ┌──────────────────────── UpdateBanner (28, optional) ─────────────────────────┐
-//! ├──────────────────────────────── Toolbar (44) ────────────────────────────────┤
-//! │ Sidebar (220) │ TabBar                                     │ Inspector (300) │
-//! │  Sections     │ Content (SplitTree / 2 · 2 stacked · 3 · 4)│  Info|Commands  │
-//! │  Recent       │                                            │                 │
-//! ├───────────────────────────────── StatusBar ──────────────────────────────────┤
+//! ┌──────────────────────────────── Toolbar (44) ────────────────────────────────┐
+//! │ Sidebar (220) │ UpdateBanner (28, optional)                │ Inspector (300) │
+//! │  Sections     │ TabBar                                     │  Info|Commands  │
+//! │               │ Content (SplitTree / 2 · 2 stacked · 3 · 4)│                 │
+//! │  Recent       │ StatusBar                                  │                 │
+//! └───────────────┴────────────────────────────────────────────┴─────────────────┘
 //! ```
 
 use atlasterm_core::session::split_node::{Axis, SplitNode};
 use atlasterm_core::ui_kit::{Point, Rect};
 
-pub const BANNER_HEIGHT: f32 = 28.0;
+pub const UPDATE_BANNER_HEIGHT: f32 = 28.0;
 pub const TOOLBAR_HEIGHT: f32 = 44.0;
-pub const SIDEBAR_WIDTH: f32 = 220.0;
-pub const INSPECTOR_WIDTH: f32 = 300.0;
+pub const SIDEBAR_DEFAULT_WIDTH: f32 = 220.0;
+pub const INSPECTOR_DEFAULT_WIDTH: f32 = 300.0;
 pub const TAB_BAR_HEIGHT: f32 = 32.0;
 pub const STATUS_BAR_HEIGHT: f32 = 24.0;
 pub const RECENT_HEIGHT: f32 = 160.0;
@@ -42,9 +42,9 @@ pub const TOAST_HEIGHT: f32 = 64.0;
 pub const TOAST_MARGIN: f32 = 12.0;
 pub const TOAST_SPACING: f32 = 8.0;
 
-/// Layout-first grid shapes offered by the toolbar and `Ctrl+Alt+2/3/4`.
+/// Layout-first grid presets offered by the toolbar and `Ctrl+Alt+2/3/4`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum GridShape {
+pub enum GridPreset {
     /// 2 side by side.
     Two,
     /// 2 stacked.
@@ -55,12 +55,12 @@ pub enum GridShape {
     Four,
 }
 
-impl GridShape {
+impl GridPreset {
     pub fn slot_count(self) -> usize {
         match self {
-            GridShape::Two | GridShape::TwoStacked => 2,
-            GridShape::Three => 3,
-            GridShape::Four => 4,
+            GridPreset::Two | GridPreset::TwoStacked => 2,
+            GridPreset::Three => 3,
+            GridPreset::Four => 4,
         }
     }
 }
@@ -79,7 +79,7 @@ pub struct ShellLayoutInput {
 }
 
 impl ShellLayoutInput {
-    /// Default widths with everything except the banner visible.
+    /// Default widths; banner hidden, sidebar and inspector visible.
     pub fn new(width: f32, height: f32) -> Self {
         Self {
             width,
@@ -87,112 +87,98 @@ impl ShellLayoutInput {
             banner_visible: false,
             sidebar_visible: true,
             inspector_visible: true,
-            sidebar_width: SIDEBAR_WIDTH,
-            inspector_width: INSPECTOR_WIDTH,
+            sidebar_width: SIDEBAR_DEFAULT_WIDTH,
+            inspector_width: INSPECTOR_DEFAULT_WIDTH,
             recent_height: RECENT_HEIGHT,
         }
     }
 }
 
-/// Toolbar control rects (left cluster then right cluster).
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct ToolbarLayout {
-    pub sidebar_toggle: Rect,
-    pub new_session: Rect,
-    pub shell_dropdown: Rect,
-    pub layout_two: Rect,
-    pub layout_two_stacked: Rect,
-    pub layout_three: Rect,
-    pub layout_four: Rect,
-    pub expand: Rect,
-    pub blocked_capsule: Rect,
-    pub settings: Rect,
-    pub inspector_toggle: Rect,
+/// Toolbar controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ToolbarButton {
+    SidebarToggle,
+    NewSession,
+    /// Shell-profile dropdown next to `+`.
+    ShellDropdown,
+    Layout(GridPreset),
+    Expand,
+    /// `● N blocked` capsule.
+    BlockedCapsule,
+    Settings,
+    InspectorToggle,
+}
+
+/// What lies under a point (controls and resizer bands before their containers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShellHit {
+    Toolbar,
+    ToolbarButton(ToolbarButton),
+    BannerDownload,
+    BannerDismiss,
+    Banner,
+    Sidebar,
+    SidebarResizer,
+    /// Bottom `Recent` panel of the sidebar.
+    SidebarRecent,
+    /// Drag band between sidebar sections and `Recent`.
+    RecentResizer,
+    TabBar,
+    Content,
+    Inspector,
+    InspectorResizer,
+    StatusBar,
 }
 
 /// Every top-level region of the main window.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShellLayout {
     pub window: Rect,
-    pub banner: Option<Rect>,
-    pub banner_download: Option<Rect>,
-    pub banner_dismiss: Option<Rect>,
     pub toolbar: Rect,
-    pub toolbar_controls: ToolbarLayout,
     pub sidebar: Option<Rect>,
     pub sidebar_sections: Option<Rect>,
     pub sidebar_recent: Option<Rect>,
     pub recent_resize_handle: Option<Rect>,
     pub sidebar_resize_handle: Option<Rect>,
+    /// Whole center column (banner + tab bar + content + status bar).
     pub center: Rect,
+    pub banner: Option<Rect>,
+    pub banner_download: Option<Rect>,
+    pub banner_dismiss: Option<Rect>,
     pub tab_bar: Rect,
     pub content: Rect,
+    pub status_bar: Rect,
     pub inspector: Option<Rect>,
     pub inspector_resize_handle: Option<Rect>,
-    pub status_bar: Rect,
+    pub sidebar_toggle: Rect,
+    pub new_session: Rect,
+    pub shell_dropdown: Rect,
+    /// 2, 2 stacked, 3, 4 (left to right).
+    pub layout_buttons: [Rect; 4],
+    pub expand: Rect,
+    pub blocked_capsule: Rect,
+    pub settings: Rect,
+    pub inspector_toggle: Rect,
 }
 
-/// What lies under a point, in priority order (controls before their containers).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ShellHit {
-    BannerDownload,
-    BannerDismiss,
-    Banner,
-    SidebarToggle,
-    NewSession,
-    ShellDropdown,
-    Layout(GridShape),
-    Expand,
-    BlockedCapsule,
-    Settings,
-    InspectorToggle,
-    Toolbar,
-    SidebarResize,
-    InspectorResize,
-    RecentResize,
-    SidebarSections,
-    SidebarRecent,
-    TabBar,
-    Content,
-    Inspector,
-    StatusBar,
-}
+const LAYOUT_PRESETS: [GridPreset; 4] = [
+    GridPreset::Two,
+    GridPreset::TwoStacked,
+    GridPreset::Three,
+    GridPreset::Four,
+];
 
 impl ShellLayout {
     pub fn compute(input: &ShellLayoutInput) -> Self {
         let window = Rect::new(0.0, 0.0, input.width.max(0.0), input.height.max(0.0));
-        let mut rest = window;
-
-        let (banner, banner_download, banner_dismiss) = if input.banner_visible {
-            let (b, r) = rest.split_top(BANNER_HEIGHT);
-            rest = r;
-            let (b_rest, dismiss) = b.split_right(BANNER_HEIGHT);
-            let (_, download) = b_rest.split_right(88.0);
-            (
-                Some(b),
-                Some(download.inset(4.0, 4.0)),
-                Some(dismiss.inset(4.0, 4.0)),
-            )
-        } else {
-            (None, None, None)
-        };
-
-        let (toolbar, r) = rest.split_top(TOOLBAR_HEIGHT);
-        rest = r;
-        let (body, status_bar) = rest.split_bottom(STATUS_BAR_HEIGHT);
+        let (toolbar, body) = window.split_top(TOOLBAR_HEIGHT);
         let mut center = body;
 
         let (sidebar, sidebar_resize_handle) = if input.sidebar_visible {
             let w = clamp_width(input.sidebar_width, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
             let (s, c) = center.split_left(w);
             center = c;
-            let handle = Rect::new(
-                s.right() - RESIZE_HANDLE_WIDTH / 2.0,
-                s.y,
-                RESIZE_HANDLE_WIDTH,
-                s.height,
-            );
-            (Some(s), Some(handle))
+            (Some(s), Some(vertical_handle(s.right(), s)))
         } else {
             (None, None)
         };
@@ -205,13 +191,7 @@ impl ShellLayout {
             );
             let (c, i) = center.split_right(w);
             center = c;
-            let handle = Rect::new(
-                i.x - RESIZE_HANDLE_WIDTH / 2.0,
-                i.y,
-                RESIZE_HANDLE_WIDTH,
-                i.height,
-            );
-            (Some(i), Some(handle))
+            (Some(i), Some(vertical_handle(i.x, i)))
         } else {
             (None, None)
         };
@@ -232,35 +212,98 @@ impl ShellLayout {
             None => (None, None, None),
         };
 
-        let (tab_bar, content) = center.split_top(TAB_BAR_HEIGHT);
+        let mut rest = center;
+        let (banner, banner_download, banner_dismiss) = if input.banner_visible {
+            let (b, r) = rest.split_top(UPDATE_BANNER_HEIGHT);
+            rest = r;
+            let (b_rest, dismiss) = b.split_right(UPDATE_BANNER_HEIGHT);
+            let (_, download) = b_rest.split_right(88.0);
+            (
+                Some(b),
+                Some(download.inset(4.0, 4.0)),
+                Some(dismiss.inset(4.0, 4.0)),
+            )
+        } else {
+            (None, None, None)
+        };
+        let (tab_bar, rest) = rest.split_top(TAB_BAR_HEIGHT);
+        let (content, status_bar) = rest.split_bottom(STATUS_BAR_HEIGHT);
 
+        let t = toolbar_layout(toolbar);
         ShellLayout {
             window,
-            banner,
-            banner_download,
-            banner_dismiss,
             toolbar,
-            toolbar_controls: toolbar_layout(toolbar),
             sidebar,
             sidebar_sections,
             sidebar_recent,
             recent_resize_handle,
             sidebar_resize_handle,
             center,
+            banner,
+            banner_download,
+            banner_dismiss,
             tab_bar,
             content,
+            status_bar,
             inspector,
             inspector_resize_handle,
-            status_bar,
+            sidebar_toggle: t.sidebar_toggle,
+            new_session: t.new_session,
+            shell_dropdown: t.shell_dropdown,
+            layout_buttons: t.layout_buttons,
+            expand: t.expand,
+            blocked_capsule: t.blocked_capsule,
+            settings: t.settings,
+            inspector_toggle: t.inspector_toggle,
         }
     }
 
-    /// Topmost region under `p`, or `None` outside the window.
+    /// Innermost region under `p`, or `None` outside the window. Resizer bands win over the
+    /// panels they border.
     pub fn hit_test(&self, p: Point) -> Option<ShellHit> {
         if !self.window.contains(p) {
             return None;
         }
         let in_opt = |r: Option<Rect>| r.is_some_and(|r| r.contains(p));
+        if self.toolbar.contains(p) {
+            let mut controls = vec![
+                (self.sidebar_toggle, ToolbarButton::SidebarToggle),
+                (self.new_session, ToolbarButton::NewSession),
+                (self.shell_dropdown, ToolbarButton::ShellDropdown),
+                (self.expand, ToolbarButton::Expand),
+                (self.blocked_capsule, ToolbarButton::BlockedCapsule),
+                (self.settings, ToolbarButton::Settings),
+                (self.inspector_toggle, ToolbarButton::InspectorToggle),
+            ];
+            for (r, preset) in self.layout_buttons.iter().zip(LAYOUT_PRESETS) {
+                controls.push((*r, ToolbarButton::Layout(preset)));
+            }
+            return Some(
+                controls
+                    .iter()
+                    .find(|(r, _)| r.contains(p))
+                    .map(|(_, b)| ShellHit::ToolbarButton(*b))
+                    .unwrap_or(ShellHit::Toolbar),
+            );
+        }
+        if in_opt(self.sidebar_resize_handle) {
+            return Some(ShellHit::SidebarResizer);
+        }
+        if in_opt(self.inspector_resize_handle) {
+            return Some(ShellHit::InspectorResizer);
+        }
+        if in_opt(self.recent_resize_handle) {
+            return Some(ShellHit::RecentResizer);
+        }
+        if in_opt(self.sidebar_recent) {
+            return Some(ShellHit::SidebarRecent);
+        }
+        if in_opt(self.sidebar) {
+            return Some(ShellHit::Sidebar);
+        }
+        if in_opt(self.inspector) {
+            return Some(ShellHit::Inspector);
+        }
         if in_opt(self.banner_download) {
             return Some(ShellHit::BannerDownload);
         }
@@ -270,61 +313,27 @@ impl ShellLayout {
         if in_opt(self.banner) {
             return Some(ShellHit::Banner);
         }
-        if self.toolbar.contains(p) {
-            let t = &self.toolbar_controls;
-            let controls = [
-                (t.sidebar_toggle, ShellHit::SidebarToggle),
-                (t.new_session, ShellHit::NewSession),
-                (t.shell_dropdown, ShellHit::ShellDropdown),
-                (t.layout_two, ShellHit::Layout(GridShape::Two)),
-                (
-                    t.layout_two_stacked,
-                    ShellHit::Layout(GridShape::TwoStacked),
-                ),
-                (t.layout_three, ShellHit::Layout(GridShape::Three)),
-                (t.layout_four, ShellHit::Layout(GridShape::Four)),
-                (t.expand, ShellHit::Expand),
-                (t.blocked_capsule, ShellHit::BlockedCapsule),
-                (t.settings, ShellHit::Settings),
-                (t.inspector_toggle, ShellHit::InspectorToggle),
-            ];
-            return Some(
-                controls
-                    .iter()
-                    .find(|(r, _)| r.contains(p))
-                    .map(|(_, h)| *h)
-                    .unwrap_or(ShellHit::Toolbar),
-            );
+        if self.tab_bar.contains(p) {
+            return Some(ShellHit::TabBar);
         }
         if self.status_bar.contains(p) {
             return Some(ShellHit::StatusBar);
-        }
-        if in_opt(self.sidebar_resize_handle) {
-            return Some(ShellHit::SidebarResize);
-        }
-        if in_opt(self.inspector_resize_handle) {
-            return Some(ShellHit::InspectorResize);
-        }
-        if in_opt(self.recent_resize_handle) {
-            return Some(ShellHit::RecentResize);
-        }
-        if in_opt(self.sidebar_recent) {
-            return Some(ShellHit::SidebarRecent);
-        }
-        if in_opt(self.sidebar_sections) {
-            return Some(ShellHit::SidebarSections);
-        }
-        if in_opt(self.inspector) {
-            return Some(ShellHit::Inspector);
-        }
-        if self.tab_bar.contains(p) {
-            return Some(ShellHit::TabBar);
         }
         if self.content.contains(p) {
             return Some(ShellHit::Content);
         }
         None
     }
+}
+
+/// Drag band centered on the vertical edge at `x`, spanning `column`'s height.
+fn vertical_handle(x: f32, column: Rect) -> Rect {
+    Rect::new(
+        x - RESIZE_HANDLE_WIDTH / 2.0,
+        column.y,
+        RESIZE_HANDLE_WIDTH,
+        column.height,
+    )
 }
 
 fn clamp_width(w: f32, min: f32, max: f32) -> f32 {
@@ -349,7 +358,18 @@ pub fn inspector_width_for_drag(window_width: f32, pointer_x: f32) -> f32 {
     )
 }
 
-fn toolbar_layout(toolbar: Rect) -> ToolbarLayout {
+struct ToolbarRects {
+    sidebar_toggle: Rect,
+    new_session: Rect,
+    shell_dropdown: Rect,
+    layout_buttons: [Rect; 4],
+    expand: Rect,
+    blocked_capsule: Rect,
+    settings: Rect,
+    inspector_toggle: Rect,
+}
+
+fn toolbar_layout(toolbar: Rect) -> ToolbarRects {
     let y = toolbar.y + (toolbar.height - TOOLBAR_BUTTON) / 2.0;
     let button = |x: f32, w: f32| Rect::new(x, y, w, TOOLBAR_BUTTON);
 
@@ -361,16 +381,9 @@ fn toolbar_layout(toolbar: Rect) -> ToolbarLayout {
     x += TOOLBAR_BUTTON;
     let shell_dropdown = button(x, 16.0);
     x += 16.0 + TOOLBAR_SPACING * 3.0;
-    let layout = |x: &mut f32| {
-        let r = button(*x, LAYOUT_BUTTON_WIDTH);
-        *x += LAYOUT_BUTTON_WIDTH;
-        r
-    };
-    let layout_two = layout(&mut x);
-    let layout_two_stacked = layout(&mut x);
-    let layout_three = layout(&mut x);
-    let layout_four = layout(&mut x);
-    x += TOOLBAR_SPACING * 2.0;
+    let layout_buttons =
+        std::array::from_fn(|i| button(x + i as f32 * LAYOUT_BUTTON_WIDTH, LAYOUT_BUTTON_WIDTH));
+    x += 4.0 * LAYOUT_BUTTON_WIDTH + TOOLBAR_SPACING * 2.0;
     let expand = button(x, TOOLBAR_BUTTON);
 
     // Right cluster (right to left): Inspector toggle, Settings, blocked capsule.
@@ -381,14 +394,11 @@ fn toolbar_layout(toolbar: Rect) -> ToolbarLayout {
     rx -= TOOLBAR_SPACING * 2.0 + BLOCKED_CAPSULE_WIDTH;
     let blocked_capsule = Rect::new(rx, y + 2.0, BLOCKED_CAPSULE_WIDTH, TOOLBAR_BUTTON - 4.0);
 
-    ToolbarLayout {
+    ToolbarRects {
         sidebar_toggle,
         new_session,
         shell_dropdown,
-        layout_two,
-        layout_two_stacked,
-        layout_three,
-        layout_four,
+        layout_buttons,
         expand,
         blocked_capsule,
         settings,
@@ -396,16 +406,17 @@ fn toolbar_layout(toolbar: Rect) -> ToolbarLayout {
     }
 }
 
-/// Slot rects for a layout-first grid, in slot order (reading order).
-pub fn grid_slot_rects(content: Rect, shape: GridShape, gap: f32) -> Vec<Rect> {
-    match shape {
-        GridShape::Two => content.columns(2, gap),
-        GridShape::TwoStacked => content.rows(2, gap),
-        GridShape::Three => content.columns(3, gap),
-        GridShape::Four => content
-            .rows(2, gap)
+/// Slot rects for a layout-first grid inside `content`, row-major (Four: TL, TR, BL, BR),
+/// separated by [`GRID_GAP`].
+pub fn grid_slot_rects(content: Rect, preset: GridPreset) -> Vec<Rect> {
+    match preset {
+        GridPreset::Two => content.columns(2, GRID_GAP),
+        GridPreset::TwoStacked => content.rows(2, GRID_GAP),
+        GridPreset::Three => content.columns(3, GRID_GAP),
+        GridPreset::Four => content
+            .rows(2, GRID_GAP)
             .into_iter()
-            .flat_map(|row| row.columns(2, gap))
+            .flat_map(|row| row.columns(2, GRID_GAP))
             .collect(),
     }
 }
@@ -540,17 +551,20 @@ mod tests {
         let mut input = ShellLayoutInput::new(1400.0, 900.0);
         input.banner_visible = true;
         let l = ShellLayout::compute(&input);
-        assert_eq!(l.banner.unwrap().height, BANNER_HEIGHT);
-        assert_eq!(l.toolbar.y, BANNER_HEIGHT);
         assert_eq!(l.toolbar.height, TOOLBAR_HEIGHT);
-        assert_eq!(l.sidebar.unwrap().width, SIDEBAR_WIDTH);
-        assert_eq!(l.inspector.unwrap().width, INSPECTOR_WIDTH);
-        assert_eq!(l.center.width, 1400.0 - SIDEBAR_WIDTH - INSPECTOR_WIDTH);
+        assert_eq!(l.banner.unwrap().height, UPDATE_BANNER_HEIGHT);
+        assert_eq!(l.banner.unwrap().y, TOOLBAR_HEIGHT);
+        assert_eq!(l.sidebar.unwrap().width, SIDEBAR_DEFAULT_WIDTH);
+        assert_eq!(l.inspector.unwrap().width, INSPECTOR_DEFAULT_WIDTH);
+        assert_eq!(
+            l.center.width,
+            1400.0 - SIDEBAR_DEFAULT_WIDTH - INSPECTOR_DEFAULT_WIDTH
+        );
     }
 
     #[test]
     fn four_grid_is_two_by_two() {
-        let r = grid_slot_rects(Rect::new(0.0, 0.0, 204.0, 104.0), GridShape::Four, 4.0);
+        let r = grid_slot_rects(Rect::new(0.0, 0.0, 204.0, 104.0), GridPreset::Four);
         assert_eq!(r.len(), 4);
         assert_eq!(r[3], Rect::new(104.0, 54.0, 100.0, 50.0));
     }
