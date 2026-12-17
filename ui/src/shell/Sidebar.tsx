@@ -12,7 +12,7 @@ import { CollapsibleSection, StatusDot } from "../design/AtlasPrimitives";
 import { useSessionStore } from "../store/sessionStore";
 import { useSettingsStore } from "../store/settingsStore";
 import { createPressHold, type PressHold } from "./pressHold";
-import { SectionContextMenu } from "./SectionContextMenu";
+import { RENAME_SECTION_EVENT } from "./SectionContextMenu";
 import "../styles/sidebar-hold.css";
 import {
   collectCells,
@@ -84,6 +84,15 @@ export function Sidebar({ width }: { width?: number }) {
     return () => {
       for (const h of holders.values()) h.cancel();
     };
+  }, []);
+
+  useEffect(() => {
+    const onRenameSection = (e: Event) => {
+      const id = (e as CustomEvent<string>).detail;
+      if (typeof id === "string") startRenameRef.current({ kind: "section", id });
+    };
+    window.addEventListener(RENAME_SECTION_EVENT, onRenameSection);
+    return () => window.removeEventListener(RENAME_SECTION_EVENT, onRenameSection);
   }, []);
 
   if (!session || !session.sidebarVisible) {
@@ -604,7 +613,6 @@ export function Sidebar({ width }: { width?: number }) {
           </button>
         </div>
       )}
-      <SectionContextMenu onRename={(id) => startRename({ kind: "section", id })} />
       {defaultFolderMissing && (
         <div className="atlas-sidebar-notice" role="status">
           Saved folder is missing; using Home.

@@ -67,7 +67,14 @@ export function RemoveWorktreeModal() {
     setRemoving(true);
     setError(null);
     removeWorktree({ sectionId: section.id, force }).catch((err: unknown) => {
-      setError(errorMessage(err));
+      const message = errorMessage(err);
+      // `dirty:` means uncommitted changes appeared; keep the modal open so
+      // the user can check Force and retry.
+      setError(
+        message.startsWith("dirty:")
+          ? `${message.slice("dirty:".length).trim() || "Uncommitted changes"}. Check Force to discard them.`
+          : message,
+      );
       setRemoving(false);
     });
   };

@@ -342,7 +342,9 @@ export function Inspector({ width }: { width?: number }) {
                     <LabeledField label="Dirty" value={formatDirty(gitStatus.dirtyCount)} />
                   </>
                 ) : gitStatusLoaded ? (
-                  <LabeledField label="Git" value="Not a repository" />
+                  <div className="atlas-field-row">
+                    <div className="atlas-field-row-value">Git: Not a repository</div>
+                  </div>
                 ) : (
                   section.branch && (
                     <LabeledField

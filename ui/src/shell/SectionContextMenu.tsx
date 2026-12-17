@@ -2,8 +2,11 @@ import { useEffect } from "react";
 import { sessionClient } from "../store/SessionClient";
 import { useSessionStore } from "../store/sessionStore";
 
-/** Right-click menu for a Sidebar section row. */
-export function SectionContextMenu({ onRename }: { onRename?: (sectionId: string) => void }) {
+/** Window event the Sidebar listens for to start an inline section rename. */
+export const RENAME_SECTION_EVENT = "atlas:rename-section";
+
+/** Right-click menu for a Sidebar section row. Mounted once in App. */
+export function SectionContextMenu() {
   const menu = useSessionStore((s) => s.sectionContextMenu);
   const session = useSessionStore((s) => s.session);
   const setMenu = useSessionStore((s) => s.setSectionContextMenu);
@@ -45,18 +48,18 @@ export function SectionContextMenu({ onRename }: { onRename?: (sectionId: string
       role="menu"
       onMouseDown={(e) => e.stopPropagation()}
     >
-      {onRename && (
-        <>
-          <button
-            type="button"
-            className="atlas-menu-item"
-            onClick={() => run(() => onRename(section.id))}
-          >
-            <span>Rename…</span>
-          </button>
-          <div className="atlas-menu-sep" />
-        </>
-      )}
+      <button
+        type="button"
+        className="atlas-menu-item"
+        onClick={() =>
+          run(() =>
+            window.dispatchEvent(new CustomEvent(RENAME_SECTION_EVENT, { detail: section.id })),
+          )
+        }
+      >
+        <span>Rename…</span>
+      </button>
+      <div className="atlas-menu-sep" />
       <button
         type="button"
         className="atlas-menu-item"

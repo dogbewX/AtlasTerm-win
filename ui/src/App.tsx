@@ -12,6 +12,7 @@ import { NewSectionModal } from "./shell/NewSectionModal";
 import { NewSessionPicker } from "./shell/NewSessionPicker";
 import { NewWorktreeModal } from "./shell/NewWorktreeModal";
 import { PaneContextMenu } from "./shell/PaneContextMenu";
+import { SectionContextMenu } from "./shell/SectionContextMenu";
 import { RemoveWorktreeModal } from "./shell/RemoveWorktreeModal";
 import { Sidebar } from "./shell/Sidebar";
 import { SplitTree } from "./shell/SplitTree";
@@ -401,6 +402,7 @@ export function App() {
       <MultilinePasteModal />
       <IntegrationOfferModal />
       <PaneContextMenu />
+      <SectionContextMenu />
       <AboutModal />
       <UpdateDialog />
       <ClipboardWriteModal />
