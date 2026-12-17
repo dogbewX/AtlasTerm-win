@@ -57,6 +57,14 @@ Invoke-Step 'Frontend production bundle (vite build)' {
     npm --prefix $uiDir run build
 }
 
+# Cargo hashes workspace crates by their repo-relative path, so every worktree sharing the
+# target cache writes the same artifact slots. Another worktree's newer build then looks
+# fresh here. Bumping each crate root's mtime forces the workspace crates (not crates.io
+# dependencies) to rebuild from this checkout.
+Get-ChildItem -Path (Join-Path $root 'crates\*\src\*.rs') -File |
+    Where-Object { $_.Name -in 'lib.rs', 'main.rs' } |
+    ForEach-Object { $_.LastWriteTime = Get-Date }
+
 if ($Quick) {
     Invoke-Step 'Rust quick typecheck (cargo check)' {
         Push-Location $root

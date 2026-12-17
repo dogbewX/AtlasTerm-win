@@ -1,5 +1,20 @@
 //! Windows-safe path helpers and Git worktree probe abstraction.
 
+pub mod bootstrap;
+pub mod mini_yaml;
+pub mod worktrees;
+
+pub use bootstrap::{
+    apply, load_config, parse_config, plan, safe_relative_entry, sequence_commands,
+    unlink_bootstrap_links, BootstrapAction, BootstrapConfig, BootstrapError, BootstrapFs,
+    BootstrapPlan, BootstrapReport, FailedEntry, LinkKind, LinkedEntry, SkipReason, SkippedEntry,
+};
+pub use mini_yaml::{MiniYaml, MiniYamlError, YamlValue};
+pub use worktrees::{
+    branch_slug, parse_worktree_list, CommandOutput, CommandRunner, GitStatus, GitWorktrees,
+    WorktreeError, WorktreeInfo,
+};
+
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
