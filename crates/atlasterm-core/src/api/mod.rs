@@ -13,6 +13,7 @@ pub mod router;
 pub mod runtime;
 pub mod session_events;
 pub mod wire;
+pub mod worktree_handlers;
 
 pub use cli::{CliCommand, CliParser, UsageError};
 pub use events::ApiEventHub;
@@ -23,7 +24,8 @@ pub use public_id::{PublicId, PublicIdError};
 pub use report_precedence::{detection_may_override, Clock};
 pub use router::{ApiOutcome, ApiRouter, METHODS};
 pub use runtime::{
-    MutateFn, Notifier, PaneRuntime, ReadSource, RouterDeps, SessionAccess, SessionResumer, Sleeper,
+    MutateFn, Notifier, PaneRuntime, ReadSource, RouterDeps, SessionAccess, SessionResumer,
+    Sleeper, WorktreeCreateRequest, WorktreeRuntime, WorktreeRuntimeError,
 };
 pub use session_events::diff_session_events;
 pub use wire::{

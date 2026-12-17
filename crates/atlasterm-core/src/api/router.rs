@@ -16,7 +16,8 @@ use crate::api::events::ApiEventHub;
 use crate::api::key_encoder::encode_key;
 use crate::api::report_precedence::{detection_may_override, Clock};
 use crate::api::runtime::{
-    MutateFn, Notifier, PaneRuntime, ReadSource, RouterDeps, SessionAccess, SessionResumer, Sleeper,
+    MutateFn, Notifier, PaneRuntime, ReadSource, RouterDeps, SessionAccess, SessionResumer,
+    Sleeper, WorktreeRuntime,
 };
 use crate::api::session_events::diff_session_events;
 use crate::api::wire::{ApiError, ApiErrorCode, ApiRequest, ApiResponse, ConnId};
@@ -143,6 +144,7 @@ pub struct ApiRouter {
     pub(super) registry: Option<Arc<SessionRegistry>>,
     hub: Arc<ApiEventHub>,
     reports: Mutex<HashMap<String, ReportEntry>>,
+    pub(super) worktrees: Option<Arc<dyn WorktreeRuntime>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -220,7 +222,7 @@ fn agent_json(s: &Session, p: &Pane) -> Option<Value> {
     }))
 }
 
-fn pane_json(s: &Session, w: &Workspace, t: &Tab, p: &Pane) -> Value {
+pub(super) fn pane_json(s: &Session, w: &Workspace, t: &Tab, p: &Pane) -> Value {
     let id = pub_pane(s, &p.id);
     json!({
         "id": id,
@@ -255,7 +257,7 @@ fn tab_json(s: &Session, w: &Workspace, t: &Tab) -> Value {
     })
 }
 
-fn ws_json(s: &Session, w: &Workspace, detail: bool) -> Value {
+pub(super) fn ws_json(s: &Session, w: &Workspace, detail: bool) -> Value {
     let id = s.public_id_of_workspace(&w.id);
     let mut v = json!({
         "id": id,
@@ -297,7 +299,14 @@ impl ApiRouter {
             registry: deps.registry,
             hub: deps.hub,
             reports: Mutex::new(HashMap::new()),
+            worktrees: None,
         }
+    }
+
+    /// Enables `worktree.*`; without a runtime those methods return `unsupported`.
+    pub fn with_worktrees(mut self, runtime: Arc<dyn WorktreeRuntime>) -> Self {
+        self.worktrees = Some(runtime);
+        self
     }
 
     pub fn hub(&self) -> &Arc<ApiEventHub> {
@@ -489,6 +498,10 @@ impl ApiRouter {
                 Ok(json!({"subscribed": true}))
             }
 
+            "worktree.list" if self.worktrees.is_some() => self.worktree_list(p),
+            "worktree.create" if self.worktrees.is_some() => self.worktree_create(p),
+            "worktree.open" if self.worktrees.is_some() => self.worktree_open(p),
+            "worktree.remove" if self.worktrees.is_some() => self.worktree_remove(p),
             m if m.starts_with("worktree.") => Err(ApiError::new(
                 ApiErrorCode::Unsupported,
                 "worktrees arrive with spec 06",

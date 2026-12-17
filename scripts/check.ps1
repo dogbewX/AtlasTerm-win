@@ -57,6 +57,14 @@ Invoke-Step 'Frontend production bundle (vite build)' {
     npm --prefix $uiDir run build
 }
 
+# Cargo hashes workspace crates by their repo-relative path, so every worktree sharing the
+# target cache writes the same artifact slots. Another worktree's newer build then looks
+# fresh here. Bumping each crate root's mtime forces the workspace crates (not crates.io
+# dependencies) to rebuild from this checkout.
+Get-ChildItem -Path (Join-Path $root 'crates\*\src\*.rs') -File |
+    Where-Object { $_.Name -in 'lib.rs', 'main.rs' } |
+    ForEach-Object { $_.LastWriteTime = Get-Date }
+
 if ($Quick) {
     Invoke-Step 'Rust quick typecheck (cargo check)' {
         Push-Location $root
@@ -67,10 +75,23 @@ if ($Quick) {
         }
     }
 } else {
+    # Another worktree sharing the target cache can briefly hold the same test executable open,
+    # making Windows refuse to launch it (os error 32) or the linker refuse to overwrite it
+    # (LNK1104). Retry only those failures.
     Invoke-Step 'Rust workspace unit & fixture tests (cargo test)' {
         Push-Location $root
         try {
-            cargo test --workspace
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+                $locked = $false
+                cargo test --workspace 2>&1 | ForEach-Object {
+                    $line = "$_"
+                    Write-Host $line
+                    if ($line -match 'os error 32|LNK1104') { $locked = $true }
+                }
+                if ($LASTEXITCODE -eq 0 -or -not $locked -or $attempt -eq 3) { break }
+                Write-Host "== cargo test hit a locked test executable; retrying ($attempt/3)"
+                Start-Sleep -Seconds (10 * $attempt)
+            }
         } finally {
             Pop-Location
         }
@@ -83,6 +104,10 @@ if ($Quick) {
         } finally {
             Pop-Location
         }
+    }
+
+    Invoke-Step 'AtlasSuite sync script tests (test-sync-suite.ps1)' {
+        pwsh -NoProfile -File (Join-Path $PSScriptRoot 'test-sync-suite.ps1')
     }
 }
 

@@ -1,0 +1,9 @@
+# branch.oid 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b
+# branch.head main
+# branch.upstream origin/main
+# branch.ab +0 -2
+1 .M N... 100644 100644 100644 abc1234 abc1234 src/main.rs
+1 M. N... 100644 100644 100644 abc1234 def5678 README.md
+2 R. N... 100644 100644 100644 abc1234 abc1234 R100 src/new.rs	src/old.rs
+? notes.txt
+? dir with space/file.txt
