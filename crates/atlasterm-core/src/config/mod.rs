@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::command_log::types::{DEFAULT_OUTPUT_LIMIT_KB, OUTPUT_LIMIT_CHOICES_KB};
+use crate::notify::{NotificationStyle, DEFAULT_DELAY_MS, MAX_DELAY_MS};
 use crate::theme::AppearanceMode;
 
 pub mod store;
@@ -128,6 +129,23 @@ pub struct AppConfig {
     pub offered_integrations: Vec<String>,
     #[serde(default)]
     pub agent_launch_overrides: HashMap<String, Vec<String>>,
+    #[serde(default = "default_true")]
+    pub notify_blocked: bool,
+    #[serde(default = "default_true")]
+    pub notify_done: bool,
+    #[serde(default)]
+    pub notification_style: NotificationStyle,
+    #[serde(
+        default = "default_notify_delay_ms",
+        deserialize_with = "deserialize_notify_delay_ms"
+    )]
+    pub notify_delay_ms: u64,
+    #[serde(default = "default_true")]
+    pub sound_enabled: bool,
+    #[serde(default)]
+    pub sound_muted_agents: Vec<String>,
+    #[serde(default)]
+    pub keep_running_in_tray: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -149,6 +167,13 @@ fn default_output_limit_kb() -> usize {
 }
 fn default_history_days() -> u32 {
     DEFAULT_SESSION_HISTORY_DAYS
+}
+fn default_notify_delay_ms() -> u64 {
+    DEFAULT_DELAY_MS
+}
+/// Clamps `notify_delay_ms` into `0..=MAX_DELAY_MS` on every read.
+fn deserialize_notify_delay_ms<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    Ok(u64::deserialize(d)?.min(MAX_DELAY_MS))
 }
 
 impl Default for AppConfig {
@@ -173,6 +198,13 @@ impl Default for AppConfig {
             update_last_check_unix: None,
             offered_integrations: Vec::new(),
             agent_launch_overrides: HashMap::new(),
+            notify_blocked: true,
+            notify_done: true,
+            notification_style: NotificationStyle::Auto,
+            notify_delay_ms: DEFAULT_DELAY_MS,
+            sound_enabled: true,
+            sound_muted_agents: Vec::new(),
+            keep_running_in_tray: false,
             extra: Map::new(),
         }
     }
@@ -203,6 +235,7 @@ impl AppConfig {
         }
         self.agent_launch_overrides
             .retain(|_, argv| !argv.is_empty());
+        self.notify_delay_ms = self.notify_delay_ms.min(MAX_DELAY_MS);
         self
     }
 
@@ -344,6 +377,36 @@ mod tests {
         assert_eq!(cfg.font_size, 13);
         assert_eq!(cfg.offered_integrations, vec!["claude".to_string()]);
         assert_eq!(cfg.extra.get("zzz"), Some(&Value::from(1)));
+    }
+
+    #[test]
+    fn notification_prefs_defaults_from_empty_object() {
+        let cfg: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(cfg.notify_blocked && cfg.notify_done);
+        assert_eq!(cfg.notification_style, NotificationStyle::Auto);
+        assert_eq!(cfg.notify_delay_ms, 1500);
+        assert!(cfg.sound_enabled);
+        assert!(cfg.sound_muted_agents.is_empty());
+        assert!(!cfg.keep_running_in_tray);
+        assert_eq!(cfg, AppConfig::default());
+        let prefs = crate::notify::NotificationPrefs::from(&cfg);
+        assert_eq!(prefs, crate::notify::NotificationPrefs::default());
+    }
+
+    #[test]
+    fn notification_prefs_delay_clamps_to_max() {
+        let cfg: AppConfig = serde_json::from_str(r#"{"notify_delay_ms":99999}"#).unwrap();
+        assert_eq!(cfg.notify_delay_ms, 10_000);
+        let obj: Map<String, Value> =
+            serde_json::from_str(r#"{"notify_delay_ms":99999,"notification_style":"system_only"}"#)
+                .unwrap();
+        let cfg = AppConfig::from_object(&obj);
+        assert_eq!(cfg.notify_delay_ms, 10_000);
+        assert_eq!(cfg.notification_style, NotificationStyle::SystemOnly);
+        assert_eq!(
+            crate::notify::NotificationPrefs::from(&cfg).delay_ms,
+            10_000
+        );
     }
 
     #[test]
