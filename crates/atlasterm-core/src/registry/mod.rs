@@ -401,9 +401,9 @@ mod tests {
             let out = if i == 0 { "needle_100% done" } else { "ok" };
             run_cmd(log, sess, "cargo test", out, 100.0 + i as f64);
         }
-        // 10 runs of "npm run build", newer than the last cargo run.
+        // 10 runs of "yarn build", newer than the last cargo run.
         for i in 0..10 {
-            run_cmd(log, "s1", "npm run build", "ok", 200.0 + i as f64);
+            run_cmd(log, "s1", "yarn build", "ok", 200.0 + i as f64);
         }
         // 3 runs of "git status" (padded variant groups with trimmed) and a single "ls".
         run_cmd(log, "s1", " git status ", "ok", 300.0);
@@ -414,7 +414,7 @@ mod tests {
 
         let ranked = log.ranked_unique_commands(10, None);
         let names: Vec<&str> = ranked.iter().map(|r| r.command.as_str()).collect();
-        assert_eq!(names, ["npm run build", "cargo test", "git status", "ls"]);
+        assert_eq!(names, ["yarn build", "cargo test", "git status", "ls"]);
         let counts: Vec<usize> = ranked.iter().map(|r| r.count).collect();
         assert_eq!(counts, [10, 12, 3, 1]);
         assert_eq!(ranked[1].last_run.started_at, 111.0);

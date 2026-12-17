@@ -23,11 +23,6 @@ pub struct Acknowledgement {
 /// Third-party credits listed in About.
 pub const ACKNOWLEDGEMENTS: &[Acknowledgement] = &[
     Acknowledgement {
-        name: "xterm.js",
-        licence: "MIT",
-        url: "https://github.com/xtermjs/xterm.js",
-    },
-    Acknowledgement {
         name: "windows-rs",
         licence: "MIT/Apache-2.0",
         url: "https://github.com/microsoft/windows-rs",
@@ -126,8 +121,8 @@ mod tests {
         assert!(EULA_TEXT.starts_with("# Atlas Suite End User License Agreement"));
         assert!(EULA_TEXT.contains("EULA version 1"));
         let names: Vec<&str> = ACKNOWLEDGEMENTS.iter().map(|a| a.name).collect();
-        assert_eq!(names, ["xterm.js", "windows-rs", "rusqlite"]);
-        let windows_rs = &ACKNOWLEDGEMENTS[1];
+        assert_eq!(names, ["windows-rs", "rusqlite"]);
+        let windows_rs = &ACKNOWLEDGEMENTS[0];
         assert_eq!(windows_rs.licence, "MIT/Apache-2.0");
         assert_eq!(windows_rs.url, "https://github.com/microsoft/windows-rs");
     }

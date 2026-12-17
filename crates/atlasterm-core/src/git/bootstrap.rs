@@ -739,7 +739,7 @@ worktree:
   link:
     - node_modules
     - 'target'
-  setup: "npm ci"
+  setup: "yarn install"
   env:   { ATLASTERM_WORKTREE: "1", MODE: 'dev' }
   globs: ["*.x"]
 "#;
@@ -771,7 +771,7 @@ matrix:
             .unwrap();
         assert_eq!(config.copy, vec![".env", ".env.local", "config/local.json"]);
         assert_eq!(config.link, vec!["node_modules", "target"]);
-        assert_eq!(config.setup.as_deref(), Some("npm ci"));
+        assert_eq!(config.setup.as_deref(), Some("yarn install"));
         assert_eq!(
             config.env.get("ATLASTERM_WORKTREE").map(String::as_str),
             Some("1")
@@ -860,7 +860,7 @@ matrix:
                 .chain([".env".into(), "missing".into(), "exists".into()])
                 .collect(),
             link: vec!["evil".into()],
-            setup: Some("npm ci".into()),
+            setup: Some("yarn install".into()),
             ..BootstrapConfig::default()
         };
         let plan = plan(Path::new(r"C:\r"), Path::new(r"C:\w"), &config, &fs);
@@ -889,7 +889,7 @@ matrix:
             path: "exists".into(),
             reason: SkipReason::DestinationExists
         }));
-        assert_eq!(plan.setup(), Some("npm ci"));
+        assert_eq!(plan.setup(), Some("yarn install"));
     }
 
     #[test]
@@ -922,7 +922,7 @@ matrix:
                     path: "x".into(),
                     reason: SkipReason::SourceMissing,
                 },
-                BootstrapAction::Setup("npm ci".into()),
+                BootstrapAction::Setup("yarn install".into()),
             ],
         };
         let report = apply(&plan, &fs);
@@ -941,7 +941,7 @@ matrix:
             ]
         );
         assert_eq!(report.skipped.len(), 1);
-        assert_eq!(report.setup.as_deref(), Some("npm ci"));
+        assert_eq!(report.setup.as_deref(), Some("yarn install"));
 
         // Re-applying never writes an existing destination.
         fs.writes.lock().unwrap().clear();
@@ -997,12 +997,12 @@ matrix:
     #[test]
     fn sequences_commands_per_shell() {
         assert_eq!(
-            sequence_commands(ShellQuotingStyle::PowerShell, &["npm ci", "claude"]),
-            "npm ci; claude"
+            sequence_commands(ShellQuotingStyle::PowerShell, &["yarn install", "claude"]),
+            "yarn install; claude"
         );
         assert_eq!(
-            sequence_commands(ShellQuotingStyle::Cmd, &["npm ci", "", "claude"]),
-            "npm ci & claude"
+            sequence_commands(ShellQuotingStyle::Cmd, &["yarn install", "", "claude"]),
+            "yarn install & claude"
         );
         assert_eq!(
             sequence_commands(ShellQuotingStyle::Posix, &["", "claude"]),
