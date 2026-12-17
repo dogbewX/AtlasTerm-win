@@ -2,10 +2,16 @@
 //!
 //! Implements ConPTY hosting, Win32 process-tree/PEB snapshots, foreground
 //! descendant process stop, Named Pipe IPC, Windows path conventions, user
-//! `PATH` registration, and the native Win32 clipboard.
+//! `PATH` registration, the native Win32 clipboard, plus the native Win32 +
+//! Direct2D/DirectWrite window host and painters (`d2d_window`, `d2d_painter`,
+//! `terminal_painter`).
 
 pub mod clipboard;
 pub mod conpty;
+#[cfg(windows)]
+pub mod d2d_painter;
+#[cfg(windows)]
+pub mod d2d_window;
 pub mod git_probe;
 pub mod git_runner;
 pub mod http_fetch;
@@ -17,6 +23,8 @@ pub mod process_tree;
 pub mod shell_ui;
 pub mod shells;
 pub mod sound;
+#[cfg(windows)]
+pub mod terminal_painter;
 pub mod toast;
 pub mod worktree_fs;
 

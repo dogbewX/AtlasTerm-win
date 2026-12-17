@@ -16,6 +16,7 @@ pub mod registry;
 pub mod session;
 pub mod terminal;
 pub mod theme;
+pub mod ui_kit;
 pub mod update;
 
 pub const APP_NAME: &str = "AtlasTerm";
