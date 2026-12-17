@@ -15,6 +15,44 @@ describe("Windows keymap", () => {
     }
   });
 
+  it("maps plain Ctrl+, to openSettings", () => {
+    expect(
+      matchWindowsShortcut({ key: ",", code: "Comma", ctrlKey: true, shiftKey: false, altKey: false }),
+    ).toEqual({ type: "openSettings" });
+    expect(
+      matchWindowsShortcut({ key: ",", ctrlKey: true, shiftKey: false, altKey: false }),
+    ).toEqual({ type: "openSettings" });
+    // Non-US layouts may produce another key value on the Comma key.
+    expect(
+      matchWindowsShortcut({ key: ";", code: "Comma", ctrlKey: true, shiftKey: false, altKey: false }),
+    ).toEqual({ type: "openSettings" });
+  });
+
+  it("does not map Ctrl+, with extra modifiers or without Ctrl", () => {
+    expect(
+      matchWindowsShortcut({ key: "<", code: "Comma", ctrlKey: true, shiftKey: true, altKey: false }),
+    ).toBeNull();
+    expect(
+      matchWindowsShortcut({ key: ",", code: "Comma", ctrlKey: true, shiftKey: true, altKey: false }),
+    ).toBeNull();
+    expect(
+      matchWindowsShortcut({ key: ",", code: "Comma", ctrlKey: true, shiftKey: false, altKey: true }),
+    ).toBeNull();
+    expect(
+      matchWindowsShortcut({
+        key: ",",
+        code: "Comma",
+        ctrlKey: true,
+        shiftKey: false,
+        altKey: false,
+        metaKey: true,
+      }),
+    ).toBeNull();
+    expect(
+      matchWindowsShortcut({ key: ",", code: "Comma", ctrlKey: false, shiftKey: false, altKey: false }),
+    ).toBeNull();
+  });
+
   it("maps Ctrl+Shift, Ctrl+Alt, and Alt navigation chords", () => {
     expect(
       matchWindowsShortcut({
