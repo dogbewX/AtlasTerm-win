@@ -13,7 +13,8 @@ use atlasterm_core::agents::{
 };
 use atlasterm_core::api::{
     ApiError, ApiErrorCode, ApiEventHub, ApiRouter, Clock, MutateFn, Notifier, PaneRuntime,
-    ReadSource, RouterDeps, SessionAccess, SessionResumer, Sleeper,
+    ReadSource, RouterDeps, SessionAccess, SessionResumer, Sleeper, WorktreeCreateRequest,
+    WorktreeRuntime, WorktreeRuntimeError,
 };
 use atlasterm_core::registry::{ResumeTarget, SessionRegistry};
 use atlasterm_core::session::Session;
@@ -27,6 +28,7 @@ use crate::agent_monitor::AgentMonitorService;
 use crate::pane_host::PaneRegistry;
 use crate::registry_commands::{resume_session, ResumePaneCommandEvent};
 use crate::session_manager::{SessionManager, SessionStatePayload};
+use crate::worktree_service::{CreateWorktreeRequest, WorktreeService};
 use crate::AppState;
 
 /// Payload emitted as the `"api-notification"` Tauri event by `notification.show`.
@@ -396,6 +398,116 @@ impl SessionResumer for ApiHost {
     }
 }
 
+/// `WorktreeRuntime` for the RPC router, delegating to the same [`WorktreeService`] as the
+/// Tauri commands. Session changes are mirrored to the UI through the injected sink.
+pub struct ApiWorktreeRuntime {
+    service: WorktreeService,
+    sessions: Arc<SessionManager>,
+    ui: Arc<dyn UiEventSink>,
+}
+
+impl ApiWorktreeRuntime {
+    /// Wraps `service`; hub publishing is disabled because the router publishes diffs itself.
+    pub fn new(
+        service: WorktreeService,
+        sessions: Arc<SessionManager>,
+        ui: Arc<dyn UiEventSink>,
+    ) -> Self {
+        Self {
+            service: service.without_hub_events(),
+            sessions,
+            ui,
+        }
+    }
+
+    /// Production runtime over `AppState`: real git and NTFS, auto-commands through `ui`.
+    pub fn from_app_state(state: &AppState, ui: Arc<dyn UiEventSink>) -> Self {
+        let sink_ui = Arc::clone(&ui);
+        let closer_ui = Arc::clone(&ui);
+        let panes = Arc::clone(&state.panes);
+        let monitor = Arc::clone(&state.monitor);
+        let input_buffers = Arc::clone(&state.input_buffers);
+        let service = WorktreeService::windows(Arc::new(move |pane_id: &str, command: &str| {
+            sink_ui.emit_resume_pane_command(pane_id, command);
+        }))
+        .with_pane_closer(Arc::new(move |ids: &[String]| {
+            crate::close_removed_pane_ids(&panes, &monitor, &input_buffers, ids);
+            closer_ui.emit_registry_changed();
+        }))
+        .with_manifests(state.monitor.bundled_manifests());
+        Self::new(service, Arc::clone(&state.sessions), ui)
+    }
+}
+
+impl WorktreeRuntime for ApiWorktreeRuntime {
+    fn list(&self, repo: &str) -> Result<Value, WorktreeRuntimeError> {
+        let rows = self.service.list(&self.sessions, repo)?;
+        Ok(Value::Array(
+            rows.into_iter()
+                .map(|row| {
+                    json!({
+                        "path": row.info.path,
+                        "head": row.info.head,
+                        "branch": row.info.branch,
+                        "is_main": row.info.is_main,
+                        "is_bare": row.info.is_bare,
+                        "detached": row.info.detached,
+                        "locked": row.info.locked,
+                        "prunable": row.info.prunable,
+                        "section_id": row.section_id,
+                    })
+                })
+                .collect(),
+        ))
+    }
+
+    fn create(&self, request: WorktreeCreateRequest) -> Result<Value, WorktreeRuntimeError> {
+        let branch = request.branch.clone();
+        let response = self.service.create(
+            &self.sessions,
+            CreateWorktreeRequest {
+                repo: request.repo,
+                branch: request.branch,
+                base: request.base,
+                location: request.location,
+                bootstrap: request.bootstrap,
+                agent: request.agent,
+                shell_id: None,
+            },
+        )?;
+        self.ui.emit_session_updated(&response.payload);
+        Ok(json!({
+            "path": response.path,
+            "branch": branch,
+            "section_id": response.section_id,
+            "pane_id": response.pane_id,
+            "bootstrap": response.report,
+        }))
+    }
+
+    fn open(&self, path: &str, label: Option<&str>) -> Result<Value, WorktreeRuntimeError> {
+        let response = self.service.open(&self.sessions, path, label)?;
+        self.ui.emit_session_updated(&response.payload);
+        Ok(json!({
+            "path": response.path,
+            "section_id": response.section_id,
+            "pane_id": response.pane_id,
+            "focused_existing": response.focused_existing,
+        }))
+    }
+
+    fn remove(&self, path: &str, force: bool) -> Result<Value, WorktreeRuntimeError> {
+        let response = self.service.remove(&self.sessions, path, force)?;
+        self.ui.emit_session_updated(&response.payload);
+        Ok(json!({
+            "path": response.path,
+            "section_id": response.section_id,
+            "removed": true,
+            "unlinked": response.unlinked,
+        }))
+    }
+}
+
 /// Builds an `ApiRouter` over `host`, wiring `ReportPrecedence` into `monitor` via a `Weak` ref.
 pub fn build_router_with_clock(
     host: Arc<ApiHost>,
@@ -405,7 +517,20 @@ pub fn build_router_with_clock(
     clock: Arc<dyn Clock>,
     sleeper: Arc<dyn Sleeper>,
 ) -> Arc<ApiRouter> {
-    let router = Arc::new(ApiRouter::new(RouterDeps {
+    build_router_with_worktrees(host, monitor, registry, hub, clock, sleeper, None)
+}
+
+/// Like [`build_router_with_clock`], plus an optional `worktree.*` runtime.
+pub fn build_router_with_worktrees(
+    host: Arc<ApiHost>,
+    monitor: &AgentMonitorService,
+    registry: Arc<SessionRegistry>,
+    hub: Arc<ApiEventHub>,
+    clock: Arc<dyn Clock>,
+    sleeper: Arc<dyn Sleeper>,
+    worktrees: Option<Arc<dyn WorktreeRuntime>>,
+) -> Arc<ApiRouter> {
+    let mut router = ApiRouter::new(RouterDeps {
         session: Arc::clone(&host) as Arc<dyn SessionAccess>,
         panes: Arc::clone(&host) as Arc<dyn PaneRuntime>,
         notifier: Arc::clone(&host) as Arc<dyn Notifier>,
@@ -414,7 +539,11 @@ pub fn build_router_with_clock(
         resumer: host as Arc<dyn SessionResumer>,
         registry: Some(registry),
         hub,
-    }));
+    });
+    if let Some(worktrees) = worktrees {
+        router = router.with_worktrees(worktrees);
+    }
+    let router = Arc::new(router);
 
     let weak_router = Arc::downgrade(&router);
     monitor.set_detection_gate(Arc::new(move |pane_id| {
@@ -444,13 +573,16 @@ pub fn make_request_handler(router: Arc<ApiRouter>, ui: Arc<dyn UiEventSink>) ->
 pub fn start_pipe_server(state: &AppState, app_handle: AppHandle) {
     let ui: Arc<dyn UiEventSink> = Arc::new(TauriUiSink::new(app_handle));
     let host = Arc::new(ApiHost::from_app_state(state, Arc::clone(&ui)));
-    let router = build_router_with_clock(
+    let worktrees: Arc<dyn WorktreeRuntime> =
+        Arc::new(ApiWorktreeRuntime::from_app_state(state, Arc::clone(&ui)));
+    let router = build_router_with_worktrees(
         host,
         &state.monitor,
         Arc::clone(&state.registry),
         Arc::clone(&state.event_hub),
         Arc::new(SystemClock::new()),
         Arc::new(ThreadSleeper),
+        Some(worktrees),
     );
     *state
         .api_router
