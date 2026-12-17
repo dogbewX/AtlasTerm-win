@@ -2351,3 +2351,97 @@ body,
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* In-app toasts (spec 05): bottom-right above the 22 px status bar, below modals. */
+.atlas-toast-stack {
+  position: fixed;
+  right: 12px;
+  bottom: 30px;
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+  gap: var(--atlas-space-8);
+  width: 320px;
+  pointer-events: none;
+}
+
+.atlas-toast {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--atlas-space-8);
+  padding: var(--atlas-space-10) var(--atlas-space-12);
+  background: var(--atlas-chrome);
+  color: var(--atlas-ink);
+  border: 1px solid var(--atlas-border);
+  border-radius: var(--atlas-radius-lg);
+  box-shadow: var(--atlas-shadow-menu);
+  font-family: var(--atlas-font-sans);
+  pointer-events: auto;
+  cursor: default;
+}
+
+.atlas-toast.is-actionable {
+  cursor: pointer;
+}
+
+.atlas-toast.is-actionable:hover {
+  background: var(--atlas-control-hover);
+}
+
+.atlas-toast-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.atlas-toast-title {
+  display: flex;
+  align-items: center;
+  gap: var(--atlas-space-6);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+}
+
+.atlas-toast-title-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.atlas-toast-badge {
+  flex: none;
+  padding: 0 var(--atlas-space-4);
+  border-radius: var(--atlas-radius-xs);
+  background: var(--atlas-key-badge-bg);
+  color: var(--atlas-ink-muted);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 14px;
+}
+
+.atlas-toast-body {
+  margin-top: var(--atlas-space-2);
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--atlas-ink-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.atlas-toast-close {
+  flex: none;
+  border: none;
+  background: transparent;
+  color: var(--atlas-ink-muted);
+  font-size: 14px;
+  line-height: 16px;
+  padding: 0 var(--atlas-space-2);
+  border-radius: var(--atlas-radius-xs);
+  cursor: pointer;
+}
+
+.atlas-toast-close:hover {
+  background: var(--atlas-control-hover);
+  color: var(--atlas-ink);
+}
