@@ -99,6 +99,7 @@ mod tests {
             number: None,
             next_tab_number: None,
             next_pane_number: None,
+            worktree_bootstrap: None,
         }
     }
 
