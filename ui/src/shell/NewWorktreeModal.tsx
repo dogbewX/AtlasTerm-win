@@ -4,7 +4,12 @@ import { sessionClient } from "../store/SessionClient";
 import { getFocusedSection, useSessionStore } from "../store/sessionStore";
 import type { BootstrapPreview, BootstrapSkipReason } from "../store/sessionTypes";
 import { sortAgentManifests } from "./NewAgentModal";
-import { repoKey, repoSectionsForPicker, suggestBranchName } from "./worktreeModel";
+import {
+  bootstrapRequestFlag,
+  repoKey,
+  repoSectionsForPicker,
+  suggestBranchName,
+} from "./worktreeModel";
 
 const NO_CONFIG_TITLE = "No .atlasterm.yaml or .aifactory/project.yaml worktree: section";
 
@@ -135,7 +140,7 @@ export function NewWorktreeModal() {
       repo: repoRoot,
       branch: branch.trim(),
       base: base.trim() || null,
-      bootstrap: hasConfig ? bootstrap : false,
+      bootstrap: bootstrapRequestFlag(preview, bootstrap),
       agent: agentId || null,
       shellId: shellId || lastShellId || null,
     }).catch((err: unknown) => {

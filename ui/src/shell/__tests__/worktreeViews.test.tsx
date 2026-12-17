@@ -16,6 +16,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   AgentManifest,
+  BootstrapPreview,
   Session,
   SplitNode,
   Workspace,
@@ -521,5 +522,33 @@ describe("App, Sidebar and styles wiring (Requirements 25, 28, 31)", () => {
   it("styles the worktree views in app.css", () => {
     const css = source("../../styles/app.css");
     expect(css).toMatch(/worktree/i);
+  });
+});
+
+describe("New Worktree bootstrap flag (Requirement 16.2)", () => {
+  const withConfig = {
+    destination: WT_ROOT,
+    config: { copy: [], link: [], setup: null, env: {} },
+    plan: { actions: [], warnings: [] },
+  } as unknown as BootstrapPreview;
+  const noConfig = { ...withConfig, config: null } as BootstrapPreview;
+
+  it("sends null while the preview is unknown so the backend default applies", async () => {
+    const { bootstrapRequestFlag } = await import("../worktreeModel");
+    expect(bootstrapRequestFlag(null, false)).toBeNull();
+    expect(bootstrapRequestFlag(null, true)).toBeNull();
+  });
+
+  it("follows the checkbox when a config exists and is false without one", async () => {
+    const { bootstrapRequestFlag } = await import("../worktreeModel");
+    expect(bootstrapRequestFlag(withConfig, true)).toBe(true);
+    expect(bootstrapRequestFlag(withConfig, false)).toBe(false);
+    expect(bootstrapRequestFlag(noConfig, true)).toBe(false);
+  });
+
+  it("passes the helper result to createWorktree", () => {
+    const src = source("../NewWorktreeModal.tsx");
+    expect(src).toMatch(/bootstrap:\s*bootstrapRequestFlag\(preview, bootstrap\)/);
+    expect(src).not.toMatch(/bootstrap:\s*hasConfig \? bootstrap : false/);
   });
 });
