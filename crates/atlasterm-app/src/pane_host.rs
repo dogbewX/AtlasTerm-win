@@ -3,13 +3,17 @@
 use anyhow::{anyhow, Context, Result};
 use atlasterm_core::agents::ScreenProvider;
 use atlasterm_core::command_log::{CommandLogEvent, CommandLogParser};
-use atlasterm_core::terminal::{PaneSize, ScreenText};
+use atlasterm_core::terminal::{
+    CellAttrs, CellColor, CursorSnapshot, MouseCaptureState, MouseTrackingMode, PaneSize,
+    RenderCell, ScreenText, TerminalSurfaceSnapshot,
+};
+use atlasterm_core::theme::TerminalTheme;
 use atlasterm_win::conpty::{ConPtyConfig, ConPtyHandle, ConPtySession, ConPtyWaiter};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -21,7 +25,7 @@ use crate::pty_protocol::{
     BATCH_MAX_BYTES, MAX_IN_FLIGHT_BYTES, RESIZE_DEBOUNCE_INTERVAL,
 };
 
-const VT_SCROLLBACK_LINES: usize = 1000;
+const VT_SCROLLBACK_LINES: usize = 5_000;
 const RAW_CHANNEL_CAPACITY: usize = 32;
 const READ_BUFFER_BYTES: usize = 16 * 1024;
 
@@ -70,6 +74,10 @@ pub struct PaneHost {
     resize_tx: watch::Sender<PaneSize>,
     shutdown: Arc<AtomicBool>,
     output_signal: Arc<(Mutex<u64>, Condvar)>,
+    /// Bumped on every processed output chunk, viewport scroll and applied resize.
+    generation: Arc<AtomicU64>,
+    /// Lines the rendered viewport is scrolled back from the live screen (0 = live).
+    scroll_offset: Mutex<usize>,
 }
 
 impl PaneHost {
@@ -98,6 +106,32 @@ impl PaneHost {
     pub fn read_recent(&self, last_lines: usize) -> Vec<String> {
         let mut parser = self.screen.lock().expect("vt100 mutex poisoned");
         read_recent_from_parser(&mut parser, last_lines)
+    }
+
+    /// Returns the current viewport (honouring [`Self::scroll_viewport`]) as resolved render cells.
+    pub fn surface_snapshot(&self, theme: &TerminalTheme) -> TerminalSurfaceSnapshot {
+        let mut parser = self.screen.lock().expect("vt100 mutex poisoned");
+        let mut offset = self.scroll_offset.lock().expect("scroll mutex poisoned");
+        *offset = (*offset).min(available_scrollback(&mut parser));
+        surface_from_parser(
+            &mut parser,
+            *offset,
+            theme,
+            self.generation.load(Ordering::SeqCst),
+        )
+    }
+
+    /// Scrolls the viewport by `delta_lines` (positive = back into history, negative = toward the
+    /// live screen), clamped to the available scrollback. Returns the new scrollback offset.
+    pub fn scroll_viewport(&self, delta_lines: isize) -> usize {
+        let mut parser = self.screen.lock().expect("vt100 mutex poisoned");
+        let mut offset = self.scroll_offset.lock().expect("scroll mutex poisoned");
+        let next = clamp_scroll_offset(*offset, delta_lines, available_scrollback(&mut parser));
+        if next != *offset {
+            *offset = next;
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
+        next
     }
 
     /// Blocks until new ConPTY output is processed into the VT shadow or `timeout` elapses.
@@ -172,9 +206,15 @@ impl PaneRegistry {
 
         let size = PaneSize::clamped(request.cols, request.rows);
         let mut config = ConPtyConfig::new(pane_id.clone(), size);
-        config.shell = request.shell.filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+        config.shell = request
+            .shell
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
         config.args = request.args;
-        config.cwd = request.cwd.filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+        config.cwd = request
+            .cwd
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
         config.env = request.env;
         let output_limit_kb = request.output_limit_kb;
 
@@ -188,6 +228,7 @@ impl PaneRegistry {
         let credit = Arc::new(InFlightCredit::new(MAX_IN_FLIGHT_BYTES));
         let shutdown = Arc::new(AtomicBool::new(false));
         let output_signal = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let generation = Arc::new(AtomicU64::new(0));
         let (resize_tx, resize_rx) = watch::channel(size);
 
         let (raw_tx, raw_rx) = mpsc::channel::<Vec<u8>>(RAW_CHANNEL_CAPACITY);
@@ -213,6 +254,7 @@ impl PaneRegistry {
             Arc::clone(&credit),
             Arc::clone(&shutdown),
             Arc::clone(&output_signal),
+            Arc::clone(&generation),
             sink,
             command_sink,
             exit_sink,
@@ -226,6 +268,7 @@ impl PaneRegistry {
             Arc::clone(&handle),
             Arc::clone(&screen),
             Arc::clone(&shutdown),
+            Arc::clone(&generation),
         ));
 
         let response = PaneSpawnResponse {
@@ -244,6 +287,8 @@ impl PaneRegistry {
             resize_tx,
             shutdown,
             output_signal,
+            generation,
+            scroll_offset: Mutex::new(0),
         });
 
         self.panes
@@ -372,6 +417,7 @@ async fn run_output_pipeline(
     credit: Arc<InFlightCredit>,
     shutdown: Arc<AtomicBool>,
     output_signal: Arc<(Mutex<u64>, Condvar)>,
+    generation: Arc<AtomicU64>,
     sink: FrameSink,
     command_sink: Option<CommandLogSink>,
     exit_sink: Option<PaneExitSink>,
@@ -412,6 +458,7 @@ async fn run_output_pipeline(
                                 None
                             }
                         };
+                        generation.fetch_add(1, Ordering::SeqCst);
                         notify_output_signal(&output_signal);
 
                         if let Some(title) = new_title {
@@ -504,6 +551,7 @@ async fn run_resize_pipeline(
     handle: Arc<ConPtyHandle>,
     screen: Arc<Mutex<vt100::Parser>>,
     shutdown: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
 ) {
     while resize_rx.changed().await.is_ok() {
         if shutdown.load(Ordering::SeqCst) {
@@ -542,6 +590,7 @@ async fn run_resize_pipeline(
                     .lock()
                     .expect("vt100 mutex poisoned")
                     .set_size(latest.rows, latest.cols);
+                generation.fetch_add(1, Ordering::SeqCst);
                 debug!(pane_id = %pane_id, cols = latest.cols, rows = latest.rows, "resized pane");
             }
             Ok(Ok(false)) => {}
@@ -617,6 +666,136 @@ fn read_recent_from_parser(parser: &mut vt100::Parser, last_lines: usize) -> Vec
 
     lines.extend(viewport);
     ScreenText::tail(&lines, last_lines)
+}
+
+/// Number of scrollback lines currently retained by the parser's active grid.
+fn available_scrollback(parser: &mut vt100::Parser) -> usize {
+    let previous = parser.screen().scrollback();
+    parser.set_scrollback(usize::MAX);
+    let available = parser.screen().scrollback();
+    parser.set_scrollback(previous);
+    available
+}
+
+fn clamp_scroll_offset(current: usize, delta_lines: isize, available: usize) -> usize {
+    let next = if delta_lines >= 0 {
+        current.saturating_add(delta_lines.unsigned_abs())
+    } else {
+        current.saturating_sub(delta_lines.unsigned_abs())
+    };
+    next.min(available)
+}
+
+fn convert_color(color: vt100::Color) -> CellColor {
+    match color {
+        vt100::Color::Default => CellColor::Default,
+        vt100::Color::Idx(i) => CellColor::Idx(i),
+        vt100::Color::Rgb(r, g, b) => CellColor::Rgb(r, g, b),
+    }
+}
+
+fn convert_cell(cell: &vt100::Cell, theme: &TerminalTheme) -> RenderCell {
+    let mut attrs = CellAttrs::empty();
+    attrs.set(CellAttrs::BOLD, cell.bold());
+    attrs.set(CellAttrs::ITALIC, cell.italic());
+    attrs.set(CellAttrs::UNDERLINE, cell.underline());
+    attrs.set(CellAttrs::INVERSE, cell.inverse());
+    attrs.set(CellAttrs::WIDE, cell.is_wide());
+    attrs.set(CellAttrs::WIDE_CONTINUATION, cell.is_wide_continuation());
+    let text = if cell.is_wide_continuation() {
+        String::new()
+    } else {
+        cell.contents()
+    };
+    RenderCell::resolve(
+        text,
+        convert_color(cell.fgcolor()),
+        convert_color(cell.bgcolor()),
+        attrs,
+        theme,
+    )
+}
+
+fn mouse_state(screen: &vt100::Screen) -> MouseCaptureState {
+    MouseCaptureState {
+        mode: match screen.mouse_protocol_mode() {
+            vt100::MouseProtocolMode::None => MouseTrackingMode::None,
+            vt100::MouseProtocolMode::Press => MouseTrackingMode::X10,
+            vt100::MouseProtocolMode::PressRelease => MouseTrackingMode::Vt200,
+            vt100::MouseProtocolMode::ButtonMotion => MouseTrackingMode::ButtonEvent,
+            vt100::MouseProtocolMode::AnyMotion => MouseTrackingMode::AnyEvent,
+        },
+        sgr_encoding: screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr,
+        alternate_screen: screen.alternate_screen(),
+        bracketed_paste: screen.bracketed_paste(),
+    }
+}
+
+/// Converts the parser's viewport, scrolled back `scrollback_offset` lines (clamped to the
+/// available history), into a [`TerminalSurfaceSnapshot`] of exactly `rows * cols` cells.
+///
+/// The parser is left at scrollback `0` and its original size. Offsets larger than the viewport
+/// height temporarily grow the grid to avoid the `vt100 0.15.2` `visible_rows` underflow (see
+/// [`read_recent_from_parser`]).
+fn surface_from_parser(
+    parser: &mut vt100::Parser,
+    scrollback_offset: usize,
+    theme: &TerminalTheme,
+    generation: u64,
+) -> TerminalSurfaceSnapshot {
+    let (rows, cols) = parser.screen().size();
+    let offset = scrollback_offset
+        .min(available_scrollback(parser))
+        .min(usize::from(u16::MAX));
+
+    let (cursor_row, cursor_col) = parser.screen().cursor_position();
+    let shifted_row = usize::from(cursor_row) + offset;
+    let cursor = CursorSnapshot {
+        row: u16::try_from(shifted_row).unwrap_or(u16::MAX),
+        col: cursor_col,
+        visible: !parser.screen().hide_cursor() && shifted_row < usize::from(rows),
+    };
+    let title = parser.screen().title().to_string();
+    let mouse = mouse_state(parser.screen());
+
+    let temp_rows = u16::try_from(offset).unwrap_or(u16::MAX);
+    let expanded = temp_rows > rows;
+    if expanded {
+        parser.set_size(temp_rows, cols);
+    }
+    parser.set_scrollback(offset);
+
+    let blank = RenderCell::blank(theme);
+    let mut cells = Vec::with_capacity(usize::from(rows) * usize::from(cols));
+    {
+        let screen = parser.screen();
+        for row in 0..rows {
+            for col in 0..cols {
+                cells.push(
+                    screen
+                        .cell(row, col)
+                        .map(|cell| convert_cell(cell, theme))
+                        .unwrap_or_else(|| blank.clone()),
+                );
+            }
+        }
+    }
+
+    parser.set_scrollback(0);
+    if expanded {
+        parser.set_size(rows, cols);
+    }
+
+    TerminalSurfaceSnapshot {
+        rows,
+        cols,
+        cells,
+        cursor,
+        scrollback_offset: offset,
+        title,
+        mouse,
+        generation,
+    }
 }
 
 fn notify_output_signal(output_signal: &(Mutex<u64>, Condvar)) {
@@ -840,6 +1019,7 @@ mod tests {
             Arc::clone(&credit),
             Arc::clone(&shutdown),
             Arc::clone(&output_signal),
+            Arc::new(AtomicU64::new(0)),
             sink,
             None,
             None,
@@ -887,5 +1067,181 @@ mod tests {
             .await
             .expect("pipeline should finish promptly")
             .expect("pipeline task panicked");
+    }
+
+    #[test]
+    fn six_thousand_line_flood_keeps_at_most_5000_scrollback_lines() {
+        let mut parser = vt100::Parser::new(24, 80, VT_SCROLLBACK_LINES);
+        for i in 1..=6000 {
+            parser.process(format!("line-{i:04}\r\n").as_bytes());
+        }
+        assert_eq!(available_scrollback(&mut parser), 5_000);
+        assert_eq!(parser.screen().scrollback(), 0);
+
+        let theme = TerminalTheme::atlas_dark();
+        let snap = surface_from_parser(&mut parser, usize::MAX, &theme, 1);
+        assert_eq!(snap.scrollback_offset, 5_000);
+        let top: String = snap.row_cells(0).iter().map(|c| c.text.as_str()).collect();
+        // Lines 1..=977 were evicted; the oldest retained history line is 978.
+        assert_eq!(top, "line-0978");
+        assert!(!snap.cursor.visible);
+        assert_eq!(parser.screen().size(), (24, 80));
+        assert_eq!(parser.screen().scrollback(), 0);
+    }
+
+    #[test]
+    fn clamp_scroll_offset_clamps_at_both_ends() {
+        assert_eq!(clamp_scroll_offset(0, -3, 100), 0);
+        assert_eq!(clamp_scroll_offset(5, isize::MIN, 100), 0);
+        assert_eq!(clamp_scroll_offset(0, 10, 100), 10);
+        assert_eq!(clamp_scroll_offset(95, 10, 100), 100);
+        assert_eq!(clamp_scroll_offset(0, isize::MAX, 100), 100);
+        assert_eq!(clamp_scroll_offset(50, -20, 100), 30);
+        assert_eq!(clamp_scroll_offset(0, 5, 0), 0);
+    }
+
+    #[test]
+    fn surface_from_parser_converts_cells_cursor_and_attributes() {
+        let theme = TerminalTheme::atlas_dark();
+        let mut parser = vt100::Parser::new(5, 10, VT_SCROLLBACK_LINES);
+        parser.process(b"\x1b]0;my-title\x07ab\x1b[1;31mR\x1b[0m\r\n\x1b[7mcd\x1b[0m");
+        parser.process(b"\x1b[?1002h\x1b[?1006h");
+
+        let snap = surface_from_parser(&mut parser, 0, &theme, 7);
+        assert_eq!((snap.rows, snap.cols), (5, 10));
+        assert_eq!(snap.cells.len(), 5 * 10);
+        assert_eq!(
+            snap.cursor,
+            CursorSnapshot {
+                row: 1,
+                col: 2,
+                visible: true
+            }
+        );
+        assert_eq!(snap.generation, 7);
+        assert_eq!(snap.scrollback_offset, 0);
+        assert_eq!(snap.title, "my-title");
+        assert_eq!(snap.mouse.mode, MouseTrackingMode::ButtonEvent);
+        assert!(snap.mouse.sgr_encoding);
+
+        let a = snap.cell(0, 0).expect("cell");
+        assert_eq!(a.text, "a");
+        assert_eq!((a.fg, a.bg), (theme.foreground, theme.background));
+        let red = snap.cell(0, 2).expect("cell");
+        assert_eq!(red.text, "R");
+        assert!(red.attrs.contains(CellAttrs::BOLD));
+        assert_eq!(red.fg, theme.ansi[9]);
+        let inv = snap.cell(1, 0).expect("cell");
+        assert!(inv.attrs.contains(CellAttrs::INVERSE));
+        assert_eq!((inv.fg, inv.bg), (theme.background, theme.foreground));
+        assert_eq!(snap.cell(4, 9).map(|c| c.text.as_str()), Some(""));
+    }
+
+    #[test]
+    fn surface_from_parser_marks_wide_cells() {
+        let theme = TerminalTheme::atlas_dark();
+        let mut parser = vt100::Parser::new(2, 6, 0);
+        parser.process("\u{4e2d}x".as_bytes());
+        let snap = surface_from_parser(&mut parser, 0, &theme, 0);
+        let wide = snap.cell(0, 0).expect("cell");
+        assert_eq!(wide.text, "\u{4e2d}");
+        assert!(wide.attrs.contains(CellAttrs::WIDE));
+        let cont = snap.cell(0, 1).expect("cell");
+        assert!(cont.attrs.contains(CellAttrs::WIDE_CONTINUATION));
+        assert!(cont.text.is_empty());
+        assert_eq!(snap.cell(0, 2).map(|c| c.text.as_str()), Some("x"));
+        assert_eq!(snap.cursor.col, 3);
+    }
+
+    #[test]
+    fn surface_from_parser_scrolls_back_within_viewport_height() {
+        let theme = TerminalTheme::atlas_dark();
+        let mut parser = vt100::Parser::new(3, 10, VT_SCROLLBACK_LINES);
+        for i in 1..=10 {
+            parser.process(format!("r{i}\r\n").as_bytes());
+        }
+        // Viewport: r9, r10, "" ; history ends with r8.
+        let snap = surface_from_parser(&mut parser, 2, &theme, 0);
+        let row_text =
+            |r: u16| -> String { snap.row_cells(r).iter().map(|c| c.text.as_str()).collect() };
+        assert_eq!(row_text(0), "r7");
+        assert_eq!(row_text(1), "r8");
+        assert_eq!(row_text(2), "r9");
+        assert_eq!(snap.scrollback_offset, 2);
+        assert!(!snap.cursor.visible);
+        assert_eq!(parser.screen().scrollback(), 0);
+    }
+
+    #[tokio::test]
+    async fn pane_host_scroll_viewport_clamps_and_snapshot_tracks_generation() {
+        let registry = PaneRegistry::new();
+        let sink: FrameSink = Arc::new(|_| true);
+        registry
+            .spawn(
+                PaneSpawnRequest {
+                    pane_id: Some("surface-pane".to_string()),
+                    shell: None,
+                    args: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    env: BTreeMap::new(),
+                    output_limit_kb: None,
+                },
+                sink,
+                &tokio::runtime::Handle::current(),
+            )
+            .expect("spawn should succeed");
+        let host = registry.get("surface-pane").expect("pane exists");
+        let theme = TerminalTheme::atlas_dark();
+
+        let before = host.surface_snapshot(&theme);
+        assert_eq!(before.cells.len(), 24 * 80);
+
+        host.write(b"1..120 | ForEach-Object { \"FLOOD-$_\" }\r\n")
+            .expect("write should succeed");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if host
+                .read_recent(400)
+                .iter()
+                .any(|l| l.trim() == "FLOOD-120")
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "flood output did not arrive");
+            let host_wait = Arc::clone(&host);
+            tokio::task::spawn_blocking(move || {
+                host_wait.wait_for_output_change(Duration::from_millis(200))
+            })
+            .await
+            .expect("wait task panicked");
+        }
+
+        let live = host.surface_snapshot(&theme);
+        assert_eq!(
+            live.cells.len(),
+            usize::from(live.rows) * usize::from(live.cols)
+        );
+        assert_eq!((live.rows, live.cols), (24, 80));
+        assert_eq!(live.scrollback_offset, 0);
+        assert!(live.cursor.row < live.rows && live.cursor.col < live.cols);
+        assert!(live.generation > before.generation);
+
+        // Clamp at the live end.
+        assert_eq!(host.scroll_viewport(-10), 0);
+        // Clamp at the oldest history line.
+        let max = host.scroll_viewport(isize::MAX);
+        assert!(max > 0, "expected scrollback after flood");
+        assert_eq!(host.scroll_viewport(1), max);
+        let scrolled = host.surface_snapshot(&theme);
+        assert_eq!(scrolled.scrollback_offset, max);
+        assert_eq!(scrolled.cells.len(), 24 * 80);
+        assert!(scrolled.generation > live.generation);
+        // Back to live.
+        assert_eq!(host.scroll_viewport(isize::MIN), 0);
+        assert_eq!(host.surface_snapshot(&theme).scrollback_offset, 0);
+
+        registry.close_all();
     }
 }

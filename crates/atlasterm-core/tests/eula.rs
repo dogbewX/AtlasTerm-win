@@ -90,7 +90,7 @@ mod eula {
             .iter()
             .map(|a| a.name.to_string())
             .collect();
-        assert_eq!(names, vec!["xterm.js", "Tauri", "portable-pty", "rusqlite"]);
+        assert_eq!(names, vec!["xterm.js", "Tauri", "windows-rs", "rusqlite"]);
         let rows: Vec<(String, String, String)> = ACKNOWLEDGEMENTS
             .iter()
             .map(|a| (a.name.to_string(), a.licence.to_string(), a.url.to_string()))
@@ -109,9 +109,9 @@ mod eula {
                     "https://github.com/tauri-apps/tauri".into()
                 ),
                 (
-                    "portable-pty".into(),
-                    "MIT".into(),
-                    "https://github.com/wezterm/wezterm".into()
+                    "windows-rs".into(),
+                    "MIT/Apache-2.0".into(),
+                    "https://github.com/microsoft/windows-rs".into()
                 ),
                 (
                     "rusqlite".into(),
