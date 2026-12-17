@@ -16,30 +16,21 @@ use atlasterm_core::api::{
     ReadSource, RouterDeps, SessionAccess, SessionResumer, Sleeper, WorktreeCreateRequest,
     WorktreeRuntime, WorktreeRuntimeError,
 };
+use atlasterm_core::notify::NotificationSound;
 use atlasterm_core::registry::{ResumeTarget, SessionRegistry};
 use atlasterm_core::session::Session;
 use atlasterm_win::pipe_server::{PipeServer, RequestHandler};
-use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 use tracing::{info, warn};
 
 use crate::agent_monitor::AgentMonitorService;
+use crate::notifications::NotificationService;
 use crate::pane_host::PaneRegistry;
 use crate::registry_commands::{resume_session, ResumePaneCommandEvent};
 use crate::session_manager::{SessionManager, SessionStatePayload};
 use crate::worktree_service::{CreateWorktreeRequest, WorktreeService};
 use crate::AppState;
-
-/// Payload emitted as the `"api-notification"` Tauri event by `notification.show`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ApiNotificationEvent {
-    pub title: String,
-    pub body: String,
-    pub sound: String,
-    pub pane: Option<String>,
-    pub source: String,
-}
 
 /// Builds the `ATLASTERM_*` environment entries for a spawned pane by looking up its short
 /// public ID from `SessionManager::snapshot()` (falling back to `pane_id` when unknown) and
@@ -94,7 +85,6 @@ pub fn is_registry_write_method(method: &str) -> bool {
 pub trait UiEventSink: Send + Sync {
     fn emit_session_updated(&self, payload: &SessionStatePayload);
     fn emit_registry_changed(&self);
-    fn emit_api_notification(&self, payload: &ApiNotificationEvent);
     fn emit_resume_pane_command(&self, pane_id: &str, command: &str);
     fn app_handle(&self) -> Option<&AppHandle> {
         None
@@ -121,10 +111,6 @@ impl UiEventSink for TauriUiSink {
         let _ = self.app.emit("registry-changed", ());
     }
 
-    fn emit_api_notification(&self, payload: &ApiNotificationEvent) {
-        let _ = self.app.emit("api-notification", payload.clone());
-    }
-
     fn emit_resume_pane_command(&self, pane_id: &str, command: &str) {
         let _ = self.app.emit(
             "resume-pane-command",
@@ -146,7 +132,6 @@ pub struct NoopUiSink;
 impl UiEventSink for NoopUiSink {
     fn emit_session_updated(&self, _payload: &SessionStatePayload) {}
     fn emit_registry_changed(&self) {}
-    fn emit_api_notification(&self, _payload: &ApiNotificationEvent) {}
     fn emit_resume_pane_command(&self, _pane_id: &str, _command: &str) {}
 }
 
@@ -198,6 +183,7 @@ pub struct ApiHost {
     pending_shell_resumes: Arc<Mutex<HashMap<String, String>>>,
     input_buffers: Arc<Mutex<HashMap<String, String>>>,
     ui: Arc<dyn UiEventSink>,
+    notifications: Option<Arc<NotificationService>>,
 }
 
 impl ApiHost {
@@ -218,7 +204,14 @@ impl ApiHost {
             pending_shell_resumes,
             input_buffers,
             ui,
+            notifications: None,
         }
+    }
+
+    /// Routes `notification.show` through `service` (without one, requests are only logged).
+    pub fn with_notifications(mut self, service: Arc<NotificationService>) -> Self {
+        self.notifications = Some(service);
+        self
     }
 
     pub fn from_app_state(state: &AppState, ui: Arc<dyn UiEventSink>) -> Self {
@@ -231,6 +224,7 @@ impl ApiHost {
             Arc::clone(&state.input_buffers),
             ui,
         )
+        .with_notifications(Arc::clone(&state.notifications))
     }
 }
 
@@ -323,13 +317,48 @@ impl Notifier for ApiHost {
             source,
             "api notification"
         );
-        self.ui.emit_api_notification(&ApiNotificationEvent {
-            title: title.to_string(),
-            body: body.to_string(),
-            sound: sound.to_string(),
-            pane: pane.map(str::to_string),
-            source: source.to_string(),
-        });
+        let Some(service) = &self.notifications else {
+            return;
+        };
+        let request = explicit_notification(&self.sessions.snapshot().session, pane, source);
+        service.show(
+            title,
+            (!body.is_empty()).then(|| body.to_string()),
+            NotificationSound::parse(sound),
+            request.pane_id,
+            &request.source,
+            request.agent_kind.as_deref(),
+        );
+    }
+}
+
+/// Internal pane ID, source and agent kind for an explicit `notification.show` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplicitNotification {
+    pub pane_id: Option<String>,
+    pub source: String,
+    pub agent_kind: Option<String>,
+}
+
+/// Resolves a public (`w1:p3`) or internal pane ID to the internal ID and its agent kind, and
+/// maps the router's generic `"api"` (or empty) source to `"cli"`.
+pub fn explicit_notification(
+    session: &Session,
+    pane: Option<&str>,
+    source: &str,
+) -> ExplicitNotification {
+    let target = pane.and_then(|q| session.pane_by_public_id(q).or_else(|| session.find_pane(q)));
+    let source = match source.trim() {
+        "" | "api" => "cli".to_string(),
+        other => other.to_string(),
+    };
+    ExplicitNotification {
+        pane_id: target.map(|p| p.id.clone()),
+        source,
+        agent_kind: target
+            .and_then(|p| p.agent.as_ref())
+            .map(|a| a.kind_id.clone())
+            .filter(|k| !k.is_empty()),
     }
 }
 
@@ -615,6 +644,8 @@ mod tests {
     use atlasterm_core::agents::{AgentObservation, AgentState};
     use atlasterm_core::api::{ApiRequest, PublicId, RequestId};
     use atlasterm_core::git::NoopGitProbe;
+    use atlasterm_core::notify::NotificationPrefs;
+    use crate::notifications::{NotificationSinks, ToastPayload};
     use atlasterm_core::registry::{CommandLogLimits, SessionWorkspaceInfo};
     use atlasterm_core::session::Axis;
     use std::path::PathBuf;
@@ -623,7 +654,6 @@ mod tests {
     struct RecordingSink {
         session_updates: Mutex<usize>,
         registry_changes: Mutex<usize>,
-        notifications: Mutex<Vec<ApiNotificationEvent>>,
         resume_commands: Mutex<Vec<(String, String)>>,
     }
 
@@ -634,15 +664,28 @@ mod tests {
         fn emit_registry_changed(&self) {
             *self.registry_changes.lock().unwrap() += 1;
         }
-        fn emit_api_notification(&self, payload: &ApiNotificationEvent) {
-            self.notifications.lock().unwrap().push(payload.clone());
-        }
         fn emit_resume_pane_command(&self, pane_id: &str, command: &str) {
             self.resume_commands
                 .lock()
                 .unwrap()
                 .push((pane_id.to_string(), command.to_string()));
         }
+    }
+
+    #[derive(Default)]
+    struct RecordingToasts {
+        toasts: Mutex<Vec<ToastPayload>>,
+    }
+
+    impl NotificationSinks for RecordingToasts {
+        fn emit_toast(&self, payload: ToastPayload) {
+            self.toasts.lock().unwrap().push(payload);
+        }
+        fn show_system(&self, _title: &str, _body: Option<&str>, _pane: Option<&str>) -> bool {
+            true
+        }
+        fn play_sound(&self, _sound: NotificationSound) {}
+        fn request_attention(&self) {}
     }
 
     struct FakeClock(Mutex<Duration>);
@@ -663,6 +706,7 @@ mod tests {
         registry: Arc<SessionRegistry>,
         hub: Arc<ApiEventHub>,
         sink: Arc<RecordingSink>,
+        toasts: Arc<RecordingToasts>,
         clock: Arc<FakeClock>,
         router: Arc<ApiRouter>,
         handler: RequestHandler,
@@ -696,6 +740,7 @@ mod tests {
                 Arc::clone(&registry),
             ));
             let sink = Arc::new(RecordingSink::default());
+            let toasts = Arc::new(RecordingToasts::default());
             let host = Arc::new(ApiHost::new(
                 Arc::clone(&sessions),
                 panes,
@@ -704,7 +749,13 @@ mod tests {
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::clone(&sink) as Arc<dyn UiEventSink>,
-            ));
+            )
+            .with_notifications(Arc::new(NotificationService::new(
+                Arc::clone(&toasts) as Arc<dyn NotificationSinks>,
+                Arc::new(NotificationPrefs::default),
+                Arc::new(|| true),
+                None,
+            ))));
             let clock = Arc::new(FakeClock(Mutex::new(Duration::from_secs(100))));
             let router = build_router_with_clock(
                 host,
@@ -725,6 +776,7 @@ mod tests {
                 registry,
                 hub,
                 sink,
+                toasts,
                 clock,
                 router,
                 handler,
@@ -837,18 +889,19 @@ mod tests {
             json!({"title": "Build done", "body": "All green", "sound": "done", "pane": "w1:p1"}),
         );
         assert!(n.ok, "notification.show failed: {:?}", n.error);
-        let notes = h.sink.notifications.lock().unwrap().clone();
+        let pane_uuid = h.sessions.snapshot().session.workspaces[0].tabs[0]
+            .layout
+            .first_pane()
+            .unwrap()
+            .id
+            .clone();
+        let notes = h.toasts.toasts.lock().unwrap().clone();
         assert_eq!(notes.len(), 1);
-        assert_eq!(
-            notes[0],
-            ApiNotificationEvent {
-                title: "Build done".into(),
-                body: "All green".into(),
-                sound: "done".into(),
-                pane: Some("w1:p1".into()),
-                source: "api".into(),
-            }
-        );
+        assert_eq!(notes[0].title, "Build done");
+        assert_eq!(notes[0].body.as_deref(), Some("All green"));
+        assert_eq!(notes[0].sound, "done");
+        assert_eq!(notes[0].pane_id.as_deref(), Some(pane_uuid.as_str()));
+        assert_eq!(notes[0].source, "cli");
 
         let before_reg = *h.sink.registry_changes.lock().unwrap();
         let saved = h.call(

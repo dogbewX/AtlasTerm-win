@@ -210,6 +210,13 @@ Because Windows terminals consume `Ctrl+C`, `Ctrl+W`, `Ctrl+R`, `Ctrl+D`, etc., 
 | Copy / Paste / Paste selection | `⌘C` / `⌘V` / `⇧⌘V` | `Ctrl+Shift+C` / `Ctrl+Shift+V` / `Alt+Shift+V` |
 | Interrupt running process | `⌘.` | `Ctrl+Shift+.` |
 
+### 4.6 Notifications & System Tray
+- **Pure policy.** `atlasterm-core::notify` decides everything headlessly: `NotificationPolicy` (Blocked/Done transitions, seeding, delay up to 10 s, flip-back and focused-pane suppression, 10 s per-pane coalescing), `route` (style → in-app / system channels), `effective_sound` (prefs, per-agent mutes, env switch), the tray menu/tooltip model, the `[● N] AtlasTerm — <label>` window title and the toast XML.
+- **Service loop.** `crates/atlasterm-app/src/notifications.rs` runs one 250 ms `NotificationService` loop. Each tick reads `SessionManager::snapshot()` (so detector ticks, `pane.report_agent` RPCs and UI focus changes all flow through one path), feeds the policy, flashes the taskbar for Blocked while the window is inactive, and re-applies the tray menu, tooltip and `main` window title only when they change. `notification.show` / `atlas notify` call the same service's `show`, skipping transition rules but honouring routing and sound gating.
+- **Events.** In-app toasts arrive as `notification-toast` (`ToastPayload`, rendered by `ToastStack`). Tray menu actions that need the UI arrive as `tray-action` (`newAgent`, `openSettings`).
+- **Windows integration.** Native toasts use WinRT on a dedicated MTA thread under AUMID `com.atlasterm.windows` (set with `SetCurrentProcessExplicitAppUserModelID`; dev runs without a registered AUMID fall back to a taskbar flash). Audio cues use `PlaySoundW` system aliases (`SystemExclamation` for blocked, `SystemAsterisk` for done); native toasts are silent so only one cue plays. Set `ATLASTERM_DISABLE_SOUND=1` to silence all cues.
+- **Tray.** `src/tray.rs` owns the always-present tray icon. Left click jumps to the next blocked agent when the window is shown, otherwise restores it. With `keep_running_in_tray`, closing the main window hides it and panes keep running.
+
 ---
 
 ## 5. Phased Build Plan
