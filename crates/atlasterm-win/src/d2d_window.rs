@@ -39,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, CREATESTRUCTW, CS_DBLCLKS, CW_USEDEFAULT, GWLP_USERDATA, HTCLIENT, IDC_ARROW,
     IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, MSG, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
     WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
@@ -165,6 +165,14 @@ pub enum WindowEvent {
     /// Effective titlebar theme changed (system preference or explicit override).
     ThemeChanged {
         dark: bool,
+    },
+    /// `WM_COMMAND` from the menu bar or an accelerator: the item id (low word).
+    Command(u16),
+    /// A private `WM_APP + n` message (n >= 2), e.g. the tray icon callback.
+    App {
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
     },
 }
 
@@ -897,6 +905,30 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_COMMAND => {
+            // Menu items and accelerators only (lParam = 0); control notifications go default.
+            if lparam.0 == 0 {
+                dispatch(
+                    hwnd,
+                    shared,
+                    WindowEvent::Command((wparam.0 & 0xFFFF) as u16),
+                );
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        m if (WM_ATLAS_WAKE + 1..0xC000).contains(&m) => {
+            dispatch(
+                hwnd,
+                shared,
+                WindowEvent::App {
+                    msg: m,
+                    wparam: wparam.0,
+                    lparam: lparam.0,
+                },
+            );
+            LRESULT(0)
         }
         WM_ATLAS_WAKE => {
             shared.pending.clear();

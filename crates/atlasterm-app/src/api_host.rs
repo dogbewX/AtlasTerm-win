@@ -21,13 +21,12 @@ use atlasterm_core::registry::{ResumeTarget, SessionRegistry};
 use atlasterm_core::session::Session;
 use atlasterm_win::pipe_server::{PipeServer, RequestHandler};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter};
 use tracing::{info, warn};
 
 use crate::agent_monitor::AgentMonitorService;
 use crate::notifications::NotificationService;
 use crate::pane_host::PaneRegistry;
-use crate::registry_commands::{resume_session, ResumePaneCommandEvent};
+use crate::registry_commands::resume_session;
 use crate::session_manager::{SessionManager, SessionStatePayload};
 use crate::worktree_service::{CreateWorktreeRequest, WorktreeService};
 use crate::AppState;
@@ -81,49 +80,21 @@ pub fn is_registry_write_method(method: &str) -> bool {
     )
 }
 
-/// Sink for frontend Tauri events emitted by `ApiHost`, abstracted so tests run headlessly.
+/// Sink for UI events emitted by background services and shell actions, abstracted so tests
+/// run headlessly. Production is [`NativeUiSink`], which queues events for the native shell.
 pub trait UiEventSink: Send + Sync {
     fn emit_session_updated(&self, payload: &SessionStatePayload);
     fn emit_registry_changed(&self);
     fn emit_resume_pane_command(&self, pane_id: &str, command: &str);
-    fn app_handle(&self) -> Option<&AppHandle> {
-        None
-    }
+    /// Any other named event (`config-changed`, `notification-toast`, `update-available`, …).
+    fn emit_event(&self, _name: &str, _payload: Value) {}
+    /// Wakes the UI thread without an event (new PTY output, monitor ticks).
+    fn wake(&self) {}
 }
 
-/// Production `UiEventSink` backed by a live `tauri::AppHandle`.
-pub struct TauriUiSink {
-    app: AppHandle,
-}
-
-impl TauriUiSink {
-    pub fn new(app: AppHandle) -> Self {
-        Self { app }
-    }
-}
-
-impl UiEventSink for TauriUiSink {
-    fn emit_session_updated(&self, payload: &SessionStatePayload) {
-        let _ = self.app.emit("session-updated", payload.clone());
-    }
-
-    fn emit_registry_changed(&self) {
-        let _ = self.app.emit("registry-changed", ());
-    }
-
-    fn emit_resume_pane_command(&self, pane_id: &str, command: &str) {
-        let _ = self.app.emit(
-            "resume-pane-command",
-            ResumePaneCommandEvent {
-                pane_id: pane_id.to_string(),
-                command: command.to_string(),
-            },
-        );
-    }
-
-    fn app_handle(&self) -> Option<&AppHandle> {
-        Some(&self.app)
-    }
+/// Serializes `payload` and emits it as the named event `name`.
+pub fn emit_json<T: serde::Serialize + ?Sized>(ui: &dyn UiEventSink, name: &str, payload: &T) {
+    ui.emit_event(name, serde_json::to_value(payload).unwrap_or(Value::Null));
 }
 
 /// No-op `UiEventSink` for headless callers and tests.
@@ -155,6 +126,8 @@ pub enum UiEvent {
     SessionUpdated(Box<SessionStatePayload>),
     RegistryChanged,
     ResumePaneCommand { pane_id: String, command: String },
+    /// Any other named event with its JSON payload.
+    Named { name: String, payload: Value },
 }
 
 /// Production `UiEventSink` for the native shell: queues events in-process and wakes the main
@@ -212,6 +185,17 @@ impl UiEventSink for NativeUiSink {
             pane_id: pane_id.to_string(),
             command: command.to_string(),
         });
+    }
+
+    fn emit_event(&self, name: &str, payload: Value) {
+        self.push(UiEvent::Named {
+            name: name.to_string(),
+            payload,
+        });
+    }
+
+    fn wake(&self) {
+        self.poster.post_wake();
     }
 }
 
@@ -450,7 +434,7 @@ impl SessionResumer for ApiHost {
             &self.pending_shell_resumes,
             session_id,
             None,
-            self.ui.app_handle(),
+            Some(self.ui.as_ref()),
         )
         .map_err(|msg| {
             if msg.contains("not found") {
@@ -459,23 +443,6 @@ impl SessionResumer for ApiHost {
                 ApiError::new(ApiErrorCode::Unsupported, msg)
             }
         })?;
-
-        // When running without a Tauri AppHandle (e.g. headless tests), mirror the UI events
-        // through the injected sink so callers can observe them.
-        if self.ui.app_handle().is_none() {
-            if let Some(ref payload) = response.session_payload {
-                self.ui.emit_session_updated(payload);
-            }
-            if !matches!(
-                response.target,
-                ResumeTarget::FocusPane { .. } | ResumeTarget::MissingRoot { .. }
-            ) {
-                self.ui.emit_registry_changed();
-            }
-            if let (Some(pid), Some(cmd)) = (&response.pane_id, &response.resume_line) {
-                self.ui.emit_resume_pane_command(pid, cmd);
-            }
-        }
 
         if let ResumeTarget::MissingRoot { root } = response.target {
             return Err(ApiError::not_found(format!(
@@ -508,7 +475,7 @@ impl SessionResumer for ApiHost {
 }
 
 /// `WorktreeRuntime` for the RPC router, delegating to the same [`WorktreeService`] as the
-/// Tauri commands. Session changes are mirrored to the UI through the injected sink.
+/// native shell. Session changes are mirrored to the UI through the injected sink.
 pub struct ApiWorktreeRuntime {
     service: WorktreeService,
     sessions: Arc<SessionManager>,
@@ -675,12 +642,6 @@ pub fn make_request_handler(router: Arc<ApiRouter>, ui: Arc<dyn UiEventSink>) ->
         }
         outcome
     })
-}
-
-/// Starts the local Named Pipe IPC server in `AppState`. Logs a warning and continues if
-/// binding fails (for example when another instance already owns the pipe).
-pub fn start_pipe_server(state: &AppState, app_handle: AppHandle) {
-    start_pipe_server_with_sink(state, Arc::new(TauriUiSink::new(app_handle)));
 }
 
 /// Starts the Named Pipe IPC server with an explicit UI sink (e.g. [`NativeUiSink`]).

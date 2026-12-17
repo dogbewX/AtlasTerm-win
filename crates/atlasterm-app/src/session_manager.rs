@@ -15,13 +15,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::Emitter;
 use tracing::warn;
+
+use crate::api_host::UiEventSink;
 
 const AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 const FOLDER_RECONCILE_DEBOUNCE: Duration = Duration::from_secs(1);
 
-/// Snapshot returned to the frontend after every session query or mutation.
+/// Snapshot returned to the shell after every session query or mutation.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionStatePayload {
@@ -183,7 +184,7 @@ impl SessionManager {
 
     /// Debounces (1 s) a "group sessions by folder" pass and emits `session-updated` only when a
     /// tab moved.
-    pub fn schedule_folder_reconcile(self: &Arc<Self>, app: tauri::AppHandle) {
+    pub fn schedule_folder_reconcile(self: &Arc<Self>, ui: Arc<dyn UiEventSink>) {
         let gen = self.reconcile_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
@@ -195,7 +196,7 @@ impl SessionManager {
                 return;
             }
             if let Some(payload) = sm.reconcile_folders() {
-                let _ = app.emit("session-updated", payload);
+                ui.emit_session_updated(&payload);
             }
         });
     }

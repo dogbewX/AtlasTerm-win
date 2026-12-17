@@ -1,4 +1,7 @@
-//! Tauri v2 desktop backend for AtlasTerm-Win.
+//! AtlasTerm for Windows: the native Win32 + Direct2D desktop host.
+//!
+//! `AtlasTerm.exe` runs a pure Win32 message loop ([`shell_window`]); everything the shell does
+//! is a plain in-process call into the services below (no WebView, no IPC to a frontend).
 
 pub mod agent_monitor;
 pub mod api_host;
@@ -12,6 +15,7 @@ pub mod session_manager;
 pub mod settings_commands;
 pub mod shell_layout;
 pub mod shell_model;
+pub mod shell_window;
 pub mod tray;
 pub mod update_service;
 pub mod worktree_commands;
@@ -26,6 +30,7 @@ use atlasterm_core::agents::{
 use atlasterm_core::config::{AppConfig, ConfigStore};
 use atlasterm_core::eula::{ensure_spawn_allowed, is_eula_accepted, ACCEPT_EULA_ENV};
 use update_service::UpdateService;
+use api_host::{emit_json, UiEventSink};
 use atlasterm_core::api::{ApiEventHub, ApiRouter};
 use atlasterm_core::command_log::{CommandLogEvent, MaterializedShims, ShellIntegration};
 use atlasterm_core::registry::{
@@ -35,15 +40,18 @@ use atlasterm_core::session::{Axis, Direction, GridOrientation, MutationOutcome}
 use atlasterm_core::terminal::{PaneSize, ShellKind, ShellProfile};
 use atlasterm_win::pipe_server::PipeServerHandle;
 use pane_host::{
-    CommandLogSink, FrameSink, PaneExitSink, PaneRegistry, PaneSpawnRequest, PaneSpawnResponse,
+    CommandLogSink, PaneEventSink, PaneExitSink, PaneRegistry, PaneSpawnRequest,
+    PaneSpawnResponse,
 };
+use pty_protocol::PaneEvent;
 use serde::Serialize;
 use session_manager::{SessionManager, SessionStatePayload};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::{AppHandle, Emitter, Manager, RunEvent, State, Theme};
 use tracing::warn;
+
+/// AppUserModelID for toasts, the taskbar and the tray.
+pub const APP_USER_MODEL_ID: &str = "com.atlasterm.windows";
 
 pub struct AppState {
     pub panes: Arc<PaneRegistry>,
@@ -57,6 +65,8 @@ pub struct AppState {
     pub shims: Option<MaterializedShims>,
     pub pending_shell_resumes: Arc<Mutex<HashMap<String, String>>>,
     pub input_buffers: Arc<Mutex<HashMap<String, String>>>,
+    /// Output bytes per pane rendered since the last ACK (credit/ACK backpressure).
+    pub pending_acks: Arc<Mutex<HashMap<String, usize>>>,
     pub config: Arc<ConfigStore>,
     /// `--accept-eula` / `ATLASTERM_ACCEPT_EULA=1` for this process only (never persisted).
     pub eula_override: bool,
@@ -72,6 +82,19 @@ pub struct LaunchFlags {
 }
 
 impl AppState {
+    /// Acknowledges every output batch the shell has rendered so the pane pipelines may send
+    /// more (512 KB in-flight cap per pane).
+    pub fn ack_rendered_output(&self) {
+        let pending = std::mem::take(
+            &mut *self.pending_acks.lock().unwrap_or_else(|e| e.into_inner()),
+        );
+        for (pane_id, bytes) in pending {
+            if let Ok(host) = self.panes.get(&pane_id) {
+                host.ack_output(bytes);
+            }
+        }
+    }
+
     /// True when the license agreement is accepted (persisted, or overridden for this process).
     pub fn eula_ok(&self) -> bool {
         self.eula_ok_for(&self.config.load())
@@ -150,6 +173,7 @@ impl Default for AppState {
             shims,
             pending_shell_resumes: Arc::new(Mutex::new(HashMap::new())),
             input_buffers: Arc::new(Mutex::new(HashMap::new())),
+            pending_acks: Arc::new(Mutex::new(HashMap::new())),
             updates: Arc::new(UpdateService::new(Arc::clone(&config))),
             config,
             eula_override,
@@ -239,9 +263,7 @@ pub(crate) fn write_pane_input(
 
     Ok(())
 }
-
-#[tauri::command]
-fn get_bootstrap_info(state: State<'_, AppState>) -> AppBootstrapInfo {
+pub fn get_bootstrap_info(state: &AppState) -> AppBootstrapInfo {
     let manifest_count = atlasterm_core::agents::bundled_manifests()
         .map(|m| m.len())
         .unwrap_or(0);
@@ -256,42 +278,31 @@ fn get_bootstrap_info(state: State<'_, AppState>) -> AppBootstrapInfo {
         available_shells: state.sessions.available_shells(),
     }
 }
-
-#[tauri::command]
-fn shells_list(state: State<'_, AppState>) -> Vec<ShellProfile> {
+pub fn shells_list(state: &AppState) -> Vec<ShellProfile> {
     state.sessions.refresh_shells()
 }
-
-#[tauri::command]
-fn set_window_theme(app: AppHandle, theme: String) -> Result<(), String> {
-    apply_window_theme(&app, &theme);
+pub fn set_window_theme(ui: &dyn UiEventSink, theme: String) -> Result<(), String> {
+    apply_window_theme(ui, &theme);
     Ok(())
 }
 
-/// Sets every window's title-bar theme (`light`, `dark`, anything else = system) and emits
-/// `theme-changed`.
-pub(crate) fn apply_window_theme(app: &AppHandle, theme: &str) {
-    let target = match theme.to_ascii_lowercase().as_str() {
-        "light" => Some(Theme::Light),
-        "dark" => Some(Theme::Dark),
-        _ => None,
-    };
-    for (_, win) in app.webview_windows() {
-        let _ = win.set_theme(target);
-    }
-    let _ = app.emit("theme-changed", theme);
+/// Sets the window title-bar theme (`light`, `dark`, anything else = system): emits
+/// `theme-changed`, which the shell applies to its windows.
+pub(crate) fn apply_window_theme(ui: &dyn UiEventSink, theme: &str) {
+    emit_json(ui, "theme-changed", theme);
 }
 
 // -----------------------------------------------------------------------------
 // PTY commands
 // -----------------------------------------------------------------------------
-
-#[tauri::command]
-async fn pane_spawn(
-    app: AppHandle,
-    state: State<'_, AppState>,
+/// Spawns the ConPTY session for a pane. Output never crosses a channel: the pipeline updates
+/// the pane's VT shadow, records the batch for ACK and wakes the shell, which reads
+/// `PaneHost::surface_snapshot` in-process.
+pub fn pane_spawn(
+    ui: &Arc<dyn UiEventSink>,
+    state: &AppState,
+    runtime: &tokio::runtime::Handle,
     mut request: PaneSpawnRequest,
-    on_event: Channel<InvokeResponseBody>,
 ) -> Result<PaneSpawnResponse, String> {
     let cfg = state.config.load();
     ensure_spawn_allowed(state.eula_ok_for(&cfg))?;
@@ -343,13 +354,27 @@ async fn pane_spawn(
         cmd
     };
 
-    let sink: FrameSink = Arc::new(move |frame| {
-        on_event.send(InvokeResponseBody::Raw(frame)).is_ok()
-    });
+    let pane_key = pane_id_opt.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    request.pane_id = Some(pane_key.clone());
+    let sink: PaneEventSink = {
+        let ui = Arc::clone(ui);
+        let pending_acks = Arc::clone(&state.pending_acks);
+        Arc::new(move |event| {
+            if let PaneEvent::Output { bytes, .. } = event {
+                *pending_acks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(pane_key.clone())
+                    .or_default() += bytes;
+            }
+            ui.wake();
+            true
+        })
+    };
 
     let registry_for_cmd = Arc::clone(&state.registry);
     let sessions_for_cmd = Arc::clone(&state.sessions);
-    let app_for_cmd = app.clone();
+    let ui_for_cmd = Arc::clone(ui);
     // Read live so Settings changes apply to already-running panes.
     let config_for_cmd = Arc::clone(&state.config);
     let command_sink: CommandLogSink = Arc::new(move |pane_id, event| {
@@ -362,10 +387,10 @@ async fn pane_spawn(
                     ..MutationOutcome::default()
                 });
                 if changed {
-                    let _ = app_for_cmd.emit("session-updated", payload);
+                    ui_for_cmd.emit_session_updated(&payload);
                 }
                 if config_for_cmd.load().group_sessions_by_folder {
-                    sessions_for_cmd.schedule_folder_reconcile(app_for_cmd.clone());
+                    sessions_for_cmd.schedule_folder_reconcile(Arc::clone(&ui_for_cmd));
                 }
             }
             CommandLogEvent::CommandStarted { .. } => {
@@ -379,7 +404,7 @@ async fn pane_spawn(
                         .command_log()
                         .append(&event, &session_id, config_for_cmd.load().log_command_output);
                     registry_for_cmd.command_log().flush();
-                    let _ = app_for_cmd.emit("registry-changed", ());
+                    ui_for_cmd.emit_registry_changed();
                 }
             }
             CommandLogEvent::PromptShown => {}
@@ -388,7 +413,7 @@ async fn pane_spawn(
 
     let registry_for_exit = Arc::clone(&state.registry);
     let sessions_for_exit = Arc::clone(&state.sessions);
-    let app_for_exit = app.clone();
+    let ui_for_exit = Arc::clone(ui);
     let exit_sink: PaneExitSink = Arc::new(move |pane_id, _code| {
         let now = unix_now_secs();
         let section_id = sessions_for_exit
@@ -403,13 +428,12 @@ async fn pane_spawn(
             now,
             section_id.as_deref(),
         );
-        let _ = app_for_exit.emit("registry-changed", ());
+        ui_for_exit.emit_registry_changed();
     });
 
-    let runtime = tokio::runtime::Handle::current();
     let response = state
         .panes
-        .spawn_with_hooks(request, sink, &runtime, Some(command_sink), Some(exit_sink))
+        .spawn_with_hooks(request, sink, runtime, Some(command_sink), Some(exit_sink))
         .map_err(|err| err.to_string())?;
 
     // Register or resume the shell row in sessions.db.
@@ -454,13 +478,11 @@ async fn pane_spawn(
             now,
         );
     }
-    let _ = app.emit("registry-changed", ());
+    ui.emit_registry_changed();
 
     Ok(response)
 }
-
-#[tauri::command]
-fn pane_write(state: State<'_, AppState>, pane_id: String, data: String) -> Result<(), String> {
+pub fn pane_write(state: &AppState, pane_id: String, data: String) -> Result<(), String> {
     write_pane_input(
         &state.panes,
         &state.registry,
@@ -469,10 +491,8 @@ fn pane_write(state: State<'_, AppState>, pane_id: String, data: String) -> Resu
         &data,
     )
 }
-
-#[tauri::command]
-fn pane_resize(
-    state: State<'_, AppState>,
+pub fn pane_resize(
+    state: &AppState,
     pane_id: String,
     cols: u16,
     rows: u16,
@@ -481,10 +501,8 @@ fn pane_resize(
     host.request_resize(PaneSize::clamped(cols, rows));
     Ok(())
 }
-
-#[tauri::command]
-fn pane_ack_output(
-    state: State<'_, AppState>,
+pub fn pane_ack_output(
+    state: &AppState,
     pane_id: String,
     bytes: usize,
 ) -> Result<(), String> {
@@ -492,9 +510,7 @@ fn pane_ack_output(
     host.ack_output(bytes);
     Ok(())
 }
-
-#[tauri::command]
-fn pane_close(state: State<'_, AppState>, pane_id: String) -> Result<bool, String> {
+pub fn pane_close(state: &AppState, pane_id: String) -> Result<bool, String> {
     let section_id = state
         .sessions
         .snapshot()
@@ -509,10 +525,8 @@ fn pane_close(state: State<'_, AppState>, pane_id: String) -> Result<bool, Strin
         .remove(&pane_id);
     Ok(state.panes.close(&pane_id))
 }
-
-#[tauri::command]
-fn pane_read_screen(
-    state: State<'_, AppState>,
+pub fn pane_read_screen(
+    state: &AppState,
     pane_id: String,
     last_lines: Option<usize>,
 ) -> Result<Vec<String>, String> {
@@ -523,29 +537,19 @@ fn pane_read_screen(
 // -----------------------------------------------------------------------------
 // Agent detection & Stop Process commands (Phase 3)
 // -----------------------------------------------------------------------------
-
-#[tauri::command]
-fn agents_manifests(state: State<'_, AppState>) -> Vec<AgentManifest> {
+pub fn agents_manifests(state: &AppState) -> Vec<AgentManifest> {
     state.monitor.bundled_manifests()
 }
-
-#[tauri::command]
-fn agent_explain(state: State<'_, AppState>, pane_id: String) -> Option<AgentExplanation> {
+pub fn agent_explain(state: &AppState, pane_id: String) -> Option<AgentExplanation> {
     state.monitor.explain(&pane_id)
 }
-
-#[tauri::command]
-fn agent_mark_seen(state: State<'_, AppState>, pane_id: String) -> SessionStatePayload {
+pub fn agent_mark_seen(state: &AppState, pane_id: String) -> SessionStatePayload {
     state.monitor.mark_seen(&pane_id)
 }
-
-#[tauri::command]
-fn notification_test(state: State<'_, AppState>) {
+pub fn notification_test(state: &AppState) {
     state.notifications.show_test();
 }
-
-#[tauri::command]
-fn agent_focus_next_blocked(state: State<'_, AppState>) -> SessionStatePayload {
+pub fn agent_focus_next_blocked(state: &AppState) -> SessionStatePayload {
     state.sessions.mutate(|m| {
         let focused = m.focus_next_blocked();
         MutationOutcome {
@@ -555,10 +559,8 @@ fn agent_focus_next_blocked(state: State<'_, AppState>) -> SessionStatePayload {
         }
     })
 }
-
-#[tauri::command]
-fn agent_launch_command(
-    state: State<'_, AppState>,
+pub fn agent_launch_command(
+    state: &AppState,
     manifest_id: String,
     shell_id: Option<String>,
 ) -> Result<String, String> {
@@ -581,38 +583,28 @@ fn agent_launch_command(
         _ => build_launch_command(manifest, style),
     })
 }
-
-#[tauri::command]
-fn pane_processes(state: State<'_, AppState>, pane_id: String) -> Option<StopTargets> {
+pub fn pane_processes(state: &AppState, pane_id: String) -> Option<StopTargets> {
     state.monitor.stop_targets(&pane_id)
 }
-
-#[tauri::command]
-fn pane_stop_process(
-    state: State<'_, AppState>,
+pub fn pane_stop_process(
+    state: &AppState,
     pane_id: String,
     signal: StopSignal,
 ) -> Result<StopResult, String> {
     state.monitor.stop_process(&pane_id, signal)
 }
-
-#[tauri::command]
-fn pane_check_alive(state: State<'_, AppState>, pids: Vec<u32>) -> Vec<u32> {
+pub fn pane_check_alive(state: &AppState, pids: Vec<u32>) -> Vec<u32> {
     state.monitor.check_alive(&pids)
 }
 
 // -----------------------------------------------------------------------------
 // Session & Layout commands (Phase 2)
 // -----------------------------------------------------------------------------
-
-#[tauri::command]
-fn session_get(state: State<'_, AppState>) -> SessionStatePayload {
+pub fn session_get(state: &AppState) -> SessionStatePayload {
     state.sessions.snapshot()
 }
-
-#[tauri::command]
-fn session_create_section(
-    state: State<'_, AppState>,
+pub fn session_create_section(
+    state: &AppState,
     name: String,
     default_folder: Option<String>,
 ) -> SessionStatePayload {
@@ -620,10 +612,8 @@ fn session_create_section(
         .sessions
         .mutate(|m| m.create_section(&name, default_folder.as_deref()))
 }
-
-#[tauri::command]
-fn session_rename_section(
-    state: State<'_, AppState>,
+pub fn session_rename_section(
+    state: &AppState,
     section_id: String,
     name: String,
 ) -> SessionStatePayload {
@@ -632,10 +622,8 @@ fn session_rename_section(
         ..MutationOutcome::default()
     })
 }
-
-#[tauri::command]
-fn session_set_section_folder(
-    state: State<'_, AppState>,
+pub fn session_set_section_folder(
+    state: &AppState,
     section_id: String,
     folder: String,
 ) -> SessionStatePayload {
@@ -644,10 +632,8 @@ fn session_set_section_folder(
         ..MutationOutcome::default()
     })
 }
-
-#[tauri::command]
-fn session_remove_section(
-    state: State<'_, AppState>,
+pub fn session_remove_section(
+    state: &AppState,
     section_id: String,
     move_tabs_to: Option<String>,
     delete_saved_commands: Option<bool>,
@@ -666,29 +652,23 @@ fn session_remove_section(
             .saved_commands()
             .move_section_entries_to_all(&section_id);
     }
-    close_removed_panes(&state, &payload);
+    close_removed_panes(state, &payload);
     payload
 }
-
-#[tauri::command]
-fn session_focus_section(state: State<'_, AppState>, section_id: String) -> SessionStatePayload {
+pub fn session_focus_section(state: &AppState, section_id: String) -> SessionStatePayload {
     state.sessions.mutate(|m| MutationOutcome {
         changed: m.focus_section(&section_id),
         ..MutationOutcome::default()
     })
 }
-
-#[tauri::command]
-fn session_focus_section_offset(state: State<'_, AppState>, delta: isize) -> SessionStatePayload {
+pub fn session_focus_section_offset(state: &AppState, delta: isize) -> SessionStatePayload {
     state.sessions.mutate(|m| MutationOutcome {
         changed: m.focus_section_offset(delta).is_some(),
         ..MutationOutcome::default()
     })
 }
-
-#[tauri::command]
-fn session_set_section_collapsed(
-    state: State<'_, AppState>,
+pub fn session_set_section_collapsed(
+    state: &AppState,
     section_id: String,
     collapsed: bool,
 ) -> SessionStatePayload {
@@ -697,10 +677,8 @@ fn session_set_section_collapsed(
         ..MutationOutcome::default()
     })
 }
-
-#[tauri::command]
-fn session_add_tab(
-    state: State<'_, AppState>,
+pub fn session_add_tab(
+    state: &AppState,
     section_id: Option<String>,
     cwd: Option<String>,
     shell_id: Option<String>,
@@ -713,41 +691,31 @@ fn session_add_tab(
         .sessions
         .mutate(|m| m.add_tab(section_id.as_deref(), cwd.as_deref(), spec))
 }
-
-#[tauri::command]
-fn session_close_tab(state: State<'_, AppState>, tab_id: String) -> SessionStatePayload {
+pub fn session_close_tab(state: &AppState, tab_id: String) -> SessionStatePayload {
     let payload = state.sessions.mutate(|m| m.close_tab(&tab_id));
-    close_removed_panes(&state, &payload);
+    close_removed_panes(state, &payload);
     payload
 }
-
-#[tauri::command]
-fn session_select_tab(state: State<'_, AppState>, tab_id: String) -> SessionStatePayload {
+pub fn session_select_tab(state: &AppState, tab_id: String) -> SessionStatePayload {
     state.sessions.mutate(|m| MutationOutcome {
         changed: m.select_tab(&tab_id),
         ..MutationOutcome::default()
     })
 }
-
-#[tauri::command]
-fn session_select_tab_offset(state: State<'_, AppState>, delta: isize) -> SessionStatePayload {
+pub fn session_select_tab_offset(state: &AppState, delta: isize) -> SessionStatePayload {
     state.sessions.mutate(|m| MutationOutcome {
         changed: m.select_tab_offset(delta).is_some(),
         ..MutationOutcome::default()
     })
 }
-
-#[tauri::command]
-fn session_select_tab_index(state: State<'_, AppState>, index: usize) -> SessionStatePayload {
+pub fn session_select_tab_index(state: &AppState, index: usize) -> SessionStatePayload {
     state.sessions.mutate(|m| MutationOutcome {
         changed: m.select_tab_index(index).is_some(),
         ..MutationOutcome::default()
     })
 }
-
-#[tauri::command]
-fn session_rename_tab(
-    state: State<'_, AppState>,
+pub fn session_rename_tab(
+    state: &AppState,
     tab_id: String,
     title: Option<String>,
 ) -> SessionStatePayload {
@@ -756,10 +724,8 @@ fn session_rename_tab(
         ..MutationOutcome::default()
     })
 }
-
-#[tauri::command]
-fn session_move_tab(
-    state: State<'_, AppState>,
+pub fn session_move_tab(
+    state: &AppState,
     tab_id: String,
     target_section_id: String,
 ) -> SessionStatePayload {
@@ -768,10 +734,8 @@ fn session_move_tab(
         ..MutationOutcome::default()
     })
 }
-
-#[tauri::command]
-fn session_split_pane(
-    state: State<'_, AppState>,
+pub fn session_split_pane(
+    state: &AppState,
     pane_id: String,
     axis: Axis,
     shell_id: Option<String>,
@@ -782,25 +746,19 @@ fn session_split_pane(
         .resolve_shell_spec(shell_id.as_deref(), custom_title);
     state.sessions.mutate(|m| m.split_pane(&pane_id, axis, spec))
 }
-
-#[tauri::command]
-fn session_close_pane(state: State<'_, AppState>, pane_id: String) -> SessionStatePayload {
+pub fn session_close_pane(state: &AppState, pane_id: String) -> SessionStatePayload {
     let payload = state.sessions.mutate(|m| m.close_pane(&pane_id));
-    close_removed_panes(&state, &payload);
+    close_removed_panes(state, &payload);
     payload
 }
-
-#[tauri::command]
-fn session_focus_pane(state: State<'_, AppState>, pane_id: String) -> SessionStatePayload {
+pub fn session_focus_pane(state: &AppState, pane_id: String) -> SessionStatePayload {
     state.sessions.mutate(|m| MutationOutcome {
         changed: m.focus_pane(&pane_id),
         ..MutationOutcome::default()
     })
 }
-
-#[tauri::command]
-fn session_focus_pane_direction(
-    state: State<'_, AppState>,
+pub fn session_focus_pane_direction(
+    state: &AppState,
     direction: Direction,
 ) -> SessionStatePayload {
     state.sessions.mutate(|m| MutationOutcome {
@@ -808,18 +766,14 @@ fn session_focus_pane_direction(
         ..MutationOutcome::default()
     })
 }
-
-#[tauri::command]
-fn session_toggle_zoom(state: State<'_, AppState>, pane_id: String) -> SessionStatePayload {
+pub fn session_toggle_zoom(state: &AppState, pane_id: String) -> SessionStatePayload {
     state.sessions.mutate(|m| MutationOutcome {
         changed: m.toggle_zoom(&pane_id),
         ..MutationOutcome::default()
     })
 }
-
-#[tauri::command]
-fn session_set_ratio(
-    state: State<'_, AppState>,
+pub fn session_set_ratio(
+    state: &AppState,
     split_id: String,
     ratio: f64,
 ) -> SessionStatePayload {
@@ -828,10 +782,8 @@ fn session_set_ratio(
         ..MutationOutcome::default()
     })
 }
-
-#[tauri::command]
-fn session_update_pane(
-    state: State<'_, AppState>,
+pub fn session_update_pane(
+    state: &AppState,
     pane_id: String,
     title: Option<String>,
     cwd: Option<String>,
@@ -847,10 +799,8 @@ fn session_update_pane(
         ..MutationOutcome::default()
     })
 }
-
-#[tauri::command]
-fn session_set_layout(
-    state: State<'_, AppState>,
+pub fn session_set_layout(
+    state: &AppState,
     shape: u8,
     orientation: Option<GridOrientation>,
     section_id: Option<String>,
@@ -863,10 +813,8 @@ fn session_set_layout(
         )
     })
 }
-
-#[tauri::command]
-fn session_fill_slot(
-    state: State<'_, AppState>,
+pub fn session_fill_slot(
+    state: &AppState,
     tab_id: String,
     slot: usize,
     pane_id: String,
@@ -876,10 +824,8 @@ fn session_fill_slot(
         ..MutationOutcome::default()
     })
 }
-
-#[tauri::command]
-fn session_create_pane_in_slot(
-    state: State<'_, AppState>,
+pub fn session_create_pane_in_slot(
+    state: &AppState,
     tab_id: String,
     slot: usize,
     cwd: Option<String>,
@@ -893,10 +839,8 @@ fn session_create_pane_in_slot(
         .sessions
         .mutate(|m| m.create_pane_in_slot(&tab_id, slot, cwd.as_deref(), spec))
 }
-
-#[tauri::command]
-fn session_clear_slot(
-    state: State<'_, AppState>,
+pub fn session_clear_slot(
+    state: &AppState,
     tab_id: String,
     slot: usize,
 ) -> SessionStatePayload {
@@ -909,10 +853,8 @@ fn session_clear_slot(
         }
     })
 }
-
-#[tauri::command]
-fn session_expand_session(
-    state: State<'_, AppState>,
+pub fn session_expand_session(
+    state: &AppState,
     tab_id: Option<String>,
 ) -> SessionStatePayload {
     state.sessions.mutate(|m| {
@@ -923,10 +865,8 @@ fn session_expand_session(
         }
     })
 }
-
-#[tauri::command]
-fn session_arrange_grid(
-    state: State<'_, AppState>,
+pub fn session_arrange_grid(
+    state: &AppState,
     pane_ids: Vec<String>,
 ) -> SessionStatePayload {
     state.sessions.mutate(|m| {
@@ -938,9 +878,7 @@ fn session_arrange_grid(
         }
     })
 }
-
-#[tauri::command]
-fn session_toggle_sidebar(state: State<'_, AppState>) -> SessionStatePayload {
+pub fn session_toggle_sidebar(state: &AppState) -> SessionStatePayload {
     state.sessions.mutate(|m| {
         m.toggle_sidebar();
         MutationOutcome {
@@ -949,9 +887,7 @@ fn session_toggle_sidebar(state: State<'_, AppState>) -> SessionStatePayload {
         }
     })
 }
-
-#[tauri::command]
-fn session_toggle_inspector(state: State<'_, AppState>) -> SessionStatePayload {
+pub fn session_toggle_inspector(state: &AppState) -> SessionStatePayload {
     state.sessions.mutate(|m| {
         m.toggle_inspector();
         MutationOutcome {
@@ -961,165 +897,31 @@ fn session_toggle_inspector(state: State<'_, AppState>) -> SessionStatePayload {
     })
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// Runs AtlasTerm: creates the native main window, menu bar and tray icon, starts the
+/// background services and blocks in the Win32 message loop until the app quits.
 pub fn run() {
-    let app = tauri::Builder::default()
-        .manage(AppState::default())
-        .setup(|app| {
-            let state = app.state::<AppState>();
-            let handle = app.handle().clone();
-            atlasterm_win::toast::set_app_user_model_id(&app.config().identifier);
-            if let Err(err) = tray::create_tray(&handle) {
-                warn!(error = %err, "failed to create tray icon");
-            }
-            state.notifications.start(handle.clone());
-            state.monitor.start(handle.clone());
-            api_host::start_pipe_server(&state, handle);
-            integration_commands::spawn_startup_refresh();
-            state.updates.start(app.handle().clone());
-            Ok(())
-        })
-        .on_window_event(|window, event| {
-            if window.label() != "main" {
-                return;
-            }
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let keep = window.state::<AppState>().config.load().keep_running_in_tray;
-                if keep {
-                    api.prevent_close();
-                    let _ = window.hide();
-                }
-            }
-        })
-        .invoke_handler(tauri::generate_handler![
-            get_bootstrap_info,
-            shells_list,
-            set_window_theme,
-            pane_spawn,
-            pane_write,
-            pane_resize,
-            pane_ack_output,
-            pane_close,
-            pane_read_screen,
-            agents_manifests,
-            agent_explain,
-            agent_mark_seen,
-            agent_focus_next_blocked,
-            notification_test,
-            agent_launch_command,
-            pane_processes,
-            pane_stop_process,
-            pane_check_alive,
-            session_get,
-            session_create_section,
-            session_rename_section,
-            session_set_section_folder,
-            session_remove_section,
-            session_focus_section,
-            session_focus_section_offset,
-            session_set_section_collapsed,
-            session_add_tab,
-            session_close_tab,
-            session_select_tab,
-            session_select_tab_offset,
-            session_select_tab_index,
-            session_rename_tab,
-            session_move_tab,
-            session_split_pane,
-            session_close_pane,
-            session_focus_pane,
-            session_focus_pane_direction,
-            session_toggle_zoom,
-            session_set_ratio,
-            session_update_pane,
-            session_set_layout,
-            session_fill_slot,
-            session_create_pane_in_slot,
-            session_clear_slot,
-            session_expand_session,
-            session_arrange_grid,
-            session_toggle_sidebar,
-            session_toggle_inspector,
-            registry_commands::commands_for_pane,
-            registry_commands::commands_search,
-            registry_commands::registry_ranked_commands,
-            registry_commands::saved_commands_list,
-            registry_commands::saved_command_save,
-            registry_commands::saved_command_delete,
-            registry_commands::saved_command_delete_by_source,
-            registry_commands::saved_command_move,
-            registry_commands::saved_command_reorder,
-            registry_commands::saved_command_run,
-            registry_commands::selection_to_command,
-            registry_commands::section_saved_command_count,
-            registry_commands::session_set_section_logging_disabled,
-            registry_commands::registry_list_sessions,
-            registry_commands::registry_recent_sessions,
-            registry_commands::registry_pane_session,
-            registry_commands::registry_rename_session,
-            registry_commands::registry_relocate_session,
-            registry_commands::registry_forget_session,
-            registry_commands::registry_resume_session,
-            registry_commands::open_sessions_window,
-            integration_commands::integrations_status,
-            integration_commands::integrations_pending_offer,
-            integration_commands::integrations_install,
-            integration_commands::integrations_uninstall,
-            integration_commands::atlas_path_status,
-            integration_commands::atlas_path_install,
-            integration_commands::integrations_mark_offered,
-            settings_commands::app_launch_state,
-            settings_commands::eula_accept,
-            settings_commands::app_quit,
-            settings_commands::eula_info,
-            settings_commands::default_folder_pick,
-            settings_commands::default_folder_set,
-            settings_commands::config_get,
-            settings_commands::config_update,
-            settings_commands::themes_list,
-            settings_commands::open_data_folder,
-            settings_commands::agents_reload_manifests,
-            settings_commands::agent_launch_override_set,
-            settings_commands::shell_integration_snippet,
-            settings_commands::registry_clear_ended_history,
-            settings_commands::open_settings_window,
-            update_service::update_check_now,
-            update_service::update_current_notice,
-            update_service::update_show_banner,
-            update_service::update_skip_version,
-            update_service::update_open_download,
-            worktree_commands::worktree_status,
-            worktree_commands::worktree_list,
-            worktree_commands::worktree_bootstrap_preview,
-            worktree_commands::worktree_create,
-            worktree_commands::worktree_open,
-            worktree_commands::worktree_remove,
-            worktree_commands::worktree_reveal,
-            worktree_commands::worktree_rerun_setup,
-        ])
-        .build(tauri::generate_context!())
-        .expect("error while building AtlasTerm");
+    let code = shell_window::run(AppState::default());
+    std::process::exit(code);
+}
 
-    app.run(|app_handle, event| {
-        if let RunEvent::Exit = event {
-            let state = app_handle.state::<AppState>();
-            state.monitor.stop();
-            state.notifications.stop();
-            if let Some(handle) = state
-                .pipe_server
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-            {
-                handle.shutdown();
-            }
-            // Quitting at the EULA must not write session.json, so the next launch is still
-            // fresh and still shows the Default Folder prompt.
-            if state.eula_ok() {
-                state.registry.app_will_terminate(unix_now_secs());
-                state.sessions.flush();
-            }
-            state.panes.close_all();
-        }
-    });
+/// Stops background services, persists state and closes every pane. Runs once when the app
+/// quits (window closed without keep-in-tray, *Quit AtlasTerm*, or File > Exit).
+pub fn graceful_shutdown(state: &AppState) {
+    state.monitor.stop();
+    state.notifications.stop();
+    if let Some(handle) = state
+        .pipe_server
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        handle.shutdown();
+    }
+    // Quitting at the EULA must not write session.json, so the next launch is still
+    // fresh and still shows the Default Folder prompt.
+    if state.eula_ok() {
+        state.registry.app_will_terminate(unix_now_secs());
+        state.sessions.flush();
+    }
+    state.panes.close_all();
 }

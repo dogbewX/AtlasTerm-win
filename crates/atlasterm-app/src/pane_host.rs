@@ -21,16 +21,17 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::pty_protocol::{
-    encode_exited, encode_output, encode_title, InFlightCredit, BATCH_FLUSH_INTERVAL,
-    BATCH_MAX_BYTES, MAX_IN_FLIGHT_BYTES, RESIZE_DEBOUNCE_INTERVAL,
+    InFlightCredit, PaneEvent, BATCH_FLUSH_INTERVAL, BATCH_MAX_BYTES, MAX_IN_FLIGHT_BYTES,
+    RESIZE_DEBOUNCE_INTERVAL,
 };
 
 const VT_SCROLLBACK_LINES: usize = 5_000;
 const RAW_CHANNEL_CAPACITY: usize = 32;
 const READ_BUFFER_BYTES: usize = 16 * 1024;
 
-/// Callback delivering encoded binary frames to the frontend (Tauri `Channel` in production).
-pub type FrameSink = Arc<dyn Fn(Vec<u8>) -> bool + Send + Sync>;
+/// Callback notified of pane output, title and exit events (the native shell's waker in
+/// production). Returning `false` stops further delivery.
+pub type PaneEventSink = Arc<dyn Fn(PaneEvent) -> bool + Send + Sync>;
 
 /// Callback receiving parsed OSC 133/9133/7 command-log events from a pane's raw PTY stream.
 pub type CommandLogSink = Arc<dyn Fn(&str, CommandLogEvent) + Send + Sync>;
@@ -178,7 +179,7 @@ impl PaneRegistry {
     pub fn spawn(
         &self,
         request: PaneSpawnRequest,
-        sink: FrameSink,
+        sink: PaneEventSink,
         runtime: &tokio::runtime::Handle,
     ) -> Result<PaneSpawnResponse> {
         self.spawn_with_hooks(request, sink, runtime, None, None)
@@ -187,7 +188,7 @@ impl PaneRegistry {
     pub fn spawn_with_hooks(
         &self,
         request: PaneSpawnRequest,
-        sink: FrameSink,
+        sink: PaneEventSink,
         runtime: &tokio::runtime::Handle,
         command_sink: Option<CommandLogSink>,
         exit_sink: Option<PaneExitSink>,
@@ -418,7 +419,7 @@ async fn run_output_pipeline(
     shutdown: Arc<AtomicBool>,
     output_signal: Arc<(Mutex<u64>, Condvar)>,
     generation: Arc<AtomicU64>,
-    sink: FrameSink,
+    sink: PaneEventSink,
     command_sink: Option<CommandLogSink>,
     exit_sink: Option<PaneExitSink>,
     output_limit_kb: Option<usize>,
@@ -462,7 +463,7 @@ async fn run_output_pipeline(
                         notify_output_signal(&output_signal);
 
                         if let Some(title) = new_title {
-                            if channel_open && !sink(encode_title(&title)) {
+                            if channel_open && !sink(PaneEvent::Title(title)) {
                                 channel_open = false;
                             }
                         }
@@ -507,7 +508,7 @@ async fn run_output_pipeline(
             on_exit(&pane_id, exit_code);
         }
         if channel_open {
-            let _ = sink(encode_exited(exit_code));
+            let _ = sink(PaneEvent::Exited(exit_code));
         }
         debug!(pane_id = %pane_id, exit_code, "pane output pipeline exited");
     }
@@ -517,7 +518,7 @@ async fn flush_batch(
     batch: &mut Vec<u8>,
     seq: &mut u32,
     credit: &InFlightCredit,
-    sink: &FrameSink,
+    sink: &PaneEventSink,
     channel_open: &mut bool,
 ) -> bool {
     if batch.is_empty() {
@@ -535,10 +536,12 @@ async fn flush_batch(
     }
 
     *seq = seq.wrapping_add(1);
-    let frame = encode_output(*seq, batch);
     batch.clear();
 
-    if !sink(frame) {
+    if !sink(PaneEvent::Output {
+        seq: *seq,
+        bytes: len,
+    }) {
         *channel_open = false;
         credit.ack(len);
     }
@@ -835,14 +838,13 @@ fn wait_for_output_signal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pty_protocol::{FRAME_EXITED, FRAME_OUTPUT};
     use tokio::time::timeout;
 
     #[tokio::test]
     async fn pane_registry_streams_batched_output_updates_vt_shadow_and_emits_exit() {
         let registry = PaneRegistry::new();
-        let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let sink: FrameSink = Arc::new(move |frame| frame_tx.send(frame).is_ok());
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<PaneEvent>();
+        let sink: PaneEventSink = Arc::new(move |event| event_tx.send(event).is_ok());
 
         let resp = registry
             .spawn(
@@ -866,23 +868,21 @@ mod tests {
         host.write(b"Write-Output 'PANE_HOST_E2E_OK'; exit 0\r\n")
             .expect("write should succeed");
 
-        let mut received_bytes = Vec::new();
+        let mut received_bytes = 0usize;
         let mut exit_code: Option<i32> = None;
 
         let collect = async {
-            while let Some(frame) = frame_rx.recv().await {
-                match frame.first().copied() {
-                    Some(FRAME_OUTPUT) if frame.len() >= 5 => {
-                        let payload = &frame[5..];
-                        received_bytes.extend_from_slice(payload);
-                        host.ack_output(payload.len());
+            while let Some(event) = event_rx.recv().await {
+                match event {
+                    PaneEvent::Output { bytes, .. } => {
+                        received_bytes += bytes;
+                        host.ack_output(bytes);
                     }
-                    Some(FRAME_EXITED) if frame.len() == 5 => {
-                        exit_code =
-                            Some(i32::from_be_bytes([frame[1], frame[2], frame[3], frame[4]]));
+                    PaneEvent::Exited(code) => {
+                        exit_code = Some(code);
                         break;
                     }
-                    _ => {}
+                    PaneEvent::Title(_) => {}
                 }
             }
         };
@@ -891,16 +891,8 @@ mod tests {
             .await
             .expect("pane should output and exit within 15s");
 
-        let raw_text = String::from_utf8_lossy(&received_bytes);
-        assert_eq!(
-            exit_code,
-            Some(0),
-            "expected clean exit 0; raw:\n{raw_text}"
-        );
-        assert!(
-            raw_text.contains("PANE_HOST_E2E_OK"),
-            "expected marker in streamed frames:\n{raw_text}"
-        );
+        assert_eq!(exit_code, Some(0), "expected clean exit 0");
+        assert!(received_bytes > 0, "expected streamed output events");
 
         let screen_lines = host.read_screen(30);
         let screen_joined = screen_lines.join("\n");
@@ -915,7 +907,7 @@ mod tests {
     #[tokio::test]
     async fn pane_registry_debounces_rapid_resizes() {
         let registry = PaneRegistry::new();
-        let sink: FrameSink = Arc::new(|_| true);
+        let sink: PaneEventSink = Arc::new(|_| true);
 
         registry
             .spawn(
@@ -1009,7 +1001,7 @@ mod tests {
         let output_signal = Arc::new((Mutex::new(0u64), Condvar::new()));
         let (raw_tx, raw_rx) = mpsc::channel::<Vec<u8>>(RAW_CHANNEL_CAPACITY);
         let (exit_tx, exit_rx) = oneshot::channel::<i32>();
-        let sink: FrameSink = Arc::new(|_| true);
+        let sink: PaneEventSink = Arc::new(|_| true);
 
         let pipeline = tokio::spawn(run_output_pipeline(
             "wait-test-pane".to_string(),
@@ -1175,7 +1167,7 @@ mod tests {
     #[tokio::test]
     async fn pane_host_scroll_viewport_clamps_and_snapshot_tracks_generation() {
         let registry = PaneRegistry::new();
-        let sink: FrameSink = Arc::new(|_| true);
+        let sink: PaneEventSink = Arc::new(|_| true);
         registry
             .spawn(
                 PaneSpawnRequest {

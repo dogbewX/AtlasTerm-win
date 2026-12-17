@@ -1,6 +1,6 @@
 //! AtlasSuite update notice: wraps the core `UpdateChecker` with WinHTTP, the system clock and
 //! `config.json`, runs the launch / hourly checks off the UI thread, and exposes the notice
-//! commands. The app never downloads or installs anything itself; it only opens the
+//! actions to the native shell. The app never downloads or installs anything itself; it only opens the
 //! allow-listed download URL in the browser.
 
 use atlasterm_core::config::ConfigStore;
@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, State};
 use tracing::{debug, warn};
 
+use crate::api_host::{emit_json, UiEventSink};
 use crate::AppState;
 
 /// How often the background loop asks the checker whether a scheduled check is due.
@@ -134,16 +134,16 @@ impl UpdateService {
         Some(outcome)
     }
 
-    fn handle_automatic(&self, app: &AppHandle, outcome: Option<UpdateOutcome>) {
+    fn handle_automatic(&self, ui: &dyn UiEventSink, outcome: Option<UpdateOutcome>) {
         match outcome {
-            Some(UpdateOutcome::Dialog(info)) => self.publish(app, info, "dialog"),
-            Some(UpdateOutcome::Banner(info)) => self.publish(app, info, "banner"),
+            Some(UpdateOutcome::Dialog(info)) => self.publish(ui, info, "dialog"),
+            Some(UpdateOutcome::Banner(info)) => self.publish(ui, info, "banner"),
             Some(other) => debug!(outcome = ?other, "update check finished"),
             None => debug!("update check skipped; another check is running"),
         }
     }
 
-    fn publish(&self, app: &AppHandle, info: UpdateInfo, presentation: &str) {
+    fn publish(&self, ui: &dyn UiEventSink, info: UpdateInfo, presentation: &str) {
         let notice = UpdateNotice {
             info,
             presentation: presentation.to_string(),
@@ -152,7 +152,7 @@ impl UpdateService {
             .current_notice
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(notice.clone());
-        let _ = app.emit("update-available", notice);
+        emit_json(ui, "update-available", &notice);
     }
 
     pub fn current_notice(&self) -> Option<UpdateNotice> {
@@ -164,24 +164,23 @@ impl UpdateService {
 
     /// Schedules the launch check after `LAUNCH_DELAY_SECS`, then an hourly `Scheduled` check
     /// (the checker decides whether one is actually due).
-    pub fn start(self: &Arc<Self>, app: AppHandle) {
+    pub fn start(self: &Arc<Self>, ui: Arc<dyn UiEventSink>) {
         let service = Arc::clone(self);
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(LAUNCH_DELAY_SECS)).await;
-            let mut trigger = UpdateTrigger::Launch;
-            loop {
-                let svc = Arc::clone(&service);
-                let outcome = tokio::task::spawn_blocking(move || svc.run_check(trigger))
-                    .await
-                    .unwrap_or_else(|err| {
-                        warn!(error = %err, "update check task failed");
-                        Some(UpdateOutcome::Failed)
-                    });
-                service.handle_automatic(&app, outcome);
-                trigger = UpdateTrigger::Scheduled;
-                tokio::time::sleep(Duration::from_secs(SCHEDULE_TICK_SECS)).await;
-            }
-        });
+        let spawned = std::thread::Builder::new()
+            .name("update-check".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_secs(LAUNCH_DELAY_SECS));
+                let mut trigger = UpdateTrigger::Launch;
+                loop {
+                    let outcome = service.run_check(trigger);
+                    service.handle_automatic(ui.as_ref(), outcome);
+                    trigger = UpdateTrigger::Scheduled;
+                    std::thread::sleep(Duration::from_secs(SCHEDULE_TICK_SECS));
+                }
+            });
+        if let Err(err) = spawned {
+            warn!(error = %err, "could not start update check thread");
+        }
     }
 }
 
@@ -199,39 +198,29 @@ fn check_result(outcome: Option<UpdateOutcome>, current: String) -> UpdateCheckR
         current,
     }
 }
-
-#[tauri::command]
-pub async fn update_check_now(state: State<'_, AppState>) -> Result<UpdateCheckResult, String> {
+/// Blocking manual check (run it off the UI thread).
+pub fn update_check_now(state: &AppState) -> Result<UpdateCheckResult, String> {
     let service = Arc::clone(&state.updates);
-    let outcome = tokio::task::spawn_blocking(move || {
-        // A manual check waits for a running automatic one instead of being dropped.
-        for _ in 0..600 {
-            if let Some(outcome) = service.run_check(UpdateTrigger::Manual) {
-                return Some(outcome);
-            }
-            std::thread::sleep(Duration::from_millis(100));
+    // A manual check waits for a running automatic one instead of being dropped.
+    let mut outcome = None;
+    for _ in 0..600 {
+        if let Some(o) = service.run_check(UpdateTrigger::Manual) {
+            outcome = Some(o);
+            break;
         }
-        None
-    })
-    .await
-    .map_err(|err| err.to_string())?;
+        std::thread::sleep(Duration::from_millis(100));
+    }
     Ok(check_result(outcome, atlasterm_core::VERSION.to_string()))
 }
-
-#[tauri::command]
-pub fn update_current_notice(state: State<'_, AppState>) -> Option<UpdateNotice> {
+pub fn update_current_notice(state: &AppState) -> Option<UpdateNotice> {
     state.updates.current_notice()
 }
-
-#[tauri::command]
-pub fn update_show_banner(app: AppHandle, state: State<'_, AppState>, info: UpdateInfo) {
-    state.updates.publish(&app, info, "banner");
+pub fn update_show_banner(ui: &dyn UiEventSink, state: &AppState, info: UpdateInfo) {
+    state.updates.publish(ui, info, "banner");
 }
-
-#[tauri::command]
 pub fn update_skip_version(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    ui: &dyn UiEventSink,
+    state: &AppState,
     version: String,
 ) -> Result<(), String> {
     let service = &state.updates;
@@ -248,11 +237,9 @@ pub fn update_skip_version(
             *notice = None;
         }
     }
-    let _ = app.emit("config-changed", cfg);
+    emit_json(ui, "config-changed", &cfg);
     Ok(())
 }
-
-#[tauri::command]
 pub fn update_open_download(url: String) -> Result<(), String> {
     if !UpdatePolicy::is_allowed_download(&url) {
         return Err("download URL is not on the AtlasSuite allow-list".to_string());

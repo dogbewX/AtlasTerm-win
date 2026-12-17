@@ -1,5 +1,7 @@
 //! Shell UI helpers: open an `https://` URL in the default browser, open a folder in Explorer,
-//! and pick a folder with the common `IFileOpenDialog`. Non-Windows builds get stubs.
+//! pick a folder with the common `IFileOpenDialog`, and small main-window helpers (title,
+//! taskbar flash, foreground check, close request, client-to-screen). Non-Windows builds get
+//! stubs.
 
 use std::path::{Path, PathBuf};
 
@@ -154,6 +156,99 @@ mod imp {
         _start: Option<PathBuf>,
     ) -> Result<Option<PathBuf>, String> {
         Err("the folder picker is only available on Windows".to_string())
+    }
+}
+
+/// Sets a top-level window's title (`SetWindowTextW`). Safe from any thread.
+pub fn set_window_title(hwnd: isize, title: &str) {
+    win::set_window_title(hwnd, title);
+}
+
+/// Flashes the taskbar button until the window comes to the foreground (`FlashWindowEx`).
+pub fn flash_window(hwnd: isize) {
+    win::flash_window(hwnd);
+}
+
+/// True when `hwnd` is the foreground window, visible and not minimized.
+pub fn window_is_active(hwnd: isize) -> bool {
+    win::window_is_active(hwnd)
+}
+
+/// Posts `WM_CLOSE` to `hwnd` (runs the window's close policy on its own thread).
+pub fn post_close(hwnd: isize) {
+    win::post_close(hwnd);
+}
+
+/// Converts a client point in physical pixels to screen coordinates.
+pub fn client_to_screen(hwnd: isize, x: i32, y: i32) -> (i32, i32) {
+    win::client_to_screen(hwnd, x, y)
+}
+
+#[cfg(windows)]
+mod win {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FlashWindowEx, GetForegroundWindow, IsIconic, IsWindowVisible, PostMessageW,
+        SetWindowTextW, FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY, WM_CLOSE,
+    };
+
+    fn hwnd(h: isize) -> HWND {
+        HWND(h as *mut _)
+    }
+
+    pub(super) fn set_window_title(h: isize, title: &str) {
+        unsafe {
+            let _ = SetWindowTextW(hwnd(h), &HSTRING::from(title));
+        }
+    }
+
+    pub(super) fn flash_window(h: isize) {
+        let info = FLASHWINFO {
+            cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+            hwnd: hwnd(h),
+            dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+            uCount: 0,
+            dwTimeout: 0,
+        };
+        unsafe {
+            let _ = FlashWindowEx(&info);
+        }
+    }
+
+    pub(super) fn window_is_active(h: isize) -> bool {
+        let w = hwnd(h);
+        unsafe {
+            GetForegroundWindow() == w && IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool()
+        }
+    }
+
+    pub(super) fn post_close(h: isize) {
+        unsafe {
+            let _ = PostMessageW(hwnd(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    pub(super) fn client_to_screen(h: isize, x: i32, y: i32) -> (i32, i32) {
+        let mut pt = POINT { x, y };
+        unsafe {
+            let _ = ClientToScreen(hwnd(h), &mut pt);
+        }
+        (pt.x, pt.y)
+    }
+}
+
+#[cfg(not(windows))]
+mod win {
+    pub(super) fn set_window_title(_h: isize, _title: &str) {}
+    pub(super) fn flash_window(_h: isize) {}
+    pub(super) fn window_is_active(_h: isize) -> bool {
+        false
+    }
+    pub(super) fn post_close(_h: isize) {}
+    pub(super) fn client_to_screen(_h: isize, x: i32, y: i32) -> (i32, i32) {
+        (x, y)
     }
 }
 

@@ -1,4 +1,4 @@
-//! Agent hook integrations and `atlas` PATH install: Tauri commands and the startup refresh.
+//! Agent hook integrations and `atlas` PATH install: shell actions and the startup refresh.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -42,17 +42,13 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,
 {
-    tauri::async_runtime::spawn_blocking(work)
+    tokio::task::spawn_blocking(work)
         .await
         .map_err(|e| e.to_string())?
 }
-
-#[tauri::command]
 pub async fn integrations_status() -> Result<Vec<IntegrationStatus>, String> {
     blocking(|| Ok(installer(&path_installer()).status())).await
 }
-
-#[tauri::command]
 pub async fn integrations_pending_offer() -> Result<Vec<IntegrationStatus>, String> {
     blocking(|| {
         let statuses = installer(&path_installer()).status();
@@ -96,8 +92,6 @@ pub fn install_kinds(
         })
         .collect()
 }
-
-#[tauri::command]
 pub async fn integrations_install(
     kinds: Vec<String>,
 ) -> Result<Vec<IntegrationActionResult>, String> {
@@ -108,8 +102,6 @@ pub async fn integrations_install(
     })
     .await
 }
-
-#[tauri::command]
 pub async fn integrations_uninstall(
     kind: String,
     restore_backup: bool,
@@ -131,13 +123,9 @@ pub async fn integrations_uninstall(
     })
     .await
 }
-
-#[tauri::command]
 pub async fn atlas_path_status() -> Result<AtlasPathStatus, String> {
     blocking(|| Ok(path_installer().status())).await
 }
-
-#[tauri::command]
 pub async fn atlas_path_install() -> Result<AtlasPathStatus, String> {
     blocking(|| {
         let path = path_installer();
@@ -146,8 +134,6 @@ pub async fn atlas_path_install() -> Result<AtlasPathStatus, String> {
     })
     .await
 }
-
-#[tauri::command]
 pub async fn integrations_mark_offered(kinds: Vec<String>) -> Result<(), String> {
     blocking(move || {
         mark_offered(&LocalFileSystem, &config_path(), &kinds).map_err(|e| e.to_string())

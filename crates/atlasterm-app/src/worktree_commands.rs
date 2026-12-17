@@ -1,33 +1,27 @@
-//! Tauri commands for managed git worktrees. All logic lives in [`WorktreeService`]; git runs
-//! on a blocking worker thread so the UI thread never waits on `git.exe`.
+//! Managed git worktree actions for the native shell. All logic lives in [`WorktreeService`].
+//! These calls run `git.exe` synchronously, so the shell invokes them from a worker thread and
+//! the UI thread never waits on git.
 
 use std::sync::Arc;
 
 use atlasterm_core::git::GitStatus;
-use tauri::{AppHandle, Emitter, State};
 
-use crate::registry_commands::ResumePaneCommandEvent;
-use crate::session_manager::{SessionManager, SessionStatePayload};
+use crate::api_host::UiEventSink;
+use crate::session_manager::SessionManager;
 use crate::worktree_service::{
     worktree_error_string, BootstrapPreview, CreateWorktreeRequest, CreateWorktreeResponse,
     OpenWorktreeResponse, RemoveWorktreeResponse, WorktreeListEntry, WorktreeService,
 };
 use crate::AppState;
 
-/// Builds the production service: auto-commands go out as `"resume-pane-command"` and removed
+/// Builds the production service: auto-commands go out as resume-pane commands and removed
 /// panes are closed through the shared pane bookkeeping.
-pub(crate) fn app_worktree_service(state: &AppState, app: AppHandle) -> WorktreeService {
+pub(crate) fn app_worktree_service(state: &AppState, ui: Arc<dyn UiEventSink>) -> WorktreeService {
     let panes = Arc::clone(&state.panes);
     let monitor = Arc::clone(&state.monitor);
     let input_buffers = Arc::clone(&state.input_buffers);
     WorktreeService::windows(Arc::new(move |pane_id: &str, command: &str| {
-        let _ = app.emit(
-            "resume-pane-command",
-            ResumePaneCommandEvent {
-                pane_id: pane_id.to_string(),
-                command: command.to_string(),
-            },
-        );
+        ui.emit_resume_pane_command(pane_id, command);
     }))
     .with_pane_closer(Arc::new(move |ids: &[String]| {
         crate::close_removed_pane_ids(&panes, &monitor, &input_buffers, ids);
@@ -35,104 +29,65 @@ pub(crate) fn app_worktree_service(state: &AppState, app: AppHandle) -> Worktree
     .with_manifests(state.monitor.bundled_manifests())
 }
 
-async fn run_blocking<T, F>(f: F) -> Result<T, String>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, String> + Send + 'static,
-{
-    tauri::async_runtime::spawn_blocking(f)
-        .await
-        .map_err(|e| format!("conflict: worktree task failed: {e}"))?
-}
-
-fn emit_session(app: &AppHandle, payload: &SessionStatePayload) {
-    let _ = app.emit("session-updated", payload.clone());
-}
-
-#[tauri::command]
-pub async fn worktree_status(
-    app: AppHandle,
-    state: State<'_, AppState>,
+pub fn worktree_status(
+    ui: Arc<dyn UiEventSink>,
+    state: &AppState,
     path: String,
 ) -> Result<Option<GitStatus>, String> {
-    let service = app_worktree_service(&state, app);
-    run_blocking(move || Ok(service.status(&path))).await
+    Ok(app_worktree_service(state, ui).status(&path))
 }
 
-#[tauri::command]
-pub async fn worktree_list(
-    app: AppHandle,
-    state: State<'_, AppState>,
+pub fn worktree_list(
+    ui: Arc<dyn UiEventSink>,
+    state: &AppState,
     repo: String,
 ) -> Result<Vec<WorktreeListEntry>, String> {
-    let service = app_worktree_service(&state, app);
     let sessions: Arc<SessionManager> = Arc::clone(&state.sessions);
-    run_blocking(move || {
-        service
-            .list(&sessions, &repo)
-            .map_err(|e| worktree_error_string(&e))
-    })
-    .await
+    app_worktree_service(state, ui)
+        .list(&sessions, &repo)
+        .map_err(|e| worktree_error_string(&e))
 }
 
-#[tauri::command]
-pub async fn worktree_bootstrap_preview(
-    app: AppHandle,
-    state: State<'_, AppState>,
+pub fn worktree_bootstrap_preview(
+    ui: Arc<dyn UiEventSink>,
+    state: &AppState,
     repo: String,
     branch: String,
     location: Option<String>,
 ) -> Result<BootstrapPreview, String> {
-    let service = app_worktree_service(&state, app);
-    run_blocking(move || {
-        service
-            .bootstrap_preview(&repo, &branch, location.as_deref())
-            .map_err(|e| worktree_error_string(&e))
-    })
-    .await
+    app_worktree_service(state, ui)
+        .bootstrap_preview(&repo, &branch, location.as_deref())
+        .map_err(|e| worktree_error_string(&e))
 }
 
-#[tauri::command]
-pub async fn worktree_create(
-    app: AppHandle,
-    state: State<'_, AppState>,
+pub fn worktree_create(
+    ui: Arc<dyn UiEventSink>,
+    state: &AppState,
     request: CreateWorktreeRequest,
 ) -> Result<CreateWorktreeResponse, String> {
-    let service = app_worktree_service(&state, app.clone());
-    let sessions = Arc::clone(&state.sessions);
-    let response = run_blocking(move || {
-        service
-            .create(&sessions, request)
-            .map_err(|e| worktree_error_string(&e))
-    })
-    .await?;
-    emit_session(&app, &response.payload);
+    let response = app_worktree_service(state, Arc::clone(&ui))
+        .create(&state.sessions, request)
+        .map_err(|e| worktree_error_string(&e))?;
+    ui.emit_session_updated(&response.payload);
     Ok(response)
 }
 
-#[tauri::command]
-pub async fn worktree_open(
-    app: AppHandle,
-    state: State<'_, AppState>,
+pub fn worktree_open(
+    ui: Arc<dyn UiEventSink>,
+    state: &AppState,
     path: String,
     label: Option<String>,
 ) -> Result<OpenWorktreeResponse, String> {
-    let service = app_worktree_service(&state, app.clone());
-    let sessions = Arc::clone(&state.sessions);
-    let response = run_blocking(move || {
-        service
-            .open(&sessions, &path, label.as_deref())
-            .map_err(|e| worktree_error_string(&e))
-    })
-    .await?;
-    emit_session(&app, &response.payload);
+    let response = app_worktree_service(state, Arc::clone(&ui))
+        .open(&state.sessions, &path, label.as_deref())
+        .map_err(|e| worktree_error_string(&e))?;
+    ui.emit_session_updated(&response.payload);
     Ok(response)
 }
 
-#[tauri::command]
-pub async fn worktree_remove(
-    app: AppHandle,
-    state: State<'_, AppState>,
+pub fn worktree_remove(
+    ui: Arc<dyn UiEventSink>,
+    state: &AppState,
     path: Option<String>,
     section_id: Option<String>,
     force: bool,
@@ -141,32 +96,22 @@ pub async fn worktree_remove(
         .filter(|s| !s.trim().is_empty())
         .or(path.filter(|s| !s.trim().is_empty()))
         .ok_or_else(|| "invalid_params: path or sectionId is required".to_string())?;
-    let service = app_worktree_service(&state, app.clone());
-    let sessions = Arc::clone(&state.sessions);
-    let response = run_blocking(move || {
-        service
-            .remove(&sessions, &target, force)
-            .map_err(|e| worktree_error_string(&e))
-    })
-    .await?;
-    emit_session(&app, &response.payload);
-    let _ = app.emit("registry-changed", ());
+    let response = app_worktree_service(state, Arc::clone(&ui))
+        .remove(&state.sessions, &target, force)
+        .map_err(|e| worktree_error_string(&e))?;
+    ui.emit_session_updated(&response.payload);
+    ui.emit_registry_changed();
     Ok(response)
 }
 
-#[tauri::command]
-pub async fn worktree_reveal(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    path: String,
-) -> Result<(), String> {
-    let service = app_worktree_service(&state, app);
-    run_blocking(move || service.reveal(&path).map_err(|e| worktree_error_string(&e))).await
+pub fn worktree_reveal(ui: Arc<dyn UiEventSink>, state: &AppState, path: String) -> Result<(), String> {
+    app_worktree_service(state, ui)
+        .reveal(&path)
+        .map_err(|e| worktree_error_string(&e))
 }
 
 /// Types the section's recorded `setup` command (plus Enter) into its focused pane.
-#[tauri::command]
-pub fn worktree_rerun_setup(state: State<'_, AppState>, section_id: String) -> Result<(), String> {
+pub fn worktree_rerun_setup(state: &AppState, section_id: String) -> Result<(), String> {
     let session = state.sessions.snapshot().session;
     let section = session
         .workspaces

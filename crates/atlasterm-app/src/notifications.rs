@@ -2,8 +2,9 @@
 //! policy-driven notifications to in-app toasts, Windows toasts and audio cues, and a 250 ms loop
 //! that diffs the session snapshot, then refreshes the tray menu/tooltip and the window title.
 //!
-//! All decisions live in `atlasterm_core::notify`; this module only wires them to Tauri and
-//! `atlasterm-win` through the injectable [`NotificationSinks`].
+//! All decisions live in `atlasterm_core::notify`; this module only wires them to the native
+//! shell (through [`ShellBinding`]'s `UiEventSink`) and `atlasterm-win` through the injectable
+//! [`NotificationSinks`].
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -19,15 +20,40 @@ use atlasterm_core::notify::{
 use atlasterm_core::session::Session;
 use atlasterm_win::toast::ToastSender;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, UserAttentionType};
 
+use crate::api_host::{emit_json, UiEventSink};
 use crate::session_manager::SessionManager;
-use crate::tray::show_main_window;
+
+/// What the production service needs from the running shell: the main window, the UI event
+/// sink (which wakes the window) and the live session.
+#[derive(Clone)]
+pub struct ShellBinding {
+    pub hwnd: isize,
+    pub ui: Arc<dyn UiEventSink>,
+    pub sessions: Arc<SessionManager>,
+}
+
+impl ShellBinding {
+    /// Native equivalent of a taskbar `request_user_attention`: flash the taskbar button.
+    fn request_user_attention(&self) {
+        atlasterm_win::shell_ui::flash_window(self.hwnd);
+    }
+
+    /// Rust owns the main window title.
+    fn set_title(&self, title: &str) {
+        atlasterm_win::shell_ui::set_window_title(self.hwnd, title);
+    }
+
+    /// The tray icon lives on the UI thread; send it the new tooltip.
+    fn set_tooltip(&self, tooltip: &str) {
+        emit_json(self.ui.as_ref(), "tray-tooltip", tooltip);
+    }
+}
 
 /// Polling cadence of the notification loop.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Payload of the `"notification-toast"` Tauri event.
+/// Payload of the `"notification-toast"` UI event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToastPayload {
@@ -72,7 +98,7 @@ pub struct NotificationService {
     policy: Mutex<NotificationPolicy>,
     applied: Mutex<Option<AppliedShell>>,
     stopped: AtomicBool,
-    app_cell: Arc<OnceLock<AppHandle>>,
+    app_cell: Arc<OnceLock<ShellBinding>>,
 }
 
 impl NotificationService {
@@ -96,7 +122,7 @@ impl NotificationService {
         prefs: PrefsProvider,
         window_active: WindowActiveProvider,
         env_disable_sound: Option<String>,
-        app_cell: Arc<OnceLock<AppHandle>>,
+        app_cell: Arc<OnceLock<ShellBinding>>,
     ) -> Self {
         Self {
             sinks,
@@ -110,18 +136,18 @@ impl NotificationService {
         }
     }
 
-    /// Production service: Tauri/WinRT sinks, live prefs from `config`, and the main window's
-    /// focus state. The `AppHandle` is bound by [`NotificationService::start`].
+    /// Production service: native/WinRT sinks, live prefs from `config`, and the main window's
+    /// focus state. The [`ShellBinding`] is bound by [`NotificationService::start`].
     pub fn for_app(config: Arc<ConfigStore>) -> Self {
-        let cell: Arc<OnceLock<AppHandle>> = Arc::new(OnceLock::new());
-        let sinks = Arc::new(TauriSinks {
+        let cell: Arc<OnceLock<ShellBinding>> = Arc::new(OnceLock::new());
+        let sinks = Arc::new(NativeSinks {
             app: Arc::clone(&cell),
             toasts: OnceLock::new(),
         });
         let prefs: PrefsProvider = Arc::new(move || NotificationPrefs::from(&config.load()));
         let active_cell = Arc::clone(&cell);
         let window_active: WindowActiveProvider =
-            Arc::new(move || active_cell.get().is_some_and(main_window_active));
+            Arc::new(move || active_cell.get().is_some_and(|b| main_window_active(b.hwnd)));
         Self::with_app_cell(
             sinks,
             prefs,
@@ -245,43 +271,41 @@ impl NotificationService {
         needs_attention
     }
 
-    /// Starts the 250 ms loop. Binds `app_handle` for the production sinks.
-    pub fn start(self: &Arc<Self>, app_handle: AppHandle) {
-        let _ = self.app_cell.set(app_handle.clone());
+    /// Starts the 250 ms loop on its own thread. Binds `shell` for the production sinks.
+    pub fn start(self: &Arc<Self>, shell: ShellBinding) {
+        let _ = self.app_cell.set(shell.clone());
         let service = Arc::clone(self);
-        tauri::async_runtime::spawn(async move {
-            let mut interval = tokio::time::interval(POLL_INTERVAL);
-            while !service.stopped.load(Ordering::SeqCst) {
-                interval.tick().await;
-                if service.stopped.load(Ordering::SeqCst) {
-                    break;
+        let spawned = std::thread::Builder::new()
+            .name("notifications".into())
+            .spawn(move || {
+                while !service.stopped.load(Ordering::SeqCst) {
+                    std::thread::sleep(POLL_INTERVAL);
+                    if service.stopped.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    service.tick(&shell);
                 }
-                let svc = Arc::clone(&service);
-                let app = app_handle.clone();
-                let _ = tokio::task::spawn_blocking(move || svc.tick(&app)).await;
-            }
-        });
+            });
+        if let Err(err) = spawned {
+            tracing::warn!(error = %err, "could not start notification loop");
+        }
     }
 
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
     }
 
-    fn tick(&self, app: &AppHandle) {
-        let Some(state) = app.try_state::<crate::AppState>() else {
-            return;
-        };
-        let session = state.sessions.snapshot().session;
+    fn tick(&self, shell: &ShellBinding) {
+        let session = shell.sessions.snapshot().session;
         if self.observe(&session, now_ms()) {
-            if let Some(main) = app.get_webview_window("main") {
-                let _ = main.request_user_attention(Some(UserAttentionType::Informational));
-            }
+            shell.request_user_attention();
         }
-        self.refresh_shell(app, &session);
+        self.refresh_shell(shell, &session);
     }
 
-    /// Applies the tray menu, tooltip and window title when their model changed.
-    fn refresh_shell(&self, app: &AppHandle, session: &Session) {
+    /// Applies the tray tooltip and window title when their model changed. The tray menu is
+    /// rebuilt from the live session on every right-click, so only its model is tracked here.
+    fn refresh_shell(&self, shell: &ShellBinding, session: &Session) {
         let summary = summarize(session);
         let next = AppliedShell {
             menu: build_tray_menu(session),
@@ -290,23 +314,14 @@ impl NotificationService {
         };
         let mut applied = self.applied.lock().unwrap_or_else(|e| e.into_inner());
         let prev = applied.as_ref();
-        if let Some(tray) = app.tray_by_id(crate::tray::TRAY_ID) {
-            if prev.map(|p| &p.menu) != Some(&next.menu) {
-                match crate::tray::build_menu(app, &next.menu) {
-                    Ok(menu) => {
-                        let _ = tray.set_menu(Some(menu));
-                    }
-                    Err(err) => tracing::warn!(error = %err, "failed to build tray menu"),
-                }
-            }
-            if prev.map(|p| &p.tooltip) != Some(&next.tooltip) {
-                let _ = tray.set_tooltip(Some(&next.tooltip));
-            }
+        if prev.map(|p| &p.tooltip) != Some(&next.tooltip) {
+            shell.set_tooltip(&next.tooltip);
         }
         if prev.map(|p| &p.title) != Some(&next.title) {
-            if let Some(main) = app.get_webview_window("main") {
-                let _ = main.set_title(&next.title);
-            }
+            shell.set_title(&next.title);
+        }
+        if prev.map(|p| &p.menu) != Some(&next.menu) {
+            shell.ui.wake();
         }
         *applied = Some(next);
     }
@@ -320,22 +335,18 @@ fn now_ms() -> u64 {
 }
 
 /// True when the main window is focused, visible and not minimized.
-pub fn main_window_active(app: &AppHandle) -> bool {
-    app.get_webview_window("main").is_some_and(|w| {
-        w.is_focused().unwrap_or(false)
-            && w.is_visible().unwrap_or(false)
-            && !w.is_minimized().unwrap_or(true)
-    })
+pub fn main_window_active(hwnd: isize) -> bool {
+    atlasterm_win::shell_ui::window_is_active(hwnd)
 }
 
 /// Shows the main window, focuses `pane_id` (selecting its tab and section) and emits
 /// `"session-updated"`. Shared by toast activation, in-tray agent rows and the toast click.
-pub fn focus_pane_from_shell(app: &AppHandle, pane_id: &str) {
-    show_main_window(app);
-    if let Some(state) = app.try_state::<crate::AppState>() {
-        let payload = focus_pane(&state.sessions, pane_id);
-        let _ = app.emit("session-updated", payload);
-    }
+pub fn focus_pane_from_shell(shell: &ShellBinding, pane_id: &str) {
+    let payload = focus_pane(&shell.sessions, pane_id);
+    shell.ui.emit_session_updated(&payload);
+    shell
+        .ui
+        .emit_event("focus-main-window", serde_json::Value::Null);
 }
 
 fn focus_pane(
@@ -348,35 +359,37 @@ fn focus_pane(
     })
 }
 
-/// Production sinks over a lazily bound `AppHandle` and a lazily created `ToastSender`.
-struct TauriSinks {
-    app: Arc<OnceLock<AppHandle>>,
+/// Production sinks over a lazily bound [`ShellBinding`] and a lazily created `ToastSender`.
+struct NativeSinks {
+    app: Arc<OnceLock<ShellBinding>>,
     toasts: OnceLock<ToastSender>,
 }
 
-impl NotificationSinks for TauriSinks {
+impl NotificationSinks for NativeSinks {
     fn emit_toast(&self, payload: ToastPayload) {
-        if let Some(app) = self.app.get() {
-            let _ = app.emit("notification-toast", payload);
+        if let Some(shell) = self.app.get() {
+            emit_json(shell.ui.as_ref(), "notification-toast", &payload);
         }
     }
 
     fn show_system(&self, title: &str, body: Option<&str>, pane_id: Option<&str>) -> bool {
-        let Some(app) = self.app.get() else {
+        let Some(shell) = self.app.get() else {
             return false;
         };
         let sender = self
             .toasts
-            .get_or_init(|| ToastSender::new(&app.config().identifier));
+            .get_or_init(|| ToastSender::new(crate::APP_USER_MODEL_ID));
         let xml = toast_xml(title, body, pane_id.unwrap_or(""));
-        let handle = app.clone();
+        let handle = shell.clone();
         let pane = pane_id.map(str::to_string);
         sender
             .show(
                 xml,
                 Box::new(move || match pane.as_deref() {
                     Some(id) => focus_pane_from_shell(&handle, id),
-                    None => show_main_window(&handle),
+                    None => handle
+                        .ui
+                        .emit_event("focus-main-window", serde_json::Value::Null),
                 }),
             )
             .is_ok()
@@ -387,8 +400,8 @@ impl NotificationSinks for TauriSinks {
     }
 
     fn request_attention(&self) {
-        if let Some(main) = self.app.get().and_then(|a| a.get_webview_window("main")) {
-            let _ = main.request_user_attention(Some(UserAttentionType::Informational));
+        if let Some(shell) = self.app.get() {
+            shell.request_user_attention();
         }
     }
 }

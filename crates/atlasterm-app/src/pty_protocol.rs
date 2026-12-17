@@ -1,4 +1,4 @@
-//! Binary PTY channel framing and per-pane credit/ACK backpressure.
+//! In-process PTY output events and per-pane credit/ACK backpressure.
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -6,51 +6,24 @@ use tokio::sync::Notify;
 
 /// Maximum unacknowledged PTY bytes allowed in flight per pane (512 KB).
 pub const MAX_IN_FLIGHT_BYTES: usize = 512 * 1024;
-/// Maximum payload size for a single batched PTY output frame (32 KB).
+/// Maximum size of a single batched PTY output event (32 KB).
 pub const BATCH_MAX_BYTES: usize = 32 * 1024;
 /// Coalescing window before flushing a partial PTY output batch (~4-8 ms).
 pub const BATCH_FLUSH_INTERVAL: Duration = Duration::from_millis(6);
 /// Debounce interval for `ResizePseudoConsole` calls to avoid ConPTY redraw flicker.
 pub const RESIZE_DEBOUNCE_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Binary frame tag: `[0x01, seq_be_4bytes, ...raw_pty_bytes]`.
-pub const FRAME_OUTPUT: u8 = 0x01;
-/// Binary frame tag: `[0x02, exit_code_i32_be_4bytes]`.
-pub const FRAME_EXITED: u8 = 0x02;
-/// Binary frame tag: `[0x03, ...utf8_error_message]`.
-pub const FRAME_ERROR: u8 = 0x03;
-/// Binary frame tag: `[0x04, ...utf8_title]`.
-pub const FRAME_TITLE: u8 = 0x04;
-
-pub fn encode_output(seq: u32, payload: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(5 + payload.len());
-    frame.push(FRAME_OUTPUT);
-    frame.extend_from_slice(&seq.to_be_bytes());
-    frame.extend_from_slice(payload);
-    frame
-}
-
-pub fn encode_exited(exit_code: i32) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(5);
-    frame.push(FRAME_EXITED);
-    frame.extend_from_slice(&exit_code.to_be_bytes());
-    frame
-}
-
-pub fn encode_error(message: &str) -> Vec<u8> {
-    let bytes = message.as_bytes();
-    let mut frame = Vec::with_capacity(1 + bytes.len());
-    frame.push(FRAME_ERROR);
-    frame.extend_from_slice(bytes);
-    frame
-}
-
-pub fn encode_title(title: &str) -> Vec<u8> {
-    let bytes = title.as_bytes();
-    let mut frame = Vec::with_capacity(1 + bytes.len());
-    frame.push(FRAME_TITLE);
-    frame.extend_from_slice(bytes);
-    frame
+/// What a pane's output pipeline reports to the native shell. The shell never receives the
+/// raw bytes: it reads `PaneHost::surface_snapshot` in-process and acknowledges `bytes` once the
+/// batch has been rendered (credit/ACK backpressure).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneEvent {
+    /// A batch of `bytes` raw PTY bytes reached the VT shadow (sequence number `seq`).
+    Output { seq: u32, bytes: usize },
+    /// The OSC window title changed.
+    Title(String),
+    /// The shell process exited with `code`.
+    Exited(i32),
 }
 
 #[derive(Debug)]
@@ -97,7 +70,7 @@ impl InFlightCredit {
         }
     }
 
-    /// Releases `bytes` acknowledged by the frontend renderer and wakes waiters.
+    /// Releases `bytes` acknowledged by the shell renderer and wakes waiters.
     pub fn ack(&self, bytes: usize) -> usize {
         let remaining = {
             let mut guard = self.state.lock().expect("credit mutex poisoned");
@@ -128,29 +101,6 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use tokio::time::timeout;
-
-    #[test]
-    fn binary_frames_encode_expected_headers() {
-        let out = encode_output(42, b"hello");
-        assert_eq!(out[0], FRAME_OUTPUT);
-        assert_eq!(u32::from_be_bytes([out[1], out[2], out[3], out[4]]), 42);
-        assert_eq!(&out[5..], b"hello");
-
-        let exited = encode_exited(-1);
-        assert_eq!(exited[0], FRAME_EXITED);
-        assert_eq!(
-            i32::from_be_bytes([exited[1], exited[2], exited[3], exited[4]]),
-            -1
-        );
-
-        let err = encode_error("boom");
-        assert_eq!(err[0], FRAME_ERROR);
-        assert_eq!(&err[1..], b"boom");
-
-        let title = encode_title("PowerShell");
-        assert_eq!(title[0], FRAME_TITLE);
-        assert_eq!(&title[1..], b"PowerShell");
-    }
 
     #[tokio::test]
     async fn in_flight_credit_blocks_at_cap_and_resumes_on_ack() {
