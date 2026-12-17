@@ -8,7 +8,9 @@
 //!   coalesces bursts into at most one pending `WM_ATLAS_WAKE`.
 //! * Window events are surfaced to a [`WindowHandler`] supplied by the host.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once, OnceLock};
 
@@ -79,12 +81,15 @@ impl WakeFlag {
 pub struct WindowWaker {
     hwnd: isize,
     pending: Arc<WakeFlag>,
+    /// Cleared in `WM_NCDESTROY` so a waker that outlives its window never posts to a
+    /// recycled `HWND` value.
+    alive: Arc<AtomicBool>,
 }
 
 impl WindowWaker {
     /// Posts `WM_ATLAS_WAKE` unless one is already pending. Returns whether it posted.
     pub fn wake(&self) -> bool {
-        if !self.pending.try_arm() {
+        if !self.alive.load(Ordering::Acquire) || !self.pending.try_arm() {
             return false;
         }
         let posted = unsafe {
@@ -302,33 +307,50 @@ fn apply_titlebar(hwnd: HWND, dark: bool) {
     }
 }
 
+/// Plain per-window bookkeeping. Borrowed only briefly, never across a Win32 call that can
+/// re-enter `wnd_proc` or across a handler callback.
 struct WindowState {
-    handler: Box<dyn WindowHandler>,
-    painter: Option<D2DPainter>,
     config: WindowConfig,
     dpi: u32,
-    pending: Arc<WakeFlag>,
     tracking_leave: bool,
     buttons_down: u32,
     high_surrogate: Option<u16>,
     dark: bool,
 }
 
-impl WindowState {
-    fn scale(&self) -> f32 {
-        self.dpi as f32 / 96.0
+/// Shared window data. `GWLP_USERDATA` owns one strong `Rc` (released in `WM_NCDESTROY`);
+/// every `wnd_proc` invocation holds its own clone, so a nested `WM_NCDESTROY` (e.g. from
+/// `DestroyWindow` inside `WM_CLOSE`) can never free data an outer frame still uses. Each
+/// part sits in its own `RefCell` and is borrowed with `try_borrow*` so re-entrant
+/// messages are dropped or default-handled instead of aliasing a live `&mut`.
+struct WindowShared {
+    handler: RefCell<Box<dyn WindowHandler>>,
+    painter: RefCell<Option<D2DPainter>>,
+    state: RefCell<WindowState>,
+    pending: Arc<WakeFlag>,
+    alive: Arc<AtomicBool>,
+}
+
+impl WindowShared {
+    /// Runs `f` on the bookkeeping state unless it is already borrowed (re-entrancy).
+    fn with_state<R>(&self, f: impl FnOnce(&mut WindowState) -> R) -> Option<R> {
+        self.state.try_borrow_mut().ok().map(|mut s| f(&mut s))
+    }
+
+    fn dpi(&self) -> u32 {
+        self.state.try_borrow().map(|s| s.dpi).unwrap_or(96)
     }
 
     fn to_dips(&self, x: i32, y: i32) -> Point {
-        let s = self.scale();
-        Point::new(x as f32 / s, y as f32 / s)
+        let scale = self.dpi() as f32 / 96.0;
+        Point::new(x as f32 / scale, y as f32 / scale)
     }
 }
 
 /// A native top-level window that paints with Direct2D.
 pub struct D2DWindow {
     hwnd: HWND,
-    pending: Arc<WakeFlag>,
+    shared: Rc<WindowShared>,
 }
 
 impl D2DWindow {
@@ -336,22 +358,27 @@ impl D2DWindow {
     pub fn create(config: WindowConfig, handler: Box<dyn WindowHandler>) -> Result<Self> {
         enable_per_monitor_dpi_awareness();
         let class = register_class()?;
-        let pending = Arc::new(WakeFlag::new());
         let title = HSTRING::from(config.title.as_str());
         let accept_files = config.accept_files;
         let (width, height) = (config.width, config.height);
-        let state = Box::new(WindowState {
-            handler,
-            painter: None,
-            dark: false,
-            config,
-            dpi: 96,
-            pending: pending.clone(),
-            tracking_leave: false,
-            buttons_down: 0,
-            high_surrogate: None,
+        let font_size = config.terminal_font_size;
+        let theme = config.theme;
+        let shared = Rc::new(WindowShared {
+            handler: RefCell::new(handler),
+            painter: RefCell::new(None),
+            state: RefCell::new(WindowState {
+                config,
+                dpi: 96,
+                tracking_leave: false,
+                buttons_down: 0,
+                high_surrogate: None,
+                dark: false,
+            }),
+            pending: Arc::new(WakeFlag::new()),
+            alive: Arc::new(AtomicBool::new(true)),
         });
-        let state_ptr = Box::into_raw(state);
+        // Strong reference handed to GWLP_USERDATA in WM_NCCREATE.
+        let raw = Rc::into_raw(shared.clone());
         let hwnd = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
@@ -365,22 +392,27 @@ impl D2DWindow {
                 None,
                 None,
                 GetModuleHandleW(None)?,
-                Some(state_ptr as *const _),
+                Some(raw as *const _),
             )
         };
         let hwnd = match hwnd {
             Ok(hwnd) => hwnd,
             Err(e) => {
-                // WM_NCCREATE never stored the pointer; reclaim it.
-                drop(unsafe { Box::from_raw(state_ptr) });
+                // If WM_NCCREATE stored the pointer, WM_NCDESTROY already released it;
+                // otherwise reclaim it here.
+                if shared.alive.load(Ordering::Acquire) {
+                    drop(unsafe { Rc::from_raw(raw) });
+                }
+                shared.alive.store(false, Ordering::Release);
                 return Err(e).context("CreateWindowExW");
             }
         };
+        let window = Self { hwnd, shared };
         unsafe {
             let dpi = GetDpiForWindow(hwnd).max(96);
-            let state = &mut *state_ptr;
-            state.dpi = dpi;
+            window.shared.with_state(|s| s.dpi = dpi);
             let scale = dpi as f32 / 96.0;
+            // May re-enter wnd_proc (WM_SIZE etc.); no borrows are held here.
             let _ = SetWindowPos(
                 hwnd,
                 None,
@@ -390,54 +422,72 @@ impl D2DWindow {
                 (height * scale) as i32,
                 SWP_NOZORDER | SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE,
             );
-            state.painter = Some(D2DPainter::new(
-                hwnd,
-                dpi as f32,
-                state.config.terminal_font_size,
-            )?);
-            state.dark = effective_dark(state.config.theme, system_prefers_dark());
-            apply_titlebar(hwnd, state.dark);
+            let painter = match D2DPainter::new(hwnd, dpi as f32, font_size) {
+                Ok(painter) => painter,
+                Err(e) => {
+                    // Don't leak the HWND (and its GWLP_USERDATA reference) on failure.
+                    window.destroy();
+                    return Err(e);
+                }
+            };
+            *window.shared.painter.borrow_mut() = Some(painter);
+            let dark = effective_dark(theme, system_prefers_dark());
+            window.shared.with_state(|s| s.dark = dark);
+            apply_titlebar(hwnd, dark);
             if accept_files {
                 DragAcceptFiles(hwnd, true);
             }
         }
-        Ok(Self { hwnd, pending })
+        Ok(window)
     }
 
     pub fn hwnd(&self) -> isize {
         self.hwnd.0 as isize
     }
 
+    fn is_alive(&self) -> bool {
+        self.shared.alive.load(Ordering::Acquire)
+    }
+
     pub fn show(&self) {
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
+        if self.is_alive() {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+            }
         }
     }
 
     pub fn waker(&self) -> WindowWaker {
         WindowWaker {
             hwnd: self.hwnd.0 as isize,
-            pending: self.pending.clone(),
+            pending: self.shared.pending.clone(),
+            alive: self.shared.alive.clone(),
         }
     }
 
     pub fn invalidate(&self) {
-        unsafe {
-            let _ = InvalidateRect(self.hwnd, None, BOOL(0));
+        if self.is_alive() {
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, None, BOOL(0));
+            }
         }
     }
 
     /// Overrides the titlebar theme (e.g. when the user picks Atlas Light).
     pub fn set_titlebar_theme(&self, theme: TitlebarTheme) {
-        if let Some(state) = unsafe { state_mut(self.hwnd) } {
-            state.config.theme = theme;
-            refresh_theme(self.hwnd, state);
+        if !self.is_alive() {
+            return;
+        }
+        if self.shared.with_state(|s| s.config.theme = theme).is_some() {
+            refresh_theme(self.hwnd, &self.shared);
         }
     }
 
     pub fn destroy(&self) {
-        unsafe {
-            let _ = DestroyWindow(self.hwnd);
+        if self.is_alive() {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
         }
     }
 }
@@ -479,9 +529,15 @@ fn register_class() -> Result<PCWSTR> {
     }
 }
 
-unsafe fn state_mut<'a>(hwnd: HWND) -> Option<&'a mut WindowState> {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
-    ptr.as_mut()
+/// Returns a new strong reference to the window's shared data, if it is still attached.
+unsafe fn shared_for(hwnd: HWND) -> Option<Rc<WindowShared>> {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowShared;
+    if ptr.is_null() {
+        return None;
+    }
+    // GWLP_USERDATA holds a strong count, so the allocation is live here.
+    Rc::increment_strong_count(ptr);
+    Some(Rc::from_raw(ptr))
 }
 
 fn modifiers() -> Modifiers {
@@ -520,40 +576,58 @@ fn button_bit(button: MouseButton) -> u32 {
     }
 }
 
-fn dispatch(hwnd: HWND, state: &mut WindowState, event: WindowEvent) {
+/// Forwards an event to the handler. Only the handler is borrowed during the callback, so
+/// a handler that triggers a nested message (e.g. destroying the window) cannot alias
+/// window state; a nested event arriving while the handler is busy is dropped.
+fn dispatch(hwnd: HWND, shared: &WindowShared, event: WindowEvent) {
     let ctx = WindowContext {
         hwnd,
-        dpi: state.dpi,
+        dpi: shared.dpi(),
     };
-    if state.handler.on_event(&ctx, event) {
+    let repaint = match shared.handler.try_borrow_mut() {
+        Ok(mut handler) => handler.on_event(&ctx, event),
+        Err(_) => false,
+    };
+    if repaint && shared.alive.load(Ordering::Acquire) {
         ctx.invalidate();
     }
 }
 
-fn refresh_theme(hwnd: HWND, state: &mut WindowState) {
-    let dark = effective_dark(state.config.theme, system_prefers_dark());
-    if dark != state.dark {
-        state.dark = dark;
+fn refresh_theme(hwnd: HWND, shared: &WindowShared) {
+    let changed = shared
+        .with_state(|s| {
+            let dark = effective_dark(s.config.theme, system_prefers_dark());
+            let changed = dark != s.dark;
+            s.dark = dark;
+            changed.then_some(dark)
+        })
+        .flatten();
+    if let Some(dark) = changed {
         apply_titlebar(hwnd, dark);
-        dispatch(hwnd, state, WindowEvent::ThemeChanged { dark });
+        dispatch(hwnd, shared, WindowEvent::ThemeChanged { dark });
     }
 }
 
-fn paint(hwnd: HWND, state: &mut WindowState) {
+fn paint(hwnd: HWND, shared: &WindowShared) {
     let mut ps = PAINTSTRUCT::default();
     unsafe { BeginPaint(hwnd, &mut ps) };
-    let clear = state.handler.clear_color();
-    if let Some(painter) = state.painter.as_mut() {
-        if painter.begin_draw(clear).is_ok() {
-            state.handler.paint(painter);
-            if let Ok(FrameResult::TargetRecreated) = painter.end_draw() {
-                unsafe {
-                    let _ = InvalidateRect(hwnd, None, BOOL(0));
-                }
+    let mut recreated = false;
+    if let (Ok(mut handler), Ok(mut painter)) = (
+        shared.handler.try_borrow_mut(),
+        shared.painter.try_borrow_mut(),
+    ) {
+        let clear = handler.clear_color();
+        if let Some(painter) = painter.as_mut() {
+            if painter.begin_draw(clear).is_ok() {
+                handler.paint(painter);
+                recreated = matches!(painter.end_draw(), Ok(FrameResult::TargetRecreated));
             }
         }
     }
     unsafe {
+        if recreated {
+            let _ = InvalidateRect(hwnd, None, BOOL(0));
+        }
         let _ = EndPaint(hwnd, &ps);
     }
 }
@@ -570,31 +644,36 @@ unsafe extern "system" fn wnd_proc(
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     if msg == WM_NCDESTROY {
-        let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut WindowState;
+        let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *const WindowShared;
         if !ptr.is_null() {
-            drop(Box::from_raw(ptr));
+            // Release the GWLP_USERDATA reference; outer wnd_proc frames keep their own.
+            let shared = Rc::from_raw(ptr);
+            shared.alive.store(false, Ordering::Release);
         }
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
-    let Some(state) = state_mut(hwnd) else {
+    let Some(shared) = shared_for(hwnd) else {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     };
+    let shared = &*shared;
 
     match msg {
         WM_PAINT => {
-            paint(hwnd, state);
+            paint(hwnd, shared);
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_SIZE => {
             let (w, h) = lparam_point(lparam);
-            if let Some(painter) = state.painter.as_mut() {
-                painter.resize(w.max(0) as u32, h.max(0) as u32);
+            if let Ok(mut painter) = shared.painter.try_borrow_mut() {
+                if let Some(painter) = painter.as_mut() {
+                    painter.resize(w.max(0) as u32, h.max(0) as u32);
+                }
             }
-            let size = state.to_dips(w, h);
+            let size = shared.to_dips(w, h);
             dispatch(
                 hwnd,
-                state,
+                shared,
                 WindowEvent::Resized {
                     width: size.x,
                     height: size.y,
@@ -605,11 +684,14 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DPICHANGED => {
             let dpi = (wparam.0 & 0xFFFF) as u32;
-            state.dpi = dpi.max(1);
-            if let Some(painter) = state.painter.as_mut() {
-                let _ = painter.set_dpi(dpi as f32);
+            shared.with_state(|s| s.dpi = dpi.max(1));
+            if let Ok(mut painter) = shared.painter.try_borrow_mut() {
+                if let Some(painter) = painter.as_mut() {
+                    let _ = painter.set_dpi(dpi as f32);
+                }
             }
-            let suggested = &*(lparam.0 as *const RECT);
+            let suggested = *(lparam.0 as *const RECT);
+            // Re-enters wnd_proc with WM_SIZE; no borrows are held.
             let _ = SetWindowPos(
                 hwnd,
                 None,
@@ -619,7 +701,7 @@ unsafe extern "system" fn wnd_proc(
                 suggested.bottom - suggested.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
-            dispatch(hwnd, state, WindowEvent::DpiChanged { dpi });
+            dispatch(hwnd, shared, WindowEvent::DpiChanged { dpi });
             let _ = InvalidateRect(hwnd, None, BOOL(0));
             LRESULT(0)
         }
@@ -627,10 +709,13 @@ unsafe extern "system" fn wnd_proc(
             if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
                 let mut pt = POINT::default();
                 if GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool() {
-                    let shape = state.handler.cursor_at(state.to_dips(pt.x, pt.y));
-                    if let Ok(cursor) = LoadCursorW(None, cursor_id(shape)) {
-                        SetCursor(cursor);
-                        return LRESULT(1);
+                    let point = shared.to_dips(pt.x, pt.y);
+                    let shape = shared.handler.try_borrow().map(|h| h.cursor_at(point));
+                    if let Ok(shape) = shape {
+                        if let Ok(cursor) = LoadCursorW(None, cursor_id(shape)) {
+                            SetCursor(cursor);
+                            return LRESULT(1);
+                        }
                     }
                 }
             }
@@ -644,15 +729,21 @@ unsafe extern "system" fn wnd_proc(
                 _ => MouseButton::Middle,
             };
             let double = matches!(msg, WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK);
-            if state.buttons_down == 0 {
+            let (x, y) = lparam_point(lparam);
+            let first = shared
+                .with_state(|s| {
+                    let first = s.buttons_down == 0;
+                    s.buttons_down |= button_bit(button);
+                    first
+                })
+                .unwrap_or(false);
+            if first {
                 SetCapture(hwnd);
             }
-            state.buttons_down |= button_bit(button);
-            let (x, y) = lparam_point(lparam);
-            let point = state.to_dips(x, y);
+            let point = shared.to_dips(x, y);
             dispatch(
                 hwnd,
-                state,
+                shared,
                 WindowEvent::MouseDown {
                     button,
                     point,
@@ -668,15 +759,21 @@ unsafe extern "system" fn wnd_proc(
                 WM_RBUTTONUP => MouseButton::Right,
                 _ => MouseButton::Middle,
             };
-            state.buttons_down &= !button_bit(button);
-            if state.buttons_down == 0 {
+            let release = shared
+                .with_state(|s| {
+                    s.buttons_down &= !button_bit(button);
+                    s.buttons_down == 0
+                })
+                .unwrap_or(false);
+            if release {
+                // Sends WM_CAPTURECHANGED synchronously; no borrows are held.
                 let _ = ReleaseCapture();
             }
             let (x, y) = lparam_point(lparam);
-            let point = state.to_dips(x, y);
+            let point = shared.to_dips(x, y);
             dispatch(
                 hwnd,
-                state,
+                shared,
                 WindowEvent::MouseUp {
                     button,
                     point,
@@ -686,20 +783,21 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            if !state.tracking_leave {
+            if shared.with_state(|s| !s.tracking_leave).unwrap_or(false) {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags: TME_LEAVE,
                     hwndTrack: hwnd,
                     dwHoverTime: 0,
                 };
-                state.tracking_leave = TrackMouseEvent(&mut tme).is_ok();
+                let tracking = TrackMouseEvent(&mut tme).is_ok();
+                shared.with_state(|s| s.tracking_leave = tracking);
             }
             let (x, y) = lparam_point(lparam);
-            let point = state.to_dips(x, y);
+            let point = shared.to_dips(x, y);
             dispatch(
                 hwnd,
-                state,
+                shared,
                 WindowEvent::MouseMove {
                     point,
                     modifiers: modifiers(),
@@ -708,8 +806,8 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            state.tracking_leave = false;
-            dispatch(hwnd, state, WindowEvent::MouseLeave);
+            shared.with_state(|s| s.tracking_leave = false);
+            dispatch(hwnd, shared, WindowEvent::MouseLeave);
             LRESULT(0)
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
@@ -717,10 +815,10 @@ unsafe extern "system" fn wnd_proc(
             let (sx, sy) = lparam_point(lparam);
             let mut pt = POINT { x: sx, y: sy };
             let _ = ScreenToClient(hwnd, &mut pt);
-            let point = state.to_dips(pt.x, pt.y);
+            let point = shared.to_dips(pt.x, pt.y);
             dispatch(
                 hwnd,
-                state,
+                shared,
                 WindowEvent::Wheel {
                     delta: f32::from(raw) / 120.0,
                     horizontal: msg == WM_MOUSEHWHEEL,
@@ -734,7 +832,7 @@ unsafe extern "system" fn wnd_proc(
             let system = msg == WM_SYSKEYDOWN;
             dispatch(
                 hwnd,
-                state,
+                shared,
                 WindowEvent::KeyDown {
                     vk: wparam.0 as u16,
                     modifiers: modifiers(),
@@ -742,32 +840,37 @@ unsafe extern "system" fn wnd_proc(
                 },
             );
             if system {
-                // Keep Alt+F4 and the system menu working.
+                // Keep Alt+F4 and the system menu working (re-enters; no borrows held).
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
             LRESULT(0)
         }
         WM_CHAR => {
             let unit = wparam.0 as u16;
-            if (0xD800..0xDC00).contains(&unit) {
-                state.high_surrogate = Some(unit);
-                return LRESULT(0);
-            }
-            let units: Vec<u16> = match state.high_surrogate.take() {
-                Some(high) if (0xDC00..0xE000).contains(&unit) => vec![high, unit],
-                _ => vec![unit],
-            };
-            if let Some(Ok(ch)) = char::decode_utf16(units).next() {
-                dispatch(hwnd, state, WindowEvent::Char(ch));
+            let ch = shared
+                .with_state(|s| {
+                    if (0xD800..0xDC00).contains(&unit) {
+                        s.high_surrogate = Some(unit);
+                        return None;
+                    }
+                    let units: Vec<u16> = match s.high_surrogate.take() {
+                        Some(high) if (0xDC00..0xE000).contains(&unit) => vec![high, unit],
+                        _ => vec![unit],
+                    };
+                    char::decode_utf16(units).next().and_then(|r| r.ok())
+                })
+                .flatten();
+            if let Some(ch) = ch {
+                dispatch(hwnd, shared, WindowEvent::Char(ch));
             }
             LRESULT(0)
         }
         WM_SETFOCUS | WM_KILLFOCUS => {
-            dispatch(hwnd, state, WindowEvent::Focus(msg == WM_SETFOCUS));
+            dispatch(hwnd, shared, WindowEvent::Focus(msg == WM_SETFOCUS));
             LRESULT(0)
         }
         WM_TIMER => {
-            dispatch(hwnd, state, WindowEvent::Timer(wparam.0));
+            dispatch(hwnd, shared, WindowEvent::Timer(wparam.0));
             LRESULT(0)
         }
         WM_DROPFILES => {
@@ -781,7 +884,7 @@ unsafe extern "system" fn wnd_proc(
                 paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..written])));
             }
             DragFinish(hdrop);
-            dispatch(hwnd, state, WindowEvent::DroppedFiles(paths));
+            dispatch(hwnd, shared, WindowEvent::DroppedFiles(paths));
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
@@ -790,24 +893,36 @@ unsafe extern "system" fn wnd_proc(
                     .to_string()
                     .unwrap_or_default();
                 if name == "ImmersiveColorSet" {
-                    refresh_theme(hwnd, state);
+                    refresh_theme(hwnd, shared);
                 }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_ATLAS_WAKE => {
-            state.pending.clear();
-            dispatch(hwnd, state, WindowEvent::Wake);
+            shared.pending.clear();
+            dispatch(hwnd, shared, WindowEvent::Wake);
             LRESULT(0)
         }
         WM_CLOSE => {
-            if state.handler.can_close() {
+            let close = shared
+                .handler
+                .try_borrow_mut()
+                .map(|mut h| h.can_close())
+                .unwrap_or(false);
+            if close {
+                // Dispatches WM_DESTROY/WM_NCDESTROY synchronously; this frame's `Rc`
+                // keeps `shared` alive and no borrows are held.
                 let _ = DestroyWindow(hwnd);
             }
             LRESULT(0)
         }
         WM_DESTROY => {
-            if state.config.quit_on_destroy {
+            let quit = shared
+                .state
+                .try_borrow()
+                .map(|s| s.config.quit_on_destroy)
+                .unwrap_or(true);
+            if quit {
                 PostQuitMessage(0);
             }
             LRESULT(0)
@@ -876,6 +991,68 @@ mod tests {
     fn lparam_point_sign_extends() {
         let lp = LPARAM(((0xFFFEu32 << 16) | 0xFFFFu32) as isize);
         assert_eq!(lparam_point(lp), (-1, -2));
+    }
+
+    struct DestroyOnWake {
+        events: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl WindowHandler for DestroyOnWake {
+        fn on_event(&mut self, ctx: &WindowContext, event: WindowEvent) -> bool {
+            self.events.set(self.events.get() + 1);
+            if event == WindowEvent::Wake {
+                // Re-enters wnd_proc (WM_DESTROY / WM_NCDESTROY) while dispatching.
+                unsafe {
+                    let _ = DestroyWindow(HWND(ctx.hwnd() as *mut _));
+                }
+            }
+            true
+        }
+
+        fn paint(&mut self, _painter: &mut D2DPainter) {}
+    }
+
+    fn hidden_window(events: &std::rc::Rc<std::cell::Cell<usize>>) -> D2DWindow {
+        let config = WindowConfig {
+            quit_on_destroy: false,
+            ..WindowConfig::default()
+        };
+        let handler = Box::new(DestroyOnWake {
+            events: events.clone(),
+        });
+        D2DWindow::create(config, handler).expect("create hidden window")
+    }
+
+    #[test]
+    fn close_destroys_window_reentrantly_without_freeing_live_state() {
+        use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SendMessageW};
+        let events = std::rc::Rc::new(std::cell::Cell::new(0));
+        let window = hidden_window(&events);
+        let hwnd = HWND(window.hwnd() as *mut _);
+        let waker = window.waker();
+        // WM_CLOSE -> DestroyWindow -> WM_NCDESTROY runs inside the WM_CLOSE frame.
+        unsafe { SendMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        assert!(!unsafe { IsWindow(hwnd) }.as_bool());
+        assert!(!window.is_alive());
+        assert!(!waker.wake(), "waker must not post to a destroyed HWND");
+        // Methods on the stale handle are no-ops.
+        window.invalidate();
+        window.set_titlebar_theme(TitlebarTheme::Dark);
+        window.destroy();
+    }
+
+    #[test]
+    fn handler_can_destroy_window_during_dispatch() {
+        use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SendMessageW};
+        let events = std::rc::Rc::new(std::cell::Cell::new(0));
+        let window = hidden_window(&events);
+        let hwnd = HWND(window.hwnd() as *mut _);
+        let before = events.get();
+        unsafe { SendMessageW(hwnd, WM_ATLAS_WAKE, WPARAM(0), LPARAM(0)) };
+        assert!(!unsafe { IsWindow(hwnd) }.as_bool());
+        assert!(!window.is_alive());
+        // Nested Focus/other events while the handler is busy are dropped, not aliased.
+        assert!(events.get() > before);
     }
 
     #[test]
