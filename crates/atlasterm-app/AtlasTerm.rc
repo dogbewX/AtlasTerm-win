@@ -1,0 +1,7 @@
+// AtlasTerm.exe Win32 resources: application icon and side-by-side manifest
+// (PerMonitorV2 DPI awareness, Windows 10/11 supportedOS, Common Controls v6).
+#define RT_MANIFEST 24
+#define CREATEPROCESS_MANIFEST_RESOURCE_ID 1
+
+1 ICON "icons/icon.ico"
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "AtlasTerm.manifest"
