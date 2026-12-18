@@ -16,12 +16,18 @@ use atlasterm_core::settings_view::{
     app_clipboard_write_choices, appearance_choices, clipboard_target_choices,
     cli_path_button_label, cli_path_status_text, history_choices, is_agent_muted,
     notification_style_choices, output_limit_choices, override_text, right_click_choices,
-    shortcut_rows, snippet_choices, HookRow, SettingChange, SettingsAction, SettingsIntent,
-    SettingsTab, ThemeChoice, HOOK_COLUMNS,
+    snippet_choices, HookRow, SettingChange, SettingsAction, SettingsIntent,
+    SettingsTab, ThemeChoice, HOOK_COLUMNS, SHORTCUTS,
 };
 
 /// Window class registered for the Settings window.
 pub const CLASS_NAME: &str = "AtlasTermSettingsWindow";
+
+// Spec 10 §3: the Settings window opens at 760x520 DIPs (size owned by `settings_view`).
+const _: () = assert!(
+    atlasterm_core::settings_view::WINDOW_WIDTH == 760
+        && atlasterm_core::settings_view::WINDOW_HEIGHT == 520
+);
 
 /// Terminal font families offered by the picker (the current value is always listed too).
 pub const FONT_FAMILIES: [&str; 3] = ["Cascadia Mono", "Consolas", "Courier New"];
@@ -350,8 +356,11 @@ pub fn rows(tab: SettingsTab, cfg: &AppConfig, ctx: &SettingsContext) -> Vec<Set
             ));
         }
         SettingsTab::Shortcuts => {
-            for r in shortcut_rows() {
-                out.push(row(r.action, RowControl::Info(r.chord)));
+            // One row per chord, straight from the keymap-checked table.
+            for entry in SHORTCUTS {
+                for chord in entry.chords {
+                    out.push(row(entry.action, RowControl::Info(chord.label())));
+                }
             }
         }
     }
@@ -1156,6 +1165,7 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use atlasterm_core::settings_view::shortcut_rows;
     use atlasterm_core::config::{MAX_FONT_SIZE, MIN_FONT_SIZE};
 
     fn labels(tab: SettingsTab) -> Vec<String> {

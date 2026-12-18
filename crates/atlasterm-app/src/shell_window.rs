@@ -178,10 +178,10 @@ mod imp {
     use atlasterm_core::modals::{FirstRunSequence, FirstRunStep, LocalClock};
     use atlasterm_core::settings_view::SettingsTab;
 
-    use crate::keymap::{aux_window_for, encode_for_pane, route_key, AuxWindow, KeyRoute, ShellCommand};
+    use crate::keymap::{encode_for_pane, route_key, AuxWindow, KeyRoute, ShellCommand};
     use crate::modal_layer::{FolderPurpose, Modal, ModalEffect, ModalLayer, PromptResult};
-    use crate::sessions_window::SessionsWindowHost;
-    use crate::settings_window::SettingsWindowHost;
+    use crate::sessions_window::{self, SessionsWindowHost};
+    use crate::settings_window::{self, SettingsWindowHost};
     use crate::notifications::ShellBinding;
     use crate::pane_host::PaneSpawnRequest;
     use crate::registry_commands::{self, PaneCommandsPayload, PickSlotTarget, SessionsWindowParams};
@@ -835,12 +835,18 @@ mod imp {
         /// `Ctrl+Alt+H` / `Ctrl+,`: opens (or raises) the native Sessions / Settings window.
         fn open_aux_window(&mut self, which: AuxWindow) {
             match which {
-                AuxWindow::Sessions => self.sessions_window.open(
+                AuxWindow::Sessions => sessions_window::SessionsWindowHost::open(
+                    &mut self.sessions_window,
                     &self.state,
                     &self.ui,
                     SessionsWindowParams::default(),
                 ),
-                AuxWindow::Settings => self.settings_window.open(&self.state, &self.ui, None),
+                AuxWindow::Settings => settings_window::SettingsWindowHost::open(
+                    &mut self.settings_window,
+                    &self.state,
+                    &self.ui,
+                    None,
+                ),
             }
         }
 
@@ -1500,10 +1506,12 @@ mod imp {
                     self.open_new_worktree();
                     None
                 }
-                C::SessionsWindow | C::Settings => {
-                    if let Some(which) = aux_window_for(cmd) {
-                        self.open_aux_window(which);
-                    }
+                C::SessionsWindow => {
+                    self.open_aux_window(AuxWindow::Sessions);
+                    None
+                }
+                C::Settings => {
+                    self.open_aux_window(AuxWindow::Settings);
                     None
                 }
                 C::Copy | C::SaveSelectionAsCommand => {

@@ -18,6 +18,12 @@ use atlasterm_core::ui_kit::UiPalette;
 /// Window class registered for the Sessions window.
 pub const CLASS_NAME: &str = "AtlasTermSessionsWindow";
 
+// Spec 10 §2: the Sessions window opens at 960x540 DIPs (size owned by `sessions_view`).
+const _: () = assert!(
+    atlasterm_core::sessions_view::WINDOW_WIDTH == 960
+        && atlasterm_core::sessions_view::WINDOW_HEIGHT == 540
+);
+
 /// Event the main window receives for Commands-tab actions.
 pub const COMMAND_ACTION_EVENT: &str = "sessions-command-action";
 

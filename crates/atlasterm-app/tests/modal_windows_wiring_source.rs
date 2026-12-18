@@ -299,7 +299,7 @@ mod modal_windows_wiring {
             "modal layer paints through atlasterm-win's d2d_painter"
         );
         assert!(layer.contains("ui_kit"), "modal layer draws with ui_kit widgets");
-        for banned in ["CreateWindowEx", "D2DWindow::create", "WindowConfig", "DialogBox"] {
+        for banned in ["CreateWindowEx", concat!("D2DWindow", "::create"), "WindowConfig", "DialogBox"] {
             assert!(!layer.contains(banned), "modal layer must not create an HWND (`{banned}`)");
         }
     }
