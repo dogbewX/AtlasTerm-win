@@ -158,7 +158,30 @@ mod imp {
     use crate::api_host::{
         start_pipe_server_with_sink, NativeUiSink, UiEvent, UiEventSink, WakePoster,
     };
-    use crate::keymap::{encode_for_pane, route_key, KeyRoute, ShellCommand};
+    use atlasterm_core::agents::resume::{format_command, ShellQuotingStyle};
+    use atlasterm_core::config::AppClipboardWrite;
+    use atlasterm_core::integrations::IntegrationStatus;
+    use atlasterm_core::modals::about::AboutModal;
+    use atlasterm_core::modals::default_folder::DefaultFolderModal;
+    use atlasterm_core::modals::integration_offer::{IntegrationOfferModal, IntegrationOfferOutcome};
+    use atlasterm_core::modals::license_gate::{LicenseGate, LicenseGateOutcome};
+    use atlasterm_core::modals::new_agent::{AgentChoice, NewAgentModal, NewAgentRequest, Placement};
+    use atlasterm_core::modals::section::{
+        NewSectionModal, RemoveSectionError, RemoveSectionModal, SavedCommandPolicy, SectionChoice,
+    };
+    use atlasterm_core::modals::terminal_prompts::{
+        needs_multiline_confirmation, MultilinePasteOutcome, MultilinePastePrompt, Osc52Prompt,
+        TerminalPrompt,
+    };
+    use atlasterm_core::modals::update_prompt::{UpdateOutcome, UpdatePrompt};
+    use atlasterm_core::modals::worktree::{NewWorktreeModal, NewWorktreeRequest, RemoveWorktreeModal};
+    use atlasterm_core::modals::{FirstRunSequence, FirstRunStep, LocalClock};
+    use atlasterm_core::settings_view::SettingsTab;
+
+    use crate::keymap::{encode_for_pane, route_key, AuxWindow, KeyRoute, ShellCommand};
+    use crate::modal_layer::{FolderPurpose, Modal, ModalEffect, ModalLayer, PromptResult};
+    use crate::sessions_window::{self, SessionsWindowHost};
+    use crate::settings_window::{self, SettingsWindowHost};
     use crate::notifications::ShellBinding;
     use crate::pane_host::PaneSpawnRequest;
     use crate::registry_commands::{self, PaneCommandsPayload, PickSlotTarget, SessionsWindowParams};
@@ -273,10 +296,6 @@ mod imp {
         HistoryStar(usize),
         Toast(u64),
         ForceKill(bool),
-        EulaAccept,
-        EulaQuit,
-        FolderUse,
-        FolderChoose,
     }
 
     #[derive(Debug, Clone)]
@@ -362,6 +381,22 @@ mod imp {
         quitting: bool,
         epoch: Instant,
         menu_state: MenuBarState,
+        /// Scrim + card modal layer (first-run gates, dialogs, terminal safety prompts).
+        modals: ModalLayer,
+        first_run: FirstRunSequence,
+        pending_offer: Vec<IntegrationStatus>,
+        sessions_window: SessionsWindowHost,
+        settings_window: SettingsWindowHost,
+        /// Grid tab of the slot a New Agent… modal was opened from.
+        slot_tab: Option<String>,
+        /// Repository whose bootstrap plan the New Worktree modal shows.
+        worktree_plan_repo: Option<String>,
+        /// OSC 52 clipboard writes waiting for the Allow / Always / Never prompt, per pane.
+        pending_clipboard: HashMap<String, String>,
+        update_url: Option<String>,
+        update_prompted: bool,
+        /// Terminal font size the painter was last built with.
+        terminal_font: u16,
     }
 
     /// Starts AtlasTerm's native shell and blocks in the message loop. Returns the exit code.
@@ -577,8 +612,20 @@ mod imp {
                     appearance,
                     ..MenuBarState::default()
                 },
+                modals: ModalLayer::new(),
+                first_run: FirstRunSequence::new(true, false, false),
+                pending_offer: Vec::new(),
+                sessions_window: SessionsWindowHost::new(),
+                settings_window: SettingsWindowHost::new(),
+                slot_tab: None,
+                worktree_plan_repo: None,
+                pending_clipboard: HashMap::new(),
+                update_url: None,
+                update_prompted: false,
+                terminal_font: 0,
             };
             shell.refresh_registry();
+            shell.start_first_run();
             shell
         }
 
@@ -596,6 +643,452 @@ mod imp {
 
         fn set_notice(&mut self, text: impl Into<String>) {
             self.notice = Some((text.into(), self.now_ms() + NOTICE_MS));
+        }
+
+        // ------------------------------------------------------------------ first run & modals
+
+        /// LicenseGate → Default Folder → Integration Offer; each gate waits for the previous.
+        fn start_first_run(&mut self) {
+            let launch = settings_commands::launch_state(&self.state);
+            self.pending_offer = crate::integration_commands::pending_offer_now();
+            self.first_run = FirstRunSequence::new(
+                launch.eula_accepted,
+                launch.needs_folder_prompt,
+                !self.pending_offer.is_empty(),
+            );
+            self.show_first_run_step();
+        }
+
+        fn show_first_run_step(&mut self) {
+            match self.first_run.current() {
+                Some(FirstRunStep::LicenseGate) => {
+                    self.modals.open(Modal::LicenseGate(LicenseGate::new(300.0)))
+                }
+                Some(FirstRunStep::DefaultFolder) => {
+                    let launch = settings_commands::launch_state(&self.state);
+                    if launch.needs_folder_prompt {
+                        self.modals
+                            .open(Modal::DefaultFolder(DefaultFolderModal::new(launch.home)));
+                    } else {
+                        self.first_run.complete(FirstRunStep::DefaultFolder);
+                        self.show_first_run_step();
+                    }
+                }
+                Some(FirstRunStep::IntegrationOffer) => {
+                    let pending = std::mem::take(&mut self.pending_offer);
+                    self.modals
+                        .open(Modal::IntegrationOffer(IntegrationOfferModal::new(pending)));
+                }
+                None => {}
+            }
+        }
+
+        fn quoting_style(&self) -> ShellQuotingStyle {
+            let kind = self
+                .state
+                .sessions
+                .available_shells()
+                .into_iter()
+                .find(|s| s.is_default)
+                .map(|s| s.kind)
+                .unwrap_or(atlasterm_core::terminal::ShellKind::WindowsPowerShell);
+            ShellQuotingStyle::from(kind)
+        }
+
+        fn default_folder(&self) -> String {
+            settings_commands::launch_state(&self.state).default_folder
+        }
+
+        /// New Section… (`Ctrl+Shift+N`); `folder` pre-fills it (Explorer drop, `Ctrl+Shift+O`).
+        fn open_new_section(&mut self, folder: Option<String>) {
+            let default = self.default_folder();
+            let modal = match folder {
+                Some(path) => NewSectionModal::from_folder_drop(&path, default),
+                None => NewSectionModal::new(default),
+            };
+            self.modals.open(Modal::NewSection(modal));
+        }
+
+        fn open_remove_section(&mut self, section_id: &str) {
+            let ws = &self.session.session.workspaces;
+            let sections: Vec<SectionChoice> = ws
+                .iter()
+                .map(|w| SectionChoice {
+                    id: w.id.clone(),
+                    name: w.name.clone(),
+                })
+                .collect();
+            let sessions = ws
+                .iter()
+                .find(|w| w.id == section_id)
+                .map(|w| w.tabs.iter().map(|t| t.layout.panes().len()).sum())
+                .unwrap_or(0);
+            let saved =
+                registry_commands::section_saved_command_count(&self.state, section_id.to_string());
+            match RemoveSectionModal::new(section_id, sections, sessions, saved) {
+                Ok(modal) => self.modals.open(Modal::RemoveSection(modal)),
+                Err(RemoveSectionError::LastSection) => {
+                    self.set_notice("The last section cannot be removed")
+                }
+                Err(RemoveSectionError::UnknownSection) => {}
+            }
+        }
+
+        /// New Agent… (`Ctrl+Alt+N`); `slot` preselects an empty grid slot as the placement.
+        fn open_new_agent(&mut self, slot: Option<(String, usize)>) {
+            let cfg = self.state.config.load();
+            let cwd = logic::focused_section(&self.session.session)
+                .map(|w| w.root.clone())
+                .filter(|r| !r.trim().is_empty())
+                .unwrap_or_else(|| self.default_folder());
+            let mut modal = NewAgentModal::new(
+                self.state.monitor.bundled_manifests(),
+                cwd,
+                cfg.agent_launch_overrides.clone(),
+                self.quoting_style(),
+            );
+            self.slot_tab = None;
+            if let Some((tab, n)) = slot {
+                modal = modal.with_slot(n);
+                self.slot_tab = Some(tab);
+            }
+            self.modals.open(Modal::NewAgent(modal));
+        }
+
+        /// New Worktree… (`Ctrl+Alt+G`): section roots as the repo picker, focused one first.
+        fn open_new_worktree(&mut self) {
+            let mut repos: Vec<String> = Vec::new();
+            if let Some(ws) = logic::focused_section(&self.session.session) {
+                repos.push(ws.root.clone());
+            }
+            for w in &self.session.session.workspaces {
+                if !repos.iter().any(|r| r.eq_ignore_ascii_case(&w.root)) {
+                    repos.push(w.root.clone());
+                }
+            }
+            repos.retain(|r| !r.trim().is_empty());
+            let agents: Vec<String> = self
+                .state
+                .monitor
+                .bundled_manifests()
+                .into_iter()
+                .map(|m| m.id)
+                .collect();
+            let model = NewWorktreeModal::new(repos, None, &LocalClock);
+            self.worktree_plan_repo = None;
+            self.modals.open(Modal::NewWorktree { model, agents });
+            self.refresh_worktree_plan();
+        }
+
+        /// Supplies the `.atlasterm.yaml` plan for the New Worktree modal's selected repository.
+        fn refresh_worktree_plan(&mut self) {
+            let Some(Modal::NewWorktree { model, .. }) = self.modals.modal() else {
+                return;
+            };
+            let Some(repo) = model.repo().map(str::to_string) else {
+                return;
+            };
+            if self.worktree_plan_repo.as_deref() == Some(repo.as_str()) {
+                return;
+            }
+            let branch = model.branch().to_string();
+            self.worktree_plan_repo = Some(repo.clone());
+            let plan = crate::worktree_commands::worktree_bootstrap_preview(
+                Arc::clone(&self.ui),
+                &self.state,
+                repo,
+                branch,
+                None,
+            )
+            .ok()
+            .filter(|p| p.config.is_some())
+            .map(|p| p.plan);
+            self.modals.set_bootstrap_plan(plan);
+        }
+
+        /// Remove Worktree…: dirty-file count warning plus *Force*.
+        fn open_remove_worktree(&mut self, section_id: Option<String>) {
+            let Some(ws) = section_id
+                .or_else(|| self.focused_section_id())
+                .and_then(|id| self.session.session.workspaces.iter().find(|w| w.id == id))
+            else {
+                return;
+            };
+            if !ws.is_worktree {
+                self.set_notice("This section is not a git worktree");
+                return;
+            }
+            let root = ws.root.clone();
+            let dirty = crate::worktree_commands::worktree_status(
+                Arc::clone(&self.ui),
+                &self.state,
+                root.clone(),
+            )
+            .ok()
+            .flatten()
+            .map(|s| s.dirty_count as usize)
+            .unwrap_or(0);
+            self.modals
+                .open(Modal::RemoveWorktree(RemoveWorktreeModal::new(root, dirty)));
+        }
+
+        /// `Ctrl+Alt+H` / `Ctrl+,`: opens (or raises) the native Sessions / Settings window.
+        fn open_aux_window(&mut self, which: AuxWindow) {
+            match which {
+                AuxWindow::Sessions => sessions_window::SessionsWindowHost::open(
+                    &mut self.sessions_window,
+                    &self.state,
+                    &self.ui,
+                    SessionsWindowParams::default(),
+                ),
+                AuxWindow::Settings => settings_window::SettingsWindowHost::open(
+                    &mut self.settings_window,
+                    &self.state,
+                    &self.ui,
+                    None,
+                ),
+            }
+        }
+
+        /// Closing the main window closes the Sessions and Settings windows too.
+        fn close_aux_windows(&mut self) {
+            self.sessions_window.close();
+            self.settings_window.close();
+        }
+
+        /// Paste through the Multiline Paste prompt when the text has several lines.
+        fn paste_text(&mut self, text: String) {
+            let Some(pane) = self.focused_pane_id() else {
+                return;
+            };
+            if needs_multiline_confirmation(&text, &self.state.config.load().mouse) {
+                self.modals.push_prompt(
+                    Some(&pane),
+                    TerminalPrompt::MultilinePaste(MultilinePastePrompt::new(text)),
+                );
+            } else {
+                self.write_pane(&pane, text.as_bytes());
+            }
+        }
+
+        /// OSC 52 clipboard write from a pane, gated by `mouse.allow_app_clipboard_write`.
+        fn request_clipboard_write(&mut self, pane: String, text: String) {
+            match self.state.config.load().mouse.allow_app_clipboard_write {
+                AppClipboardWrite::Always => {
+                    let _ = atlasterm_win::clipboard::write_text(&text);
+                }
+                AppClipboardWrite::Never => {}
+                AppClipboardWrite::Ask => {
+                    let first = !self.pending_clipboard.contains_key(&pane);
+                    self.pending_clipboard.insert(pane.clone(), text);
+                    if first {
+                        self.modals
+                            .push_prompt(Some(&pane), TerminalPrompt::Osc52(Osc52Prompt::new()));
+                    }
+                }
+            }
+        }
+
+        /// Runs what a modal asked for through the in-process services.
+        fn run_modal_effect(&mut self, effect: ModalEffect) {
+            let state = Arc::clone(&self.state);
+            match effect {
+                ModalEffect::Ignored | ModalEffect::Handled => {
+                    if matches!(self.modals.modal(), Some(Modal::NewWorktree { .. })) {
+                        self.refresh_worktree_plan();
+                    }
+                }
+                ModalEffect::Closed => self.slot_tab = None,
+                ModalEffect::EulaAccepted => {
+                    // `eula_accepted_version = 1` through ConfigStore, then advance.
+                    let _ = state.config.update(|c| LicenseGateOutcome::Accept.apply_to(c));
+                    let _ = settings_commands::eula_accept(self.ui.as_ref(), &state);
+                    self.first_run.complete(FirstRunStep::LicenseGate);
+                    self.show_first_run_step();
+                }
+                ModalEffect::Quit => {
+                    // Zero spawns: no pane is created before the gate is accepted.
+                    self.quitting = true;
+                    self.close_aux_windows();
+                    atlasterm_win::shell_ui::post_quit(0);
+                }
+                ModalEffect::PickFolder(purpose) => {
+                    let start = match purpose {
+                        FolderPurpose::DefaultFolder => None,
+                        FolderPurpose::NewSection => Some(self.default_folder()),
+                    };
+                    let picked = settings_commands::default_folder_pick(Some(self.hwnd()), start)
+                        .ok()
+                        .flatten();
+                    let next = self.modals.folder_picked(picked);
+                    self.run_modal_effect(next);
+                }
+                ModalEffect::DefaultFolderSet(path) => {
+                    if let Err(err) =
+                        settings_commands::default_folder_set(self.ui.as_ref(), &state, Some(path))
+                    {
+                        self.set_notice(err);
+                    }
+                    self.first_run.complete(FirstRunStep::DefaultFolder);
+                    self.show_first_run_step();
+                }
+                ModalEffect::Integrations(outcome) => {
+                    // Either choice persists `offered_integrations`, so the offer never repeats.
+                    let _ = state.config.update(|c| outcome.apply_to(c));
+                    let offered = outcome.offered().to_vec();
+                    let kinds = match &outcome {
+                        IntegrationOfferOutcome::Install { kinds, .. } => kinds.clone(),
+                        _ => Vec::new(),
+                    };
+                    let ui = Arc::clone(&self.ui);
+                    std::thread::spawn(move || {
+                        if !kinds.is_empty() {
+                            let results = crate::integration_commands::install_now(&kinds);
+                            let failed: Vec<String> = results
+                                .iter()
+                                .filter(|r| !r.ok)
+                                .map(|r| r.message.clone())
+                                .collect();
+                            let text = if failed.is_empty() {
+                                format!("Installed hooks for {}", kinds.join(", "))
+                            } else {
+                                failed.join("; ")
+                            };
+                            ui.emit_event("shell-notice", json!(text));
+                        }
+                        if let Err(err) = crate::integration_commands::mark_offered_now(&offered) {
+                            warn!(error = %err, "failed to record offered integrations");
+                        }
+                    });
+                    self.first_run.complete(FirstRunStep::IntegrationOffer);
+                    self.show_first_run_step();
+                }
+                ModalEffect::CreateSection { name, folder } => {
+                    let p = crate::session_create_section(&state, name, Some(folder));
+                    self.apply_payload(p);
+                }
+                ModalEffect::RemoveSection {
+                    section_id,
+                    move_sessions_to,
+                    saved_commands,
+                } => {
+                    let p = crate::session_remove_section(
+                        &state,
+                        section_id,
+                        move_sessions_to,
+                        Some(saved_commands == SavedCommandPolicy::DeleteWithSection),
+                    );
+                    self.apply_payload(p);
+                }
+                ModalEffect::LaunchAgent(req) => self.launch_agent(req),
+                ModalEffect::CreateWorktree(req) => self.create_worktree(req),
+                ModalEffect::RemoveWorktree { path, force } => {
+                    let ui = Arc::clone(&self.ui);
+                    std::thread::spawn(move || {
+                        if let Err(err) = crate::worktree_commands::worktree_remove(
+                            Arc::clone(&ui),
+                            &state,
+                            Some(path),
+                            None,
+                            force,
+                        ) {
+                            ui.emit_event("shell-notice", json!(err));
+                        }
+                    });
+                }
+                ModalEffect::Prompt(result) => self.prompt_result(result),
+            }
+        }
+
+        fn prompt_result(&mut self, result: PromptResult) {
+            match result {
+                PromptResult::Paste { pane, outcome } => {
+                    let _ = self.state.config.update(|c| outcome.apply_to(c));
+                    let text = match outcome {
+                        MultilinePasteOutcome::Paste { text, .. }
+                        | MultilinePasteOutcome::PasteAsOneLine { text, .. } => text,
+                        _ => return,
+                    };
+                    if let Some(pane) = pane.or_else(|| self.focused_pane_id()) {
+                        self.write_pane(&pane, text.as_bytes());
+                    }
+                }
+                PromptResult::Osc52 { pane, outcome } => {
+                    let _ = self.state.config.update(|c| outcome.apply_to(c));
+                    let text = pane.and_then(|p| self.pending_clipboard.remove(&p));
+                    if let (true, Some(text)) = (outcome.allows_write(), text) {
+                        let _ = atlasterm_win::clipboard::write_text(&text);
+                    }
+                }
+                PromptResult::Update(outcome) => {
+                    let _ = self.state.config.update(|c| outcome.apply_to(c));
+                    if outcome == UpdateOutcome::Download {
+                        if let Some(url) = self.update_url.clone() {
+                            let _ = atlasterm_win::shell_ui::open_url(&url);
+                        }
+                    }
+                }
+            }
+        }
+
+        fn launch_agent(&mut self, req: NewAgentRequest) {
+            let state = Arc::clone(&self.state);
+            let cwd = Some(req.cwd.clone()).filter(|c| !c.trim().is_empty());
+            let label = req.label.clone();
+            let (payload, pane) = match (req.placement, self.focused_pane_id()) {
+                (Placement::SplitRight, Some(focused)) => {
+                    let p = crate::session_split_pane(&state, focused, Axis::Horizontal, None, label);
+                    let pane = p.created_id.clone();
+                    (p, pane)
+                }
+                (Placement::Slot(n), _) => {
+                    let Some(tab) = self.slot_tab.take().or_else(|| self.selected_tab_id()) else {
+                        return;
+                    };
+                    let p = crate::session_create_pane_in_slot(&state, tab, n, cwd, None, label);
+                    let pane = p.created_id.clone();
+                    (p, pane)
+                }
+                _ => {
+                    let p =
+                        crate::session_add_tab(&state, self.focused_section_id(), cwd, None, label);
+                    let pane = p.secondary_id.clone();
+                    (p, pane)
+                }
+            };
+            self.apply_payload(payload);
+            let mut command = match req.agent {
+                AgentChoice::PlainShell => String::new(),
+                AgentChoice::Agent(_) => req.command.clone(),
+            };
+            if let (false, Some(prompt)) = (command.is_empty(), req.initial_prompt.as_ref()) {
+                let quoted = format_command(std::slice::from_ref(prompt), self.quoting_style());
+                command = format!("{command} {quoted}");
+            }
+            if let (Some(pane), false) = (pane, command.is_empty()) {
+                self.send_resume_command(&pane, &command);
+            }
+        }
+
+        fn create_worktree(&mut self, req: NewWorktreeRequest) {
+            let state = Arc::clone(&self.state);
+            let ui = Arc::clone(&self.ui);
+            std::thread::spawn(move || {
+                let request = crate::worktree_service::CreateWorktreeRequest {
+                    repo: req.repo,
+                    branch: req.branch,
+                    base: req.base,
+                    location: None,
+                    bootstrap: Some(req.bootstrap),
+                    agent: req.launch_agent,
+                    shell_id: None,
+                };
+                if let Err(err) =
+                    crate::worktree_commands::worktree_create(Arc::clone(&ui), &state, request)
+                {
+                    ui.emit_event("shell-notice", json!(err));
+                }
+            });
         }
 
         // ------------------------------------------------------------------ state sync
@@ -695,7 +1188,10 @@ mod imp {
                         self.apply_payload(*payload);
                         session_changed = true;
                     }
-                    UiEvent::RegistryChanged => self.refresh_registry(),
+                    UiEvent::RegistryChanged => {
+                        self.refresh_registry();
+                        self.sessions_window.refresh();
+                    }
                     UiEvent::ResumePaneCommand { pane_id, command } => {
                         self.send_resume_command(&pane_id, &command)
                     }
@@ -732,6 +1228,21 @@ mod imp {
                 }
                 "update-available" => {
                     let version = payload["info"]["version"].as_str().map(str::to_string);
+                    self.update_url = payload["info"]["downloadUrl"]
+                        .as_str()
+                        .or_else(|| payload["info"]["download_url"].as_str())
+                        .map(str::to_string);
+                    let skipped = self.state.config.load().update_skipped_version;
+                    if let Some(v) = version
+                        .clone()
+                        .filter(|v| skipped.as_deref() != Some(v.as_str()))
+                    {
+                        if !self.update_prompted {
+                            self.update_prompted = true;
+                            self.modals
+                                .push_prompt(None, TerminalPrompt::Update(UpdatePrompt::new(v)));
+                        }
+                    }
                     self.model.set_update_available(version);
                 }
                 "tray-tooltip" => {
@@ -747,6 +1258,8 @@ mod imp {
                     self.palette = palette;
                     self.theme = theme;
                     self.refresh_menu_bar();
+                    self.settings_window.refresh();
+                    self.sessions_window.refresh();
                 }
                 "app-quit" => self.quit(),
                 "git-status" => {
@@ -767,9 +1280,53 @@ mod imp {
                     };
                     self.set_notice(text);
                 }
-                // Placeholder hooks until the native Sessions / Settings windows land (#046).
-                "sessions-window-params" => self.set_notice("Sessions window: coming soon"),
-                "settings-window-tab" => self.set_notice("Settings window: coming soon"),
+                "sessions-window-params" | "settings-window-tab" | "show-about"
+                    if self.first_run.current().is_some() => {}
+                "sessions-window-params" => {
+                    let params: SessionsWindowParams =
+                        serde_json::from_value(payload).unwrap_or_default();
+                    self.sessions_window.open(&self.state, &self.ui, params);
+                }
+                "settings-window-tab" => {
+                    let tab = payload["tab"].as_str().map(SettingsTab::parse);
+                    self.settings_window.open(&self.state, &self.ui, tab);
+                }
+                "show-about" => self.modals.open(Modal::About(AboutModal::new())),
+                "shell-notice" => {
+                    if let Some(text) = payload.as_str() {
+                        self.set_notice(text.to_string());
+                    }
+                }
+                "osc52-write" => {
+                    if let (Some(pane), Some(text)) =
+                        (payload["paneId"].as_str(), payload["text"].as_str())
+                    {
+                        self.request_clipboard_write(pane.to_string(), text.to_string());
+                    }
+                }
+                crate::sessions_window::COMMAND_ACTION_EVENT => {
+                    let command = payload["command"].as_str().unwrap_or_default().to_string();
+                    let cwd = payload["cwd"].as_str().map(str::to_string);
+                    match payload["item"].as_str() {
+                        Some("insert") => self.run_command(&command, false),
+                        Some("run") => self.run_command(&command, true),
+                        Some("newTab") => {
+                            let p = crate::session_add_tab(
+                                &self.state,
+                                self.focused_section_id(),
+                                cwd.filter(|c| !c.trim().is_empty()),
+                                None,
+                                None,
+                            );
+                            if let Some(pane) = p.secondary_id.clone() {
+                                self.pending_commands.insert(pane, command);
+                            }
+                            self.apply_payload(p);
+                        }
+                        Some("save") => self.save_command(&command),
+                        _ => {}
+                    }
+                }
                 _ => {}
             }
         }
@@ -835,18 +1392,26 @@ mod imp {
 
         fn write_focused(&mut self, bytes: &[u8]) {
             if let Some(pane) = self.focused_pane_id() {
-                if let Ok(host) = self.state.panes.get(&pane) {
-                    let _ = host.scroll_viewport(isize::MIN / 2);
-                }
-                let text = String::from_utf8_lossy(bytes).to_string();
-                let _ = crate::write_pane_input(
-                    &self.state.panes,
-                    &self.state.registry,
-                    &self.state.input_buffers,
-                    &pane,
-                    &text,
-                );
+                self.write_pane(&pane, bytes);
             }
+        }
+
+        /// Writes input to a pane unless a terminal safety prompt holds that pane's input.
+        fn write_pane(&mut self, pane: &str, bytes: &[u8]) {
+            if self.modals.holds_input_for(pane) {
+                return;
+            }
+            if let Ok(host) = self.state.panes.get(pane) {
+                let _ = host.scroll_viewport(isize::MIN / 2);
+            }
+            let text = String::from_utf8_lossy(bytes).to_string();
+            let _ = crate::write_pane_input(
+                &self.state.panes,
+                &self.state.registry,
+                &self.state.input_buffers,
+                pane,
+                &text,
+            );
         }
 
         // ------------------------------------------------------------------ commands
@@ -928,33 +1493,27 @@ mod imp {
                     None
                 }
                 C::NewSection => {
-                    let n = self.session.session.workspaces.len() + 1;
-                    let p = crate::session_create_section(&state, format!("Section {n}"), None);
-                    if let Some(id) = p.created_id.clone() {
-                        self.apply_payload(p.clone());
-                        self.begin_edit(EditKind::Section(id));
-                    }
-                    Some(p)
+                    self.open_new_section(None);
+                    None
                 }
                 C::OpenFolder => {
                     self.open_folder_as_section();
                     None
                 }
                 C::NewAgent => {
-                    self.set_notice("New Agent dialog: coming soon");
+                    self.open_new_agent(None);
                     None
                 }
                 C::NewWorktree => {
-                    self.set_notice("New Worktree dialog: coming soon");
+                    self.open_new_worktree();
                     None
                 }
                 C::SessionsWindow => {
-                    let _ = registry_commands::open_sessions_window(self.ui.as_ref(), None);
+                    self.open_aux_window(AuxWindow::Sessions);
                     None
                 }
                 C::Settings => {
-                    let _ =
-                        settings_commands::open_settings_window(self.ui.as_ref(), None, None);
+                    self.open_aux_window(AuxWindow::Settings);
                     None
                 }
                 C::Copy | C::SaveSelectionAsCommand => {
@@ -963,7 +1522,7 @@ mod imp {
                 }
                 C::Paste | C::PasteSelection => {
                     if let Ok(text) = atlasterm_win::clipboard::read_text() {
-                        self.write_focused(text.as_bytes());
+                        self.paste_text(text);
                     }
                     None
                 }
@@ -984,17 +1543,12 @@ mod imp {
             }
         }
 
+        /// `Ctrl+Shift+O`: pick a folder, then confirm it in the New Section… modal.
         fn open_folder_as_section(&mut self) {
             if let Ok(Some(folder)) = settings_commands::default_folder_pick(Some(self.hwnd()), None)
             {
-                self.add_folder_section(&folder);
+                self.open_new_section(Some(folder));
             }
-        }
-
-        fn add_folder_section(&mut self, folder: &str) {
-            let name = atlasterm_core::git::path_leaf_name(folder);
-            let p = crate::session_create_section(&self.state, name, Some(folder.to_string()));
-            self.apply_payload(p);
         }
 
         fn stop_process(&mut self, signal: StopSignal) {
@@ -1154,7 +1708,14 @@ mod imp {
                     None
                 }
                 M::RemoveSection => {
-                    section_ctx.map(|id| crate::session_remove_section(&state, id, None, None))
+                    if let Some(id) = section_ctx {
+                        self.open_remove_section(&id);
+                    }
+                    None
+                }
+                M::RemoveWorktree => {
+                    self.open_remove_worktree(section_ctx);
+                    None
                 }
                 M::StopProcess(signal) => {
                     self.stop_process(signal);
@@ -1174,7 +1735,7 @@ mod imp {
                     None
                 }
                 M::About => {
-                    self.set_notice(format!("AtlasTerm {}", atlasterm_core::VERSION));
+                    self.modals.open(Modal::About(AboutModal::new()));
                     None
                 }
                 M::SplitRight | M::SplitDown => {
@@ -1506,9 +2067,10 @@ mod imp {
                         }
                     }
                 }
-                Target::SlotNew { tab, slot } => Some(crate::session_create_pane_in_slot(
-                    &state, tab, slot, None, None, None,
-                )),
+                Target::SlotNew { tab, slot } => {
+                    self.open_new_agent(Some((tab, slot)));
+                    None
+                }
                 Target::SlotPast { section, tab, slot } => {
                     let _ = registry_commands::open_sessions_window(
                         self.ui.as_ref(),
@@ -1606,35 +2168,6 @@ mod imp {
                     self.force_kill_confirm = None;
                     None
                 }
-                Target::EulaAccept => {
-                    let _ = settings_commands::eula_accept(self.ui.as_ref(), &state);
-                    None
-                }
-                Target::EulaQuit => {
-                    self.quit();
-                    None
-                }
-                Target::FolderUse => {
-                    let folder = settings_commands::launch_state(&state).default_folder;
-                    let _ = settings_commands::default_folder_set(
-                        self.ui.as_ref(),
-                        &state,
-                        Some(folder),
-                    );
-                    None
-                }
-                Target::FolderChoose => {
-                    if let Ok(Some(folder)) =
-                        settings_commands::default_folder_pick(Some(self.hwnd()), None)
-                    {
-                        let _ = settings_commands::default_folder_set(
-                            self.ui.as_ref(),
-                            &state,
-                            Some(folder),
-                        );
-                    }
-                    None
-                }
             };
             if let Some(p) = payload {
                 self.apply_payload(p);
@@ -1681,16 +2214,7 @@ mod imp {
                     None
                 }
                 "remove-worktree" => {
-                    let section = self.focused_section_id();
-                    let state = Arc::clone(&self.state);
-                    let ui = Arc::clone(&self.ui);
-                    std::thread::spawn(move || {
-                        if let Err(err) = crate::worktree_commands::worktree_remove(
-                            ui, &state, None, section, false,
-                        ) {
-                            warn!(error = %err, "remove worktree failed");
-                        }
-                    });
+                    self.open_remove_worktree(None);
                     None
                 }
                 _ => None,
@@ -1767,6 +2291,15 @@ mod imp {
             };
             let mut menu_state = self.menu_state;
             menu_state.command_row_saved = matches!(target, Target::SavedRow(_));
+            menu_state.section_is_worktree = match &target {
+                Target::Section(id) => self
+                    .session
+                    .session
+                    .workspaces
+                    .iter()
+                    .any(|w| &w.id == id && w.is_worktree),
+                _ => false,
+            };
             if let Target::Pane(id) = &target {
                 let payload = crate::session_focus_pane(&self.state, id.clone());
                 self.apply_payload(payload);
@@ -1835,6 +2368,11 @@ mod imp {
         // ------------------------------------------------------------------ keyboard
 
         fn key_down(&mut self, vk: u16, m: Modifiers) -> bool {
+            if self.modals.is_open() {
+                let effect = self.modals.key_down(vk, m.ctrl, m.shift, m.alt, &mut SystemClipboard);
+                self.run_modal_effect(effect);
+                return true;
+            }
             if let Some(edit) = self.editing.as_mut() {
                 if let Some(key) = text_key(vk) {
                     match edit.input.handle_key(key, mods_to_text(m), &mut SystemClipboard) {
@@ -1877,6 +2415,11 @@ mod imp {
         }
 
         fn char_input(&mut self, ch: char) -> bool {
+            if self.modals.is_open() {
+                let effect = self.modals.char_input(ch);
+                self.run_modal_effect(effect);
+                return true;
+            }
             if let Some(edit) = self.editing.as_mut() {
                 if !ch.is_control() {
                     edit.input.insert_char(ch);
@@ -1925,6 +2468,12 @@ mod imp {
             match outcome {
                 TrayOutcome::None => {}
                 TrayOutcome::ShowWindow => restore_window(hwnd),
+                TrayOutcome::NewAgent | TrayOutcome::OpenSettings
+                    if self.first_run.current().is_some() =>
+                {
+                    // First-run gates block the shell until they are answered.
+                    restore_window(hwnd);
+                }
                 TrayOutcome::NewAgent => {
                     restore_window(hwnd);
                     self.exec(ShellCommand::NewAgent);
@@ -2411,9 +2960,9 @@ mod imp {
             let pal = self.palette;
             let content = l.content;
             painter.fill_rect(content, pal.canvas);
-            let launch = settings_commands::launch_state(&self.state);
-            if launch.phase != "ready" {
-                self.paint_gate(painter, content, launch.phase, &launch.default_folder);
+            // First-run gates (EULA, default folder) are modal cards; no pane is laid out or
+            // spawned until they resolve.
+            if !self.launch_ready() {
                 return;
             }
             let Some(ws) = logic::focused_section(&self.session.session).cloned() else {
@@ -2574,55 +3123,6 @@ mod imp {
             for d in dividers {
                 self.hit(d.rect.inset(-2.0, -2.0), Target::Divider(d));
             }
-        }
-
-        fn paint_gate(&mut self, painter: &mut D2DPainter, content: Rect, phase: &str, folder: &str) {
-            let pal = self.palette;
-            let c = content.center();
-            let card = Rect::new(c.x - 220.0, c.y - 90.0, 440.0, 180.0);
-            painter.fill_rounded_rect(card, 8.0, pal.panel);
-            painter.stroke_rect(card, pal.border);
-            let (title, body, a, b, ta, tb) = if phase == "eula" {
-                (
-                    "License Agreement",
-                    "Accept the AtlasTerm license agreement to start sessions.".to_string(),
-                    "Accept",
-                    "Quit",
-                    Target::EulaAccept,
-                    Target::EulaQuit,
-                )
-            } else {
-                (
-                    "Default Folder",
-                    format!("New sessions start in {folder}"),
-                    "Use this folder",
-                    "Choose\u{2026}",
-                    Target::FolderUse,
-                    Target::FolderChoose,
-                )
-            };
-            self.text_font(
-                painter,
-                title,
-                Rect::new(card.x + 20.0, card.y + 18.0, card.width - 40.0, 22.0),
-                pal.text,
-                UiFont::Semibold(UiFontSize::S15),
-                TextAlign::Leading,
-            );
-            self.text(
-                painter,
-                &body,
-                Rect::new(card.x + 20.0, card.y + 56.0, card.width - 40.0, 22.0),
-                pal.muted,
-            );
-            let ba = Rect::new(card.right() - 260.0, card.bottom() - 48.0, 130.0, 28.0);
-            let bb = Rect::new(card.right() - 120.0, card.bottom() - 48.0, 100.0, 28.0);
-            painter.fill_rounded_rect(ba, 4.0, pal.working);
-            painter.fill_rounded_rect(bb, 4.0, pal.elevated);
-            self.text_font(painter, a, ba, pal.canvas, UiFont::Semibold(UiFontSize::S12), TextAlign::Center);
-            self.text_font(painter, b, bb, pal.text, UiFont::Regular(UiFontSize::S12), TextAlign::Center);
-            self.hit(ba, ta);
-            self.hit(bb, tb);
         }
 
         fn section_header(
@@ -3013,6 +3513,25 @@ mod imp {
                     self.tick(ctx);
                     self.stop.is_some() || self.notice.is_some()
                 }
+                // While a modal card is up it owns all mouse input (focus trap).
+                WindowEvent::MouseDown {
+                    button: MouseButton::Left,
+                    point,
+                    ..
+                } if self.modals.is_open() => {
+                    let effect = self.modals.click(point, self.width, self.height);
+                    self.run_modal_effect(effect);
+                    true
+                }
+                WindowEvent::MouseDown { .. } | WindowEvent::Wheel { .. }
+                    if self.modals.is_open() =>
+                {
+                    if let WindowEvent::Wheel { delta, .. } = event {
+                        let effect = self.modals.wheel(delta);
+                        self.run_modal_effect(effect);
+                    }
+                    true
+                }
                 WindowEvent::MouseDown {
                     button: MouseButton::Left,
                     point,
@@ -3059,17 +3578,29 @@ mod imp {
                 }
                 WindowEvent::Char(ch) => self.char_input(ch),
                 WindowEvent::DroppedFiles(paths) => {
-                    for path in paths.iter().filter(|p| p.is_dir()) {
-                        self.add_folder_section(&path.display().to_string());
+                    // An Explorer folder drop pre-fills New Section… (folder + basename).
+                    if !self.modals.is_open() {
+                        if let Some(path) = paths.iter().find(|p| p.is_dir()) {
+                            self.open_new_section(Some(path.display().to_string()));
+                        }
                     }
                     true
                 }
                 WindowEvent::Command(id) => {
                     let mut chosen = None;
                     dispatch_menu_id(id, |cmd| chosen = Some(cmd));
-                    if let Some(cmd) = chosen {
-                        self.context = None;
-                        self.menu_command(cmd);
+                    match chosen {
+                        // The license gate's only way out is Quit (no close-to-tray, no spawns).
+                        Some(MenuCommand::Exit) if self.modals.is_license_gate() => {
+                            self.quitting = true;
+                            atlasterm_win::shell_ui::post_quit(0);
+                        }
+                        Some(_) if self.modals.is_open() => {}
+                        Some(cmd) => {
+                            self.context = None;
+                            self.menu_command(cmd);
+                        }
+                        None => {}
                     }
                     true
                 }
@@ -3090,6 +3621,11 @@ mod imp {
 
         fn paint(&mut self, painter: &mut D2DPainter) {
             self.hits.clear();
+            // Settings ▸ Font size applies live: rebuild the DirectWrite cell metrics once.
+            let font = self.state.config.load().font_size;
+            if font != self.terminal_font && painter.set_terminal_font_size(f32::from(font)).is_ok() {
+                self.terminal_font = font;
+            }
             let now = self.now_ms();
             let l = self.layout();
             self.paint_content(painter, &l);
@@ -3100,6 +3636,7 @@ mod imp {
             self.paint_status(painter, &l, now);
             self.paint_toolbar(painter, &l);
             self.paint_toasts(painter, &l);
+            self.modals.paint(painter, &self.palette, self.width, self.height);
             self.state.ack_rendered_output();
         }
 
@@ -3130,7 +3667,10 @@ mod imp {
                     hide_window(self.hwnd());
                     false
                 }
-                logic::CloseDecision::Close => true,
+                logic::CloseDecision::Close => {
+                    self.close_aux_windows();
+                    true
+                }
             }
         }
     }

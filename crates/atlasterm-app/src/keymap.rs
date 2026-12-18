@@ -67,6 +67,26 @@ pub enum ShellCommand {
     Interrupt,
 }
 
+/// Separate native windows the main window opens (spec 10): `OpenSessions` (`Ctrl+Alt+H`,
+/// [`ShellCommand::SessionsWindow`]) opens `sessions_window`, `OpenSettings` (`Ctrl+,`,
+/// [`ShellCommand::Settings`]) opens `settings_window`. Each is a single raised-if-open instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuxWindow {
+    /// `sessions_window::SessionsWindowHost` (960x540, `AtlasTerm — Sessions`).
+    Sessions,
+    /// `settings_window::SettingsWindowHost` (760x520, `AtlasTerm — Settings`).
+    Settings,
+}
+
+/// Which native window a command opens (`OpenSessions` / `OpenSettings`), if any.
+pub fn aux_window_for(cmd: ShellCommand) -> Option<AuxWindow> {
+    match cmd {
+        ShellCommand::SessionsWindow => Some(AuxWindow::Sessions),
+        ShellCommand::Settings => Some(AuxWindow::Settings),
+        _ => None,
+    }
+}
+
 /// Router decision for one `WM_KEYDOWN` / `WM_SYSKEYDOWN`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyRoute {
@@ -203,6 +223,20 @@ mod tests {
                 assert_eq!(name, *expected, "{}", row.action);
             }
         }
+    }
+
+    #[test]
+    fn sessions_and_settings_chords_open_their_windows() {
+        let open = |vk, mods| match route_key(vk, mods) {
+            KeyRoute::Command(cmd) => aux_window_for(cmd),
+            KeyRoute::Forward => None,
+        };
+        assert_eq!(
+            open(vk::letter('H'), KeyModifiers::new(false, true, true)),
+            Some(AuxWindow::Sessions)
+        );
+        assert_eq!(open(vk::OEM_COMMA, KeyModifiers::CTRL), Some(AuxWindow::Settings));
+        assert_eq!(aux_window_for(ShellCommand::NewSession), None);
     }
 
     #[test]

@@ -46,16 +46,63 @@ where
         .await
         .map_err(|e| e.to_string())?
 }
+/// Hook status for every target (blocking file reads; call off the UI thread when possible).
+pub fn status_now() -> Vec<IntegrationStatus> {
+    installer(&path_installer()).status()
+}
+
+/// Kinds the first-run Integration Offer should list (not yet offered, hook mechanism only).
+pub fn pending_offer_now() -> Vec<IntegrationStatus> {
+    let statuses = status_now();
+    let offered = load_offered(&LocalFileSystem, &config_path());
+    pending_offer(&statuses, &offered)
+}
+
+/// Installs the hooks for `kinds` (ensuring `atlas.exe` first).
+pub fn install_now(kinds: &[String]) -> Vec<IntegrationActionResult> {
+    let path = path_installer();
+    let installer = installer(&path);
+    install_kinds(&path, &installer, kinds)
+}
+
+/// Removes one kind's hook.
+pub fn uninstall_now(kind: &str) -> IntegrationActionResult {
+    match installer(&path_installer()).uninstall(kind, false) {
+        Ok(message) => IntegrationActionResult {
+            kind: kind.to_string(),
+            ok: true,
+            message,
+        },
+        Err(error) => IntegrationActionResult {
+            kind: kind.to_string(),
+            ok: false,
+            message: error.to_string(),
+        },
+    }
+}
+
+/// `atlas.exe` PATH registration status.
+pub fn path_status_now() -> AtlasPathStatus {
+    path_installer().status()
+}
+
+/// Installs or reinstalls `atlas.exe` on the user `PATH`.
+pub fn path_install_now() -> Result<AtlasPathStatus, String> {
+    let path = path_installer();
+    path.install().map_err(|e| e.to_string())?;
+    Ok(path.status())
+}
+
+/// Records `kinds` in `offered_integrations` so the offer never re-prompts for them.
+pub fn mark_offered_now(kinds: &[String]) -> Result<(), String> {
+    mark_offered(&LocalFileSystem, &config_path(), kinds).map_err(|e| e.to_string())
+}
+
 pub async fn integrations_status() -> Result<Vec<IntegrationStatus>, String> {
-    blocking(|| Ok(installer(&path_installer()).status())).await
+    blocking(|| Ok(status_now())).await
 }
 pub async fn integrations_pending_offer() -> Result<Vec<IntegrationStatus>, String> {
-    blocking(|| {
-        let statuses = installer(&path_installer()).status();
-        let offered = load_offered(&LocalFileSystem, &config_path());
-        Ok(pending_offer(&statuses, &offered))
-    })
-    .await
+    blocking(|| Ok(pending_offer_now())).await
 }
 
 /// Installs the hook for each kind after making sure `<bin>\atlas.exe` exists; when the binary

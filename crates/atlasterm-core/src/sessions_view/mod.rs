@@ -128,6 +128,18 @@ impl TimeContext {
             start_of_today,
         }
     }
+
+    /// The current wall-clock context (used by the Sessions window; tests build fixed ones).
+    pub fn local_now() -> Self {
+        let now = chrono::Local::now();
+        let midnight = now
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .and_then(|m| m.and_local_timezone(chrono::Local).earliest())
+            .map(|m| m.timestamp() as f64)
+            .unwrap_or_else(|| now.timestamp() as f64);
+        Self::new(now.timestamp_millis() as f64 / 1000.0, midnight)
+    }
 }
 
 /// Toolbar filters for the Sessions table.

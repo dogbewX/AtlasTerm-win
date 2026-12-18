@@ -542,9 +542,9 @@ fn focus_main_window(ui: &dyn UiEventSink) {
     ui.emit_event("focus-main-window", serde_json::Value::Null);
 }
 
-/// Opens (or focuses) the Sessions window. The native Sessions window is not built yet
-/// (#046), so this forwards the request to the shell as a `sessions-window-params` event; the
-/// shell treats it as a placeholder hook and never crashes on it.
+/// Opens (or raises) the native Sessions window: the request reaches the main window as a
+/// `sessions-window-params` event, which opens `sessions_window` (one instance) with these
+/// params (tab, search, slot pick).
 pub fn open_sessions_window(
     ui: &dyn UiEventSink,
     params: Option<SessionsWindowParams>,

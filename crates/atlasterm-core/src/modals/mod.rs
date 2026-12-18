@@ -33,6 +33,16 @@ pub trait Clock {
     fn now(&self) -> NaiveDateTime;
 }
 
+/// The production [`Clock`]: local wall time. The shell injects it; tests use fixed clocks.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LocalClock;
+
+impl Clock for LocalClock {
+    fn now(&self) -> NaiveDateTime {
+        chrono::Local::now().naive_local()
+    }
+}
+
 /// First-run gates, in the order they are shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FirstRunStep {
