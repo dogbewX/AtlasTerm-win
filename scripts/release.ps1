@@ -40,14 +40,16 @@ function Resolve-GhExe {
 }
 
 if ([string]::IsNullOrWhiteSpace($Version)) {
-    if (-not [string]::IsNullOrWhiteSpace($env:AIFACTORY_RELEASE_VERSION)) {
+    # The [workspace.package] version in the root Cargo.toml is the source of truth. The factory's
+    # AIFACTORY_RELEASE_VERSION is only a tag-based preview (highest tag + patch), so use it only as a fallback.
+    $manifest = Join-Path $repoRoot 'Cargo.toml'
+    $m = [regex]::Match((Get-Content -Raw -LiteralPath $manifest), '(?ms)^\[workspace\.package\][^\[]*?^version\s*=\s*"([^"]+)"')
+    if ($m.Success) {
+        $Version = $m.Groups[1].Value
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:AIFACTORY_RELEASE_VERSION)) {
         $Version = $env:AIFACTORY_RELEASE_VERSION.Trim().TrimStart('v')
     } else {
-        # [workspace.package] version in the root Cargo.toml.
-        $manifest = Join-Path $repoRoot 'Cargo.toml'
-        $m = [regex]::Match((Get-Content -Raw -LiteralPath $manifest), '(?ms)^\[workspace\.package\][^\[]*?^version\s*=\s*"([^"]+)"')
-        if (-not $m.Success) { throw "no [workspace.package] version in $manifest" }
-        $Version = $m.Groups[1].Value
+        throw "no [workspace.package] version in $manifest"
     }
 }
 
