@@ -582,7 +582,7 @@ mod modals_workflows {
                     path: "missing.txt".into(),
                     reason: SkipReason::SourceMissing,
                 },
-                BootstrapAction::Setup("npm ci".into()),
+                BootstrapAction::Setup("cargo fetch".into()),
             ],
         }
     }
@@ -617,7 +617,7 @@ mod modals_workflows {
             .iter()
             .find(|l| l.starts_with("setup"))
             .expect("setup line");
-        assert!(setup.contains("npm ci"), "{setup}");
+        assert!(setup.contains("cargo fetch"), "{setup}");
         let copy_i = lines.iter().position(|l| l.starts_with("copy")).unwrap();
         let setup_i = lines.iter().position(|l| l.starts_with("setup")).unwrap();
         assert!(copy_i < setup_i, "plan order is kept: {lines:?}");
