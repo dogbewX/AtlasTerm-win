@@ -100,6 +100,7 @@ AtlasTerm-win/
 │   ├── atlas-cli/                 # Builds `atlas.exe`
 │   └── atlasterm-app/             # AtlasTerm.exe: native Win32 + Direct2D shell
 │       └── src/                   # main.rs message loop, shell_window/shell_layout/shell_model, keymap,
+│                                  # modal_layer, sessions_window, settings_window,
 │                                  # PaneHost, services, NativeUiSink, tray wiring, notifications
 ├── docs/                          # Architecture, build plan, spec mapping
 └── resources/                     # Icon and branding assets
@@ -217,6 +218,33 @@ Spec 08 adds a native rendering stack built only on Microsoft's `windows` crate 
   - `d2d_window` — Per-Monitor-V2 DPI awareness (set once, `E_ACCESSDENIED` ignored), a blocking `GetMessageW` loop with no idle timers (0% CPU when idle), and `WindowWaker`: a `Send + Sync` handle that posts `WM_ATLAS_WAKE` (`WM_APP + 1`) at most once until the UI thread handles it (`WakeFlag` `AtomicBool`). It translates paint, size, DPI (`WM_DPICHANGED` resizes to the suggested rect, calls `SetDpi` and recomputes cell metrics), cursor (`CursorShape` → `IDC_*`), mouse (capture, `TME_LEAVE`), wheel, key/char, focus, timer, `WM_DROPFILES` and close messages into `WindowEvent`s for a host-supplied `WindowHandler`. The titlebar follows `AppsUseLightTheme` (refreshed on `WM_SETTINGCHANGE`) through `DWMWA_USE_IMMERSIVE_DARK_MODE`, unless the host overrides it. Window data lives in an `Rc` owned by `GWLP_USERDATA` (released in `WM_NCDESTROY`) with each `wnd_proc` frame holding its own clone, and handler/painter/state sit in separate `RefCell`s borrowed with `try_borrow*` and never across `DestroyWindow`, `SetWindowPos`, `DefWindowProcW` or handler callbacks, so re-entrant messages cannot alias or free live state; wakers stop posting once the window is destroyed.
   - `d2d_painter` — `ID2D1Factory1` + `ID2D1HwndRenderTarget` (recreated on `D2DERR_RECREATE_TARGET`), a packed-colour brush cache cleared with the target, `FontSet` (Cascadia Mono → Consolas → Courier New terminal stack with cell metrics from font-face design metrics, Segoe UI Variable Text → Segoe UI chrome formats at 11/12/13/15 regular and semibold, 11/12 mono badge), pixel-snapped primitives (`fill_rect`, `fill_rounded_rect`, `stroke_rect`, `stroke_dashed_rect`, `push_clip`/`pop_clip`, ellipsis-trimmed `draw_text_clipped`) and vector `IconKind` icons. `FontSet` needs no window, so metrics are smoke-tested headlessly.
   - `terminal_painter` — paints a `TermFrame` (its own cell-row type; the host adapts VT snapshots to it). Pure `background_runs` / `foreground_runs` coalesce cells per row; non-ASCII glyphs (box drawing, powerline, CJK) are drawn as their own runs pinned to `col * cell_width`. Also paints selection, URL-hover underline, the block cursor (filled and inverted when focused, 1 px outline when not) and a 4 px scrollback thumb.
+
+### 4.8 Native Windows & Modal Inventory (spec 10)
+All UI is native Win32 + Direct2D on the `d2d_window` host; each top-level window kind registers its own window class (`WindowConfig::class_name`).
+
+| Window | Class | Module | Size / title | Opened by |
+|---|---|---|---|---|
+| Main shell | `AtlasTermD2DWindow` | `atlasterm-app::shell_window` | 1400x900, `AtlasTerm` | process start |
+| Sessions | `AtlasTermSessionsWindow` | `atlasterm-app::sessions_window` | 960x540, `AtlasTerm — Sessions` | `Ctrl+Alt+H` (`OpenSessions` → `ShellCommand::SessionsWindow`), View ▸ Sessions Window, Recent ▸ Show all, a grid slot's *Past session…*, `sessions-window-params` |
+| Settings | `AtlasTermSettingsWindow` | `atlasterm-app::settings_window` | 760x520, `AtlasTerm — Settings` | `Ctrl+,` (`OpenSettings` → `ShellCommand::Settings`), Edit ▸ Settings…, toolbar gear, tray, `settings-window-tab` |
+
+Sessions and Settings are single instances (raised if already open), Per-Monitor DPI aware, idle at 0% CPU (blocking message loop, no timers), release their state on `WM_DESTROY`, and are closed when the main window closes. `keymap::aux_window_for` maps the two commands to the windows.
+
+- **Sessions window.** Filter/sort/pick rules live in `atlasterm_core::sessions_view`. Toolbar: Sessions/Commands switch, search (title, summary, cwd, session id), Agent, Section and Scope (`Open · Today · 7 days · 30 days · All`, default 7 days) pickers, Resumable-only. Header click sorts, header right-click toggles the persisted `Panel` column; a bottom detail pane shows cwd, session id, resume and launch commands, summary and Panel. Enter / double-click focuses an open session or resumes an ended one; the right-click `HMENU` offers Resume in New Tab, Resume Split Right, Focus Pane, Copy Resume Command, Copy Session ID, Reveal Folder in Explorer, Rename…, Forget (confirm). Slot-pick mode shows `Choose a session for slot N` with Cancel, forces Resumable-only and dims non-resumable rows with a reason tooltip. The Commands tab is a virtualized newest-first table with a monospaced output preview; Insert at Prompt / Run Again / Run in New Tab / Save as Command… reach the main window's focused pane as a `sessions-command-action` event.
+- **Settings window.** Tab state and the control → `config.json` mapping live in `atlasterm_core::settings_view`; `settings_window::rows` builds each tab's rows (General, Mouse, Notifications, Agents, Shortcuts). Every change is written through `ConfigStore` immediately and broadcast as `config-changed` through the `NativeUiSink` / `WindowWaker`, so the main window applies it live (font size rebuilds the DirectWrite cell metrics on its next frame). Shortcuts is generated from the keymap-checked `SHORTCUTS` table.
+- **Modal layer.** `atlasterm-app::modal_layer` draws every dialog inside the main window: a dim scrim and one centered card on the existing `d2d_painter`, no extra HWND. It traps focus (Tab / Shift+Tab cycle the card's controls, outside clicks are swallowed), routes Enter / Esc / Space and text input, and returns a `ModalEffect` the shell runs through its services. The view models are the pure state machines in `atlasterm_core::modals`.
+
+| Modal | View model | Trigger | Outcome |
+|---|---|---|---|
+| License Agreement | `LicenseGate` | first run while `!eula_ok()` (`launch_phase == Eula`) | *Agree* writes `eula_accepted_version = 1` via `ConfigStore`; *Quit* posts `PostQuitMessage(0)` with zero spawns; Esc does nothing |
+| Choose the folder AtlasTerm starts in | `DefaultFolderModal` | after the EULA when `needs_first_launch_prompt` | *Choose…* (`shell_ui::pick_folder`) or *Use Home* persists `default_folder` |
+| Resume agent sessions later | `IntegrationOfferModal` | after the folder prompt when `pending_offer` is non-empty | *Install* runs the installer for checked kinds; *Not now* calls `mark_offered`; both persist `offered_integrations` |
+| About AtlasTerm | `AboutModal` | Help ▸ About, Settings ▸ General ▸ About | version, EULA text, `windows-rs` / `vt100` / `rusqlite` acknowledgements |
+| New Section… | `NewSectionModal` | `Ctrl+Shift+N`, `Ctrl+Shift+O`, Explorer folder drop | name + default/chosen folder; empty names disable Create |
+| Remove Section… | `RemoveSectionModal` | section ▸ Remove Section… | move sessions or close them; saved commands *Move to All* / *Delete with section*; the last section cannot be removed |
+| New Agent… | `NewAgentModal` | `Ctrl+Alt+N`, tray, a grid slot's *New session…* (slot preselected) | 17 manifests + Plain Shell, label, placement, cwd, prompt, live launch preview |
+| New Worktree… / Remove Worktree… | `NewWorktreeModal` / `RemoveWorktreeModal` | `Ctrl+Alt+G`; worktree section ▸ Remove Worktree…, Inspector | branch `agent/<kind>-<yyyymmdd-hhmm>`, `.atlasterm.yaml` plan preview; dirty worktrees need *Force* |
+| Paste N lines? / OSC 52 / Update available | `PromptQueue` | multiline paste, `osc52-write`, `update-available` | FIFO; the prompted pane's input is held until it resolves |
 
 ---
 

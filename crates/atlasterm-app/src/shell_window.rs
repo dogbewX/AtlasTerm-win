@@ -903,6 +903,7 @@ mod imp {
                 ModalEffect::Quit => {
                     // Zero spawns: no pane is created before the gate is accepted.
                     self.quitting = true;
+                    self.close_aux_windows();
                     atlasterm_win::shell_ui::post_quit(0);
                 }
                 ModalEffect::PickFolder(purpose) => {
