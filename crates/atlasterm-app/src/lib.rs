@@ -15,6 +15,7 @@ pub mod registry_commands;
 pub mod session_manager;
 pub mod sessions_window;
 pub mod settings_commands;
+pub mod settings_window;
 pub mod shell_layout;
 pub mod shell_model;
 pub mod shell_window;

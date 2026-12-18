@@ -27,6 +27,8 @@ pub struct LaunchState {
     pub default_folder: String,
     pub default_folder_missing: bool,
     pub home: String,
+    /// The first-launch Default Folder prompt is still due (shown after the EULA).
+    pub needs_folder_prompt: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -56,6 +58,7 @@ pub(crate) fn launch_state(state: &AppState) -> LaunchState {
         default_folder: res.path,
         default_folder_missing: res.is_missing,
         home: home.display().to_string(),
+        needs_folder_prompt: needs_prompt,
     }
 }
 
@@ -155,7 +158,18 @@ pub fn config_update(
         .config
         .apply_patch(&patch)
         .map_err(|err| err.to_string())?;
+    apply_config_effects(ui, state, &before, &cfg);
+    Ok(cfg)
+}
 
+/// Applies the live side effects of a config write (default shell, history pruning, window
+/// theme) and broadcasts `config-changed` so every window re-reads its preferences.
+pub(crate) fn apply_config_effects(
+    ui: &Arc<dyn UiEventSink>,
+    state: &AppState,
+    before: &AppConfig,
+    cfg: &AppConfig,
+) {
     if cfg.default_shell_id != before.default_shell_id {
         let _ = state
             .sessions
@@ -174,8 +188,7 @@ pub fn config_update(
     if cfg.appearance != before.appearance {
         apply_window_theme(ui.as_ref(), appearance_name(cfg.appearance));
     }
-    emit_config(ui.as_ref(), &cfg);
-    Ok(cfg)
+    emit_config(ui.as_ref(), cfg);
 }
 
 fn appearance_name(mode: AppearanceMode) -> &'static str {
@@ -273,9 +286,8 @@ fn settings_tab(tab: Option<&str>) -> &'static str {
     })
     .unwrap_or("general")
 }
-/// Opens (or focuses) the Settings window on `tab`. The native Settings window is not built
-/// yet (#046), so the request goes to the shell as a `settings-window-tab` event, which the
-/// shell treats as a placeholder hook.
+/// Opens (or raises) the native Settings window on `tab`: the request reaches the main window
+/// as a `settings-window-tab` event, which opens `settings_window` (one instance).
 pub fn open_settings_window(
     ui: &dyn UiEventSink,
     tab: Option<String>,

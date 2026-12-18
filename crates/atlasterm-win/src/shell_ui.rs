@@ -179,6 +179,12 @@ pub fn post_close(hwnd: isize) {
     win::post_close(hwnd);
 }
 
+/// Ends the UI thread's message loop (`PostQuitMessage(code)`). Used by the license gate's
+/// *Quit*, which must exit without the close-to-tray policy and before any pane spawns.
+pub fn post_quit(code: i32) {
+    win::post_quit(code);
+}
+
 /// Converts a client point in physical pixels to screen coordinates.
 pub fn client_to_screen(hwnd: isize, x: i32, y: i32) -> (i32, i32) {
     win::client_to_screen(hwnd, x, y)
@@ -191,7 +197,7 @@ mod win {
     use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::UI::WindowsAndMessaging::{
         FlashWindowEx, GetForegroundWindow, IsIconic, IsWindowVisible, PostMessageW,
-        SetWindowTextW, FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY, WM_CLOSE,
+        PostQuitMessage, SetWindowTextW, FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY, WM_CLOSE,
     };
 
     fn hwnd(h: isize) -> HWND {
@@ -230,6 +236,10 @@ mod win {
         }
     }
 
+    pub(super) fn post_quit(code: i32) {
+        unsafe { PostQuitMessage(code) };
+    }
+
     pub(super) fn client_to_screen(h: isize, x: i32, y: i32) -> (i32, i32) {
         let mut pt = POINT { x, y };
         unsafe {
@@ -247,6 +257,7 @@ mod win {
         false
     }
     pub(super) fn post_close(_h: isize) {}
+    pub(super) fn post_quit(_code: i32) {}
     pub(super) fn client_to_screen(_h: isize, x: i32, y: i32) -> (i32, i32) {
         (x, y)
     }

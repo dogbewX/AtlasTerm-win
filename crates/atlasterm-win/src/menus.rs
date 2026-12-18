@@ -44,6 +44,8 @@ pub enum MenuCommand {
     SetDefaultFolder,
     RevealInExplorer,
     RemoveSection,
+    /// Remove the right-clicked worktree section's git worktree (`Remove Worktree…`).
+    RemoveWorktree,
     // Shell
     LayoutSideBySide,
     LayoutStacked,
@@ -138,6 +140,7 @@ impl MenuCommand {
         Self::SaveAsCommand,
         Self::EditCommand,
         Self::DeleteCommand,
+        Self::RemoveWorktree,
     ];
 
     /// Stable Win32 menu item id (`WM_COMMAND` low word).
@@ -186,6 +189,7 @@ impl MenuCommand {
             Self::SetDefaultFolder => "Set Default Folder…",
             Self::RevealInExplorer => "Reveal in Explorer",
             Self::RemoveSection => "Remove Section…",
+            Self::RemoveWorktree => "Remove Worktree…",
             Self::LayoutSideBySide => "2 Side by Side",
             Self::LayoutStacked => "2 Stacked",
             Self::LayoutThreeColumns => "3 Columns",
@@ -338,6 +342,8 @@ pub struct MenuBarState {
     /// The right-clicked command row is a saved command (Edit / Delete) rather than a
     /// history row (Save as Command).
     pub command_row_saved: bool,
+    /// The right-clicked section is a git worktree (adds *Remove Worktree…*).
+    pub section_is_worktree: bool,
 }
 
 /// ` (N processes)` suffix for Stop Process labels; empty when nothing is running.
@@ -515,7 +521,10 @@ pub fn context_menu(kind: ContextMenuKind, state: &MenuBarState) -> Vec<MenuNode
             item(C::RevealInExplorer),
             MenuNode::Separator,
             item(C::RemoveSection),
-        ],
+        ]
+        .into_iter()
+        .chain(state.section_is_worktree.then(|| item(C::RemoveWorktree)))
+        .collect(),
         ContextMenuKind::SidebarSession => vec![
             item(C::OpenSession),
             item(C::RenameSession),
