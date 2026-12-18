@@ -128,3 +128,50 @@ mod eula {
         }
     }
 }
+
+mod eula_spec10 {
+    //! Spec 10 §1.1 / criterion 5: About lists the native acknowledgements, including `vt100`.
+    use atlasterm_core::eula::{ACKNOWLEDGEMENTS, EULA_TEXT};
+    use atlasterm_core::modals::about::AboutModal;
+
+    #[test]
+    fn acknowledgements_list_windows_rs_vt100_and_rusqlite() {
+        let rows: Vec<(&str, &str)> = ACKNOWLEDGEMENTS
+            .iter()
+            .map(|a| (a.name, a.licence))
+            .collect();
+        for expected in [
+            ("windows-rs", "MIT/Apache-2.0"),
+            ("vt100", "MIT"),
+            ("rusqlite", "MIT"),
+        ] {
+            assert!(
+                rows.contains(&expected),
+                "missing acknowledgement {expected:?} in {rows:?}"
+            );
+        }
+        let vt100 = ACKNOWLEDGEMENTS.iter().find(|a| a.name == "vt100").unwrap();
+        assert!(vt100.url.starts_with("https://"), "{}", vt100.url);
+    }
+
+    #[test]
+    fn acknowledgements_have_no_web_host_or_xterm_entries() {
+        let fw = concat!("ta", "uri");
+        for a in ACKNOWLEDGEMENTS {
+            for field in [a.name, a.licence, a.url] {
+                let lower = field.to_lowercase();
+                assert!(!lower.contains(fw), "stale entry {}", a.name);
+                assert!(!lower.contains("xterm"), "stale entry {}", a.name);
+            }
+        }
+    }
+
+    #[test]
+    fn about_modal_shows_name_version_eula_and_credits() {
+        let about = AboutModal::new();
+        assert_eq!(about.app_name(), atlasterm_core::APP_NAME);
+        assert_eq!(about.version(), atlasterm_core::VERSION);
+        assert_eq!(about.eula_text(), EULA_TEXT);
+        assert_eq!(about.acknowledgements(), ACKNOWLEDGEMENTS);
+    }
+}
