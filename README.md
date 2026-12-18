@@ -10,13 +10,19 @@ Built in pure **Rust + Win32 + Direct2D/DirectWrite** (no WebView) as the Window
 
 AtlasTerm ships under the Atlas Suite End User License Agreement ([crates/atlasterm-core/assets/eula/atlas-suite-eula.md](crates/atlasterm-core/assets/eula/atlas-suite-eula.md)), shown on first launch. Windows releases are published to AtlasSuite with `scripts/sync-suite.ps1`; see [docs/RELEASING.md](docs/RELEASING.md).
 
-## Prerequisites (Windows 10 1803+ / Windows 11)
+## Prerequisites
+
+**Running** AtlasTerm needs nothing beyond Windows 10 1809+ or Windows 11: the release zip and installer contain only
+`AtlasTerm.exe` and `atlas.exe`, which link the VC++ runtime statically and import only Windows system DLLs.
+
+**Building** from source needs only Rust and the MSVC Build Tools:
 
 1. **Rust toolchain (MSVC target):**
    ```powershell
    winget install Rustlang.Rustup
    ```
-2. **Visual Studio 2022 C++ Build Tools** (Desktop development with C++ + Windows 11 SDK):
+2. **Visual Studio 2022 C++ Build Tools** (Desktop development with C++ + Windows 11 SDK; the SDK's `rc.exe`
+   embeds the icon and application manifest):
    ```powershell
    winget install Microsoft.VisualStudio.2022.BuildTools
    ```
@@ -39,6 +45,9 @@ cargo run -p atlasterm-app
 
 # Run the standalone CLI
 cargo run -p atlas-cli -- --help
+
+# Portable release zip (dist\AtlasTerm-<version>-win-x64.zip) without publishing or the installer
+pwsh -NoProfile -File scripts/release.ps1 -SkipPublish -SkipInstaller
 ```
 
 ## Workspace Layout
@@ -48,7 +57,10 @@ cargo run -p atlas-cli -- --help
 │   ├── atlasterm-core/   # Pure Rust domain logic: sessions, manifests, detection, SQLite, RPC, CLI parser
 │   ├── atlasterm-win/    # Windows OS adapters: ConPTY, Toolhelp32/PEB process tree, Job Objects, Named Pipes
 │   ├── atlas-cli/        # Standalone `atlas.exe` CLI & agent hook entrypoint
-│   └── atlasterm-app/    # AtlasTerm.exe: native Win32 + Direct2D shell, keymap, tray, notifications
-├── docs/                 # Architecture, build plan, and spec parity mapping
-└── resources/            # App icons and branding assets
+│   └── atlasterm-app/    # AtlasTerm.exe: native Win32 + Direct2D shell, keymap, tray, notifications;
+│                         # build.rs embeds icons/icon.ico + AtlasTerm.manifest (PerMonitorV2) via rc.exe
+├── docs/                 # Architecture, build plan, spec parity mapping, releasing
+├── installer/            # Inno Setup 6 script (AtlasTerm.exe + atlas.exe)
+├── scripts/              # check.ps1, release.ps1, sync-suite.ps1
+└── resources/            # Icon source art
 ```

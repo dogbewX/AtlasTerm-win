@@ -20,7 +20,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::pty_protocol::{
+use crate::pane_events::{
     InFlightCredit, PaneEvent, BATCH_FLUSH_INTERVAL, BATCH_MAX_BYTES, MAX_IN_FLIGHT_BYTES,
     RESIZE_DEBOUNCE_INTERVAL,
 };

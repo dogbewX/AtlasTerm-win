@@ -5,7 +5,8 @@
 //! `PATH` registration, the native Win32 clipboard, the `HMENU` menu bar and
 //! context menus (`menus`), the `Shell_NotifyIconW` tray icon (`tray`), plus the native Win32 +
 //! Direct2D/DirectWrite window host and painters (`d2d_window`, `d2d_painter`,
-//! `terminal_painter`).
+//! `terminal_painter`), IMM32 IME composition placement (`ime`) and main-window placement
+//! persistence (`window_placement`).
 
 pub mod clipboard;
 pub mod conpty;
@@ -16,6 +17,7 @@ pub mod d2d_window;
 pub mod git_probe;
 pub mod git_runner;
 pub mod http_fetch;
+pub mod ime;
 pub mod menus;
 pub mod path_install;
 pub mod pipe_client;
@@ -29,6 +31,7 @@ pub mod sound;
 pub mod terminal_painter;
 pub mod toast;
 pub mod tray;
+pub mod window_placement;
 pub mod worktree_fs;
 
 use std::path::PathBuf;

@@ -3,6 +3,7 @@ name = "atlasterm-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "AtlasTerm for Windows desktop application"
 
 [lib]
@@ -24,3 +25,6 @@ tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 vt100.workspace = true
+
+[build-dependencies]
+embed-resource = "2"

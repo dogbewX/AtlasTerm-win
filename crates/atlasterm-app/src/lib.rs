@@ -9,8 +9,8 @@ pub mod integration_commands;
 pub mod keymap;
 pub mod modal_layer;
 pub mod notifications;
+pub mod pane_events;
 pub mod pane_host;
-pub mod pty_protocol;
 pub mod registry_commands;
 pub mod session_manager;
 pub mod sessions_window;
@@ -46,7 +46,7 @@ use pane_host::{
     CommandLogSink, PaneEventSink, PaneExitSink, PaneRegistry, PaneSpawnRequest,
     PaneSpawnResponse,
 };
-use pty_protocol::PaneEvent;
+use pane_events::PaneEvent;
 use serde::Serialize;
 use session_manager::{SessionManager, SessionStatePayload};
 use std::collections::HashMap;

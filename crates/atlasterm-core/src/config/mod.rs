@@ -14,8 +14,10 @@ use crate::notify::{NotificationStyle, DEFAULT_DELAY_MS, MAX_DELAY_MS};
 use crate::theme::AppearanceMode;
 
 pub mod store;
+pub mod window_placement;
 
 pub use store::{ConfigPatchError, ConfigStore};
+pub use window_placement::{MonitorLayout, ScreenRect, WindowPlacementConfig};
 
 pub const DEFAULT_TERMINAL_THEME: &str = "match";
 pub const DEFAULT_FONT_FAMILY: &str = "Cascadia Mono, Consolas, monospace";
@@ -32,6 +34,7 @@ pub const RUST_OWNED_KEYS: &[&str] = &[
     "offered_integrations",
     "update_last_check_unix",
     "agent_launch_overrides",
+    "window_placement",
 ];
 
 /// Where a selection copy or middle-click paste goes.
@@ -146,6 +149,9 @@ pub struct AppConfig {
     pub sound_muted_agents: Vec<String>,
     #[serde(default)]
     pub keep_running_in_tray: bool,
+    /// Last main-window bounds; `None` until the window is first moved, resized or closed.
+    #[serde(default)]
+    pub window_placement: Option<WindowPlacementConfig>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -205,6 +211,7 @@ impl Default for AppConfig {
             sound_enabled: true,
             sound_muted_agents: Vec::new(),
             keep_running_in_tray: false,
+            window_placement: None,
             extra: Map::new(),
         }
     }

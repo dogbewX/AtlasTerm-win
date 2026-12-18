@@ -1,6 +1,7 @@
 #!/usr/bin/env pwsh
 # Builds AtlasTerm for Windows portable release archive + Inno Setup installer (AtlasTerm.exe + atlas.exe + bundled agent hooks).
-# Emits aiFactory step markers (::step / ::step-done / ::step-skipped) for tests, build, sign, package, tag, publish and sync.
+# Emits aiFactory step markers (::step / ::step-done / ::step-skipped) for tests, build, verify, sign, package, tag, publish and sync.
+# The verify step fails the release when either exe exceeds its size budget or imports a non-system DLL.
 # Skips the tests step when $env:AIFACTORY_SUITE_PASSED_SHA equals the current HEAD.
 param(
     [string]$Version = '',
@@ -78,6 +79,89 @@ function Invoke-SignTool([string]$FilePath) {
     return $true
 }
 
+# --- binary verification ---
+# The release ships two self-contained exes. Each must stay within its size budget and import
+# only system DLLs that exist on every Windows 10 1809+ install.
+$MaxBinaryBytes = @{
+    'AtlasTerm.exe' = 24MB
+    'atlas.exe'     = 8MB
+}
+$AllowedSystemDlls = @(
+    'kernel32.dll', 'user32.dll', 'gdi32.dll', 'd2d1.dll', 'dwrite.dll', 'dwmapi.dll',
+    'shell32.dll', 'ole32.dll', 'winhttp.dll', 'advapi32.dll', 'imm32.dll', 'ntdll.dll',
+    # Emitted by the Rust standard library / windows crate rather than by app code:
+    'bcryptprimitives.dll', # std's ProcessPrng (HashMap seeds, random ids)
+    'oleaut32.dll',         # BSTR/VARIANT marshalling for COM and the WinRT toast API
+    'winmm.dll'             # PlaySoundW for notification sounds
+)
+# API-set forwarders and the Universal CRT (both part of Windows 10+). The VC++ runtime
+# (vcruntime140.dll) is linked statically by the crates' build.rs (hybrid CRT), so it must not
+# appear here: importing it would make the VC++ redistributable a runtime prerequisite.
+$AllowedDllPatterns = @('api-ms-win-*.dll', 'ext-ms-win-*.dll', 'ucrtbase.dll')
+
+# Lists the DLLs a PE file imports (regular and delay-load import tables).
+function Get-PeImportedDlls([string]$Path) {
+    $b = [System.IO.File]::ReadAllBytes($Path)
+    if ($b.Length -lt 64 -or [BitConverter]::ToUInt16($b, 0) -ne 0x5A4D) { throw "$Path is not a PE file" }
+    $pe = [BitConverter]::ToInt32($b, 0x3C)
+    if ([BitConverter]::ToUInt32($b, $pe) -ne 0x4550) { throw "$Path has no PE signature" }
+    $coff = $pe + 4
+    $nSections = [BitConverter]::ToUInt16($b, $coff + 2)
+    $optSize = [BitConverter]::ToUInt16($b, $coff + 16)
+    $opt = $coff + 20
+    $magic = [BitConverter]::ToUInt16($b, $opt)
+    $dirBase = if ($magic -eq 0x20B) { $opt + 112 } else { $opt + 96 }
+    $secBase = $opt + $optSize
+    $toOffset = {
+        param([uint32]$rva)
+        for ($i = 0; $i -lt $nSections; $i++) {
+            $s = $secBase + 40 * $i
+            $va = [BitConverter]::ToUInt32($b, $s + 12)
+            $vs = [Math]::Max([BitConverter]::ToUInt32($b, $s + 8), [BitConverter]::ToUInt32($b, $s + 16))
+            if ($rva -ge $va -and $rva -lt $va + $vs) { return [int64]($rva - $va + [BitConverter]::ToUInt32($b, $s + 20)) }
+        }
+        throw ("RVA 0x{0:X} is outside every section" -f $rva)
+    }
+    $readName = {
+        param([int64]$off)
+        $end = $off
+        while ($b[$end] -ne 0) { $end++ }
+        [System.Text.Encoding]::ASCII.GetString($b, $off, $end - $off)
+    }
+    $names = New-Object System.Collections.Generic.List[string]
+    foreach ($dir in @(@{ Index = 1; Size = 20; NameAt = 12 }, @{ Index = 13; Size = 32; NameAt = 4 })) {
+        $rva = [BitConverter]::ToUInt32($b, $dirBase + 8 * $dir.Index)
+        if ($rva -eq 0) { continue }
+        $off = & $toOffset $rva
+        while ($true) {
+            $nameRva = [BitConverter]::ToUInt32($b, $off + $dir.NameAt)
+            if ($nameRva -eq 0) { break }
+            $names.Add((& $readName (& $toOffset $nameRva)).ToLowerInvariant())
+            $off += $dir.Size
+        }
+    }
+    $names | Sort-Object -Unique
+}
+
+function Test-ReleaseBinary([string]$Path) {
+    $name = Split-Path -Leaf $Path
+    $size = (Get-Item -LiteralPath $Path).Length
+    $max = $MaxBinaryBytes[$name]
+    if ($null -eq $max) { throw "no size budget for $name" }
+    if ($size -le 64KB -or $size -gt $max) {
+        throw ("{0} is {1:N0} bytes; expected 64 KB..{2:N0} bytes" -f $name, $size, $max)
+    }
+    $dlls = @(Get-PeImportedDlls $Path)
+    $bad = @($dlls | Where-Object {
+        $dll = $_
+        ($AllowedSystemDlls -notcontains $dll) -and -not ($AllowedDllPatterns | Where-Object { $dll -like $_ })
+    })
+    Write-Output ("{0}: {1:N0} bytes; imports {2}" -f $name, $size, ($dlls -join ', '))
+    if ($bad.Count -gt 0) {
+        throw "$name imports DLLs outside the allowed system set: $($bad -join ', ')"
+    }
+}
+
 # --- tests ---
 Write-Output '::step tests'
 $headSha = (git -C $repoRoot rev-parse HEAD 2>$null)
@@ -111,6 +195,12 @@ try {
         Copy-Item $hooksSrc (Join-Path $stageDir 'hooks') -Recurse -Force
     }
     Write-Output '::step-done build'
+
+    # --- verify ---
+    Write-Output '::step verify'
+    Test-ReleaseBinary (Join-Path $stageDir 'AtlasTerm.exe')
+    Test-ReleaseBinary (Join-Path $stageDir 'atlas.exe')
+    Write-Output '::step-done verify'
 
     # --- sign ---
     Write-Output '::step sign'
