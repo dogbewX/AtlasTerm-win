@@ -846,7 +846,7 @@ mod tests {
                 FakeFs::default()
                     .with_file(
                         r"C:\fake\repo\.atlasterm.yaml",
-                        "worktree:\n  copy: [\".env\"]\n  setup: \"npm ci\"\n  env:\n    FOO: \"bar\"\n",
+                        "worktree:\n  copy: [\".env\"]\n  setup: \"yarn install\"\n  env:\n    FOO: \"bar\"\n",
                     )
                     .with_file(r"C:\fake\repo\.env", "SECRET=1\n"),
             );
@@ -958,14 +958,14 @@ mod tests {
         assert_eq!(panes[0].id, res.pane_id);
         let state = ws.worktree_bootstrap.as_ref().expect("bootstrap state");
         assert_eq!(state.env.get("FOO").map(String::as_str), Some("bar"));
-        assert_eq!(state.setup.as_deref(), Some("npm ci"));
+        assert_eq!(state.setup.as_deref(), Some("yarn install"));
         assert_eq!(state.copied, 1);
 
         let manifests = atlasterm_core::agents::bundled_manifests().unwrap();
         let claude = manifests.iter().find(|m| m.id == "claude").unwrap();
         let style = ShellQuotingStyle::PowerShell;
         let launch = build_launch_command(claude, style);
-        let expected = sequence_commands(style, &["npm ci", &launch]);
+        let expected = sequence_commands(style, &["yarn install", &launch]);
         let sent = h.commands.lock().unwrap().clone();
         assert_eq!(sent, vec![(res.pane_id.clone(), expected)]);
     }

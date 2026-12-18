@@ -5,5 +5,5 @@ worktree:
     - node_modules      # shared, never copied
     - 'target'
     - ".build"
-  setup: "npm ci"
+  setup: "yarn install"
   env:   { ATLASTERM_WORKTREE: "1", MODE: 'dev' }

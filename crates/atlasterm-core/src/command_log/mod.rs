@@ -172,8 +172,8 @@ mod tests {
             "git status\n  git diff"
         );
         assert_eq!(
-            SelectionToCommand::strip("❯ npm run build"),
-            "npm run build"
+            SelectionToCommand::strip("❯ yarn build"),
+            "yarn build"
         );
         assert_eq!(
             SelectionToCommand::default_name("\n  cargo clippy --workspace --all-targets -- -D warnings\n"),

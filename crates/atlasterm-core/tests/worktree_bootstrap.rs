@@ -35,7 +35,7 @@ fn mini_yaml_parses_brief_example() {
         .filter_map(YamlValue::as_str)
         .collect();
     assert_eq!(copy, vec![".env", ".env.local", "config/local.json"]);
-    assert_eq!(wt.get("setup").and_then(YamlValue::as_str), Some("npm ci"));
+    assert_eq!(wt.get("setup").and_then(YamlValue::as_str), Some("yarn install"));
     assert_eq!(
         wt.get("env")
             .and_then(|e| e.get("MODE"))
@@ -49,7 +49,7 @@ fn config_from_brief_example() {
     let config = parse(&fixture("atlasterm_example.yaml")).unwrap();
     assert_eq!(config.copy, vec![".env", ".env.local", "config/local.json"]);
     assert_eq!(config.link, vec!["node_modules", "target", ".build"]);
-    assert_eq!(config.setup.as_deref(), Some("npm ci"));
+    assert_eq!(config.setup.as_deref(), Some("yarn install"));
     assert_eq!(
         config.env.get("ATLASTERM_WORKTREE").map(String::as_str),
         Some("1")
@@ -106,8 +106,8 @@ fn mini_yaml_rejects_duplicate_keys() {
 #[test]
 fn unknown_worktree_keys_warn() {
     let config =
-        parse("worktree:\n  setup: npm ci\n  globs: [\"*.x\"]\n  hooks:\n    pre: a\n").unwrap();
-    assert_eq!(config.setup.as_deref(), Some("npm ci"));
+        parse("worktree:\n  setup: yarn install\n  globs: [\"*.x\"]\n  hooks:\n    pre: a\n").unwrap();
+    assert_eq!(config.setup.as_deref(), Some("yarn install"));
     assert_eq!(config.warnings.len(), 2, "{:?}", config.warnings);
     assert!(config.warnings.iter().any(|w| w.contains("globs")));
     assert!(config.warnings.iter().any(|w| w.contains("hooks")));
@@ -122,14 +122,14 @@ description: long text
 : explicit value
 weird: !!tag [unclosed
 worktree:
-  setup: npm ci
+  setup: yarn install
   copy:
     - .env
 trailing: |
   block
 ";
     let config = parse(text).unwrap();
-    assert_eq!(config.setup.as_deref(), Some("npm ci"));
+    assert_eq!(config.setup.as_deref(), Some("yarn install"));
     assert_eq!(config.copy, vec![".env"]);
     // Tabs outside the worktree block are not our concern either.
     assert!(parse("other:\n\tx: 1\nworktree:\n  setup: a\n").is_some());
@@ -295,7 +295,7 @@ fn plan_skips_missing_and_existing_and_carries_setup() {
             "exists".into(),
         ],
         link: vec!["node_modules".into(), "target".into()],
-        setup: Some("npm ci".into()),
+        setup: Some("yarn install".into()),
         ..BootstrapConfig::default()
     };
     let plan = plan(Path::new(ROOT), Path::new(WT), &config, &fs);
@@ -326,7 +326,7 @@ fn plan_skips_missing_and_existing_and_carries_setup() {
                 path: "target".into(),
                 reason: SkipReason::SourceMissing,
             },
-            BootstrapAction::Setup("npm ci".into()),
+            BootstrapAction::Setup("yarn install".into()),
         ]
     );
     assert!(fs.writes().is_empty(), "plan never writes");
@@ -444,7 +444,7 @@ fn apply_never_overwrites_and_counts_match() {
                 path: r"..\x".into(),
                 reason: SkipReason::EscapesRepo,
             },
-            BootstrapAction::Setup("npm ci".into()),
+            BootstrapAction::Setup("yarn install".into()),
         ],
     };
     let report = apply(&plan, &fs);
@@ -455,7 +455,7 @@ fn apply_never_overwrites_and_counts_match() {
         .skipped
         .iter()
         .any(|s| s.path == "taken" && s.reason == SkipReason::DestinationExists));
-    assert_eq!(report.setup.as_deref(), Some("npm ci"));
+    assert_eq!(report.setup.as_deref(), Some("yarn install"));
     assert!(report.failed.is_empty());
     assert!(!fs.written_paths().contains(&key(Path::new(r"C:\w\taken"))));
     assert_eq!(
@@ -520,24 +520,24 @@ fn unlink_removes_only_reparse_points() {
 #[test]
 fn sequence_commands_per_shell() {
     assert_eq!(
-        sequence_commands(ShellQuotingStyle::PowerShell, &["npm ci", "claude"]),
-        "npm ci; claude"
+        sequence_commands(ShellQuotingStyle::PowerShell, &["yarn install", "claude"]),
+        "yarn install; claude"
     );
     assert_eq!(
-        sequence_commands(ShellQuotingStyle::Cmd, &["npm ci", "claude"]),
-        "npm ci & claude"
+        sequence_commands(ShellQuotingStyle::Cmd, &["yarn install", "claude"]),
+        "yarn install & claude"
     );
     assert_eq!(
-        sequence_commands(ShellQuotingStyle::Posix, &["npm ci", "claude"]),
-        "npm ci; claude"
+        sequence_commands(ShellQuotingStyle::Posix, &["yarn install", "claude"]),
+        "yarn install; claude"
     );
     assert_eq!(
         sequence_commands(ShellQuotingStyle::PowerShell, &["", "claude", "  "]),
         "claude"
     );
     assert_eq!(
-        sequence_commands(ShellQuotingStyle::Cmd, &["npm ci", ""]),
-        "npm ci"
+        sequence_commands(ShellQuotingStyle::Cmd, &["yarn install", ""]),
+        "yarn install"
     );
     assert_eq!(sequence_commands(ShellQuotingStyle::Posix, &[]), "");
 }

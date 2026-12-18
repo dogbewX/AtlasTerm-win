@@ -324,7 +324,7 @@ mod tests {
     fn eula_info_lists_acknowledgements() {
         let info = eula_info();
         assert_eq!(info.version, EULA_VERSION);
-        assert_eq!(info.acknowledgements.len(), 4);
+        assert_eq!(info.acknowledgements.len(), ACKNOWLEDGEMENTS.len());
         assert!(!info.text.is_empty());
     }
 }

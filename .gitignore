@@ -3,13 +3,7 @@
 **/*.rs.bk
 *.pdb
 
-# Node / Vite / UI
-ui/node_modules/
-ui/dist/
-ui/.vite/
-*.tsbuildinfo
-
-# Tauri & release build artifacts
+# Release build artifacts
 crates/atlasterm-app/gen/
 crates/atlasterm-app/target/
 dist/

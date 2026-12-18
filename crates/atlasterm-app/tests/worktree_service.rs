@@ -321,7 +321,7 @@ worktree:
     - .env
   link:
     - node_modules
-  setup: npm install
+  setup: yarn install
   env:
     PORT: \"3100\"
     APP_MODE: dev
@@ -574,7 +574,7 @@ fn worktree_service_create_bootstraps_and_opens_section_with_one_pane() {
         .expect("worktree_bootstrap stored");
     assert_eq!(state.env.get("PORT").map(String::as_str), Some("3100"));
     assert_eq!(state.env.get("APP_MODE").map(String::as_str), Some("dev"));
-    assert_eq!(state.setup.as_deref(), Some("npm install"));
+    assert_eq!(state.setup.as_deref(), Some("yarn install"));
     assert_eq!(state.copied, 1);
     assert_eq!(state.linked, vec!["node_modules".to_string()]);
     assert_eq!(state.skipped, 0);
@@ -592,20 +592,20 @@ fn worktree_service_create_bootstraps_and_opens_section_with_one_pane() {
     assert_eq!(report.copied, vec![".env".to_string()]);
     assert_eq!(report.linked.len(), 1);
     assert_eq!(report.linked[0].path, "node_modules");
-    assert_eq!(report.setup.as_deref(), Some("npm install"));
+    assert_eq!(report.setup.as_deref(), Some("yarn install"));
     assert!(fs.exists(&expected_dest.join(".env")));
     assert!(fs.has_link(&expected_dest.join("node_modules").to_string_lossy()));
 
     // Exactly one auto-command: sequence_commands(style, [setup, launch]).
     let expected = sequence_commands(
         ShellQuotingStyle::PowerShell,
-        &["npm install", &claude_launch(ShellQuotingStyle::PowerShell)],
+        &["yarn install", &claude_launch(ShellQuotingStyle::PowerShell)],
     );
     let sent = sent.lock().unwrap().clone();
     assert_eq!(sent.len(), 1, "exactly one auto-command: {sent:?}");
     assert_eq!(sent[0].0, resp.pane_id);
     assert_eq!(sent[0].1, expected);
-    assert!(sent[0].1.starts_with("npm install; "));
+    assert!(sent[0].1.starts_with("yarn install; "));
 
     // Order: git worktree add happens before any bootstrap fs change and the auto-command.
     let log = snapshot_events(&ev);
@@ -640,12 +640,12 @@ fn worktree_service_create_cmd_shell_chains_with_ampersand() {
 
     let expected = sequence_commands(
         ShellQuotingStyle::Cmd,
-        &["npm install", &claude_launch(ShellQuotingStyle::Cmd)],
+        &["yarn install", &claude_launch(ShellQuotingStyle::Cmd)],
     );
     let sent = sent.lock().unwrap().clone();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].1, expected);
-    assert!(sent[0].1.starts_with("npm install & "));
+    assert!(sent[0].1.starts_with("yarn install & "));
 }
 
 #[test]
@@ -671,7 +671,7 @@ fn worktree_service_create_setup_only_sends_setup() {
         .expect("create succeeds");
 
     let sent = sent.lock().unwrap().clone();
-    assert_eq!(sent, vec![(resp.pane_id.clone(), "npm install".to_string())]);
+    assert_eq!(sent, vec![(resp.pane_id.clone(), "yarn install".to_string())]);
 }
 
 #[test]

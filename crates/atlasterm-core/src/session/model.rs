@@ -1893,7 +1893,7 @@ mod tests {
         env.insert("PORT".to_string(), "8170".to_string());
         WorktreeBootstrapState {
             env,
-            setup: Some("npm ci".to_string()),
+            setup: Some("yarn install".to_string()),
             copied: 2,
             linked: vec!["node_modules".to_string()],
             skipped: 0,
@@ -1936,7 +1936,7 @@ mod tests {
         let json = serde_json::to_value(model.session()).expect("serialize");
         let state = &json["workspaces"][0]["worktreeBootstrap"];
         assert_eq!(state["env"]["PORT"], "8170");
-        assert_eq!(state["setup"], "npm ci");
+        assert_eq!(state["setup"], "yarn install");
         assert_eq!(state["copied"], 2);
         assert_eq!(state["linked"][0], "node_modules");
         assert_eq!(state["skipped"], 0);
