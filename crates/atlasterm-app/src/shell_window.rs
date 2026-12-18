@@ -1280,6 +1280,8 @@ mod imp {
                     };
                     self.set_notice(text);
                 }
+                "sessions-window-params" | "settings-window-tab" | "show-about"
+                    if self.first_run.current().is_some() => {}
                 "sessions-window-params" => {
                     let params: SessionsWindowParams =
                         serde_json::from_value(payload).unwrap_or_default();
@@ -2466,6 +2468,12 @@ mod imp {
             match outcome {
                 TrayOutcome::None => {}
                 TrayOutcome::ShowWindow => restore_window(hwnd),
+                TrayOutcome::NewAgent | TrayOutcome::OpenSettings
+                    if self.first_run.current().is_some() =>
+                {
+                    // First-run gates block the shell until they are answered.
+                    restore_window(hwnd);
+                }
                 TrayOutcome::NewAgent => {
                     restore_window(hwnd);
                     self.exec(ShellCommand::NewAgent);

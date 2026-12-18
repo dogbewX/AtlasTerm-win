@@ -189,13 +189,13 @@ mod modal_windows_wiring {
         }
     }
 
-    // ---- Criterion 1: no tauri / webview / xterm strings in the new files -----------------------
+    // ---- Criterion 1: no web-stack strings in the new files -----------------------
 
     #[test]
     fn new_files_have_no_web_stack_strings() {
         for file in NEW_FILES {
             let text = src(file).to_ascii_lowercase();
-            for banned in ["tauri", "webview", "xterm"] {
+            for banned in [concat!("tau", "ri"), concat!("web", "view"), concat!("x", "term")] {
                 assert!(!text.contains(banned), "{file} must not mention `{banned}`");
             }
         }

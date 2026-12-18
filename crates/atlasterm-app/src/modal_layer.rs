@@ -72,6 +72,17 @@ pub enum Modal {
     RemoveWorktree(RemoveWorktreeModal),
 }
 
+impl Modal {
+    /// `true` for the first-run gates, which only Agree/Quit or the step's own
+    /// controls may leave.
+    pub fn is_first_run(&self) -> bool {
+        matches!(
+            self,
+            Modal::LicenseGate(_) | Modal::DefaultFolder(_) | Modal::IntegrationOffer(_)
+        )
+    }
+}
+
 /// What a control does when clicked or activated with Enter / Space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModalAction {
@@ -289,7 +300,12 @@ impl ModalLayer {
     // ------------------------------------------------------------------ state
 
     /// Opens `modal` (replacing any user modal; prompts stay queued underneath).
+    /// A first-run gate (license, default folder, integration offer) is only
+    /// replaced by the next first-run step, never by another modal.
     pub fn open(&mut self, modal: Modal) {
+        if self.is_first_run() && !modal.is_first_run() {
+            return;
+        }
         self.fields = match &modal {
             Modal::NewSection(m) => vec![TextInputState::single_line(m.name())],
             Modal::NewAgent(m) => vec![
@@ -337,6 +353,12 @@ impl ModalLayer {
     /// `true` while any card is shown (the shell routes all input here).
     pub fn is_open(&self) -> bool {
         self.modal.is_some() || !self.prompts.is_empty()
+    }
+
+    /// `true` while a first-run gate (license, default folder, integration
+    /// offer) is up.
+    pub fn is_first_run(&self) -> bool {
+        self.modal.as_ref().is_some_and(Modal::is_first_run)
     }
 
     /// `true` while the license gate is up.
@@ -1385,6 +1407,22 @@ mod tests {
         assert!(layer.is_license_gate());
         assert_eq!(layer.activate(ModalAction::Agree), ModalEffect::EulaAccepted);
         assert!(!layer.is_open());
+    }
+
+    #[test]
+    fn first_run_gates_are_not_replaced_by_other_modals() {
+        let mut layer = ModalLayer::new();
+        layer.open(Modal::LicenseGate(LicenseGate::new(300.0)));
+        layer.open(Modal::NewSection(NewSectionModal::new(r"C:\Users\me")));
+        layer.open(Modal::About(AboutModal::new()));
+        assert!(layer.is_license_gate(), "the gate stays up");
+        layer.open(Modal::DefaultFolder(DefaultFolderModal::new(r"C:\Users\me")));
+        assert!(matches!(layer.modal(), Some(Modal::DefaultFolder(_))), "next step replaces it");
+        layer.open(Modal::About(AboutModal::new()));
+        assert!(matches!(layer.modal(), Some(Modal::DefaultFolder(_))));
+        layer.close();
+        layer.open(Modal::About(AboutModal::new()));
+        assert!(matches!(layer.modal(), Some(Modal::About(_))));
     }
 
     #[test]
