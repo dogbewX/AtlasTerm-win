@@ -1,10 +1,11 @@
 //! Pure-Rust view model for the native Sessions window (spec 10 §2, `Ctrl+Alt+H`).
 //!
 //! The window (`atlasterm-app::sessions_window`) loads rows from `SessionRegistry` /
-//! `CommandLogStore`, hands them to [`SessionsViewModel`], forwards toolbar, table and menu input
-//! as [`SessionsIntent`]s and acts on the returned [`SessionsOutcome`]. Filtering, sorting,
-//! slot-pick rules and the Commands tab ordering all live here so they are tested headlessly.
-//! Time is injected through [`ScopeClock`]; nothing here reads the system clock.
+//! `CommandLogStore`, passes them to [`SessionsView::rows`] / [`CommandsView::rows`], forwards
+//! toolbar and header input to the setters and acts on the returned [`SessionAction`] /
+//! [`PickOutcome`]. Filtering, sorting, slot-pick rules and the Commands tab ordering all live
+//! here so they are tested headlessly. Time is injected through [`TimeContext`]; nothing here
+//! reads the system clock.
 
 use std::cmp::Ordering;
 
@@ -94,33 +95,33 @@ impl Scope {
     }
 
     /// Lower bound on `last_active_at`, if any.
-    pub fn since(self, clock: &ScopeClock) -> Option<f64> {
+    pub fn since(self, time: &TimeContext) -> Option<f64> {
         match self {
             Self::Open | Self::All => None,
-            Self::Today => Some(clock.start_of_today),
-            Self::SevenDays => Some(clock.now - 7.0 * DAY_SECS),
-            Self::ThirtyDays => Some(clock.now - 30.0 * DAY_SECS),
+            Self::Today => Some(time.start_of_today),
+            Self::SevenDays => Some(time.now - 7.0 * DAY_SECS),
+            Self::ThirtyDays => Some(time.now - 30.0 * DAY_SECS),
         }
     }
 
     /// Whether `record` falls inside this scope.
-    pub fn includes(self, record: &SessionRecord, clock: &ScopeClock) -> bool {
+    pub fn includes(self, record: &SessionRecord, time: &TimeContext) -> bool {
         match self {
             Self::Open => record.is_open(),
-            _ => self.since(clock).is_none_or(|t| record.last_active_at >= t),
+            _ => self.since(time).is_none_or(|t| record.last_active_at >= t),
         }
     }
 }
 
 /// Injected time for scope filters and relative timestamps (Unix seconds).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ScopeClock {
+pub struct TimeContext {
     pub now: f64,
     /// Local midnight of the current day.
     pub start_of_today: f64,
 }
 
-impl ScopeClock {
+impl TimeContext {
     pub fn new(now: f64, start_of_today: f64) -> Self {
         Self {
             now,
@@ -143,7 +144,7 @@ pub struct SessionFilter {
 }
 
 impl SessionFilter {
-    pub fn matches(&self, record: &SessionRecord, clock: &ScopeClock) -> bool {
+    pub fn matches(&self, record: &SessionRecord, time: &TimeContext) -> bool {
         if let Some(kind) = &self.agent {
             if !record.agent_kind.eq_ignore_ascii_case(kind) {
                 return false;
@@ -157,7 +158,7 @@ impl SessionFilter {
         if self.resumable_only && !record.is_resumable() {
             return false;
         }
-        if !self.scope.includes(record, clock) {
+        if !self.scope.includes(record, time) {
             return false;
         }
         matches_search(record, &self.search)
@@ -199,7 +200,7 @@ pub fn display_title(record: &SessionRecord) -> String {
 // ------------------------------------------------------------------ table
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SortColumn {
+pub enum Column {
     Agent,
     Title,
     Workspace,
@@ -212,9 +213,9 @@ pub enum SortColumn {
     Panel,
 }
 
-impl SortColumn {
+impl Column {
     /// Columns in display order; `Panel` only when enabled.
-    pub fn columns(show_panel: bool) -> Vec<SortColumn> {
+    pub fn columns(show_panel: bool) -> Vec<Column> {
         let mut cols = vec![
             Self::Agent,
             Self::Title,
@@ -244,34 +245,26 @@ impl SortColumn {
             Self::Panel => "Panel",
         }
     }
-
-    /// Text columns sort A→Z first; time and flag columns newest/true first.
-    pub fn default_ascending(self) -> bool {
-        matches!(
-            self,
-            Self::Agent | Self::Title | Self::Workspace | Self::Branch | Self::State | Self::Panel
-        )
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SortSpec {
-    pub column: SortColumn,
+    pub column: Column,
     pub ascending: bool,
 }
 
 impl Default for SortSpec {
     fn default() -> Self {
         Self {
-            column: SortColumn::LastActive,
+            column: Column::LastActive,
             ascending: false,
         }
     }
 }
 
 impl SortSpec {
-    /// Header click: the same column flips direction, another column starts at its default.
-    pub fn clicked(self, column: SortColumn) -> Self {
+    /// Header click: the same column flips direction, another column starts ascending.
+    pub fn clicked(self, column: Column) -> Self {
         if self.column == column {
             Self {
                 column,
@@ -280,7 +273,7 @@ impl SortSpec {
         } else {
             Self {
                 column,
-                ascending: column.default_ascending(),
+                ascending: true,
             }
         }
     }
@@ -311,18 +304,18 @@ pub fn compare_sessions(a: &SessionRecord, b: &SessionRecord, sort: SortSpec) ->
         return open;
     }
     let by = match sort.column {
-        SortColumn::Agent => cmp_text(&a.agent_kind, &b.agent_kind),
-        SortColumn::Title => cmp_text(&display_title(a), &display_title(b)),
-        SortColumn::Workspace => cmp_text(&a.workspace_name, &b.workspace_name),
-        SortColumn::Branch => cmp_text(
+        Column::Agent => cmp_text(&a.agent_kind, &b.agent_kind),
+        Column::Title => cmp_text(&display_title(a), &display_title(b)),
+        Column::Workspace => cmp_text(&a.workspace_name, &b.workspace_name),
+        Column::Branch => cmp_text(
             a.branch_last.as_deref().unwrap_or(""),
             b.branch_last.as_deref().unwrap_or(""),
         ),
-        SortColumn::Started => cmp_f64(a.started_at, b.started_at),
-        SortColumn::LastActive => cmp_f64(a.last_active_at, b.last_active_at),
-        SortColumn::State => state_label(a.last_state).cmp(state_label(b.last_state)),
-        SortColumn::Resumable => a.is_resumable().cmp(&b.is_resumable()),
-        SortColumn::Panel => cmp_text(
+        Column::Started => cmp_f64(a.started_at, b.started_at),
+        Column::LastActive => cmp_f64(a.last_active_at, b.last_active_at),
+        Column::State => state_label(a.last_state).cmp(state_label(b.last_state)),
+        Column::Resumable => a.is_resumable().cmp(&b.is_resumable()),
+        Column::Panel => cmp_text(
             a.pane_public_id.as_deref().unwrap_or(""),
             b.pane_public_id.as_deref().unwrap_or(""),
         ),
@@ -344,23 +337,23 @@ pub fn relative_time(ts: f64, now: f64) -> String {
 }
 
 /// Cell text for `column` (the `Agent` cell's status dot is painted from `last_state`).
-pub fn session_cell(record: &SessionRecord, column: SortColumn, clock: &ScopeClock) -> String {
+pub fn session_cell(record: &SessionRecord, column: Column, time: &TimeContext) -> String {
     match column {
-        SortColumn::Agent => record.agent_kind.clone(),
-        SortColumn::Title => display_title(record),
-        SortColumn::Workspace => record.workspace_name.clone(),
-        SortColumn::Branch => record.branch_last.clone().unwrap_or_default(),
-        SortColumn::Started => relative_time(record.started_at, clock.now),
-        SortColumn::LastActive => relative_time(record.last_active_at, clock.now),
-        SortColumn::State => {
+        Column::Agent => record.agent_kind.clone(),
+        Column::Title => display_title(record),
+        Column::Workspace => record.workspace_name.clone(),
+        Column::Branch => record.branch_last.clone().unwrap_or_default(),
+        Column::Started => relative_time(record.started_at, time.now),
+        Column::LastActive => relative_time(record.last_active_at, time.now),
+        Column::State => {
             if record.is_open() {
                 state_label(record.last_state).to_string()
             } else {
                 "ended".to_string()
             }
         }
-        SortColumn::Resumable => if record.is_resumable() { "yes" } else { "no" }.to_string(),
-        SortColumn::Panel => record.pane_public_id.clone().unwrap_or_default(),
+        Column::Resumable => if record.is_resumable() { "yes" } else { "no" }.to_string(),
+        Column::Panel => record.pane_public_id.clone().unwrap_or_default(),
     }
 }
 
@@ -403,29 +396,64 @@ pub fn session_id_text(record: &SessionRecord) -> String {
 
 // ------------------------------------------------------------------ slot pick
 
-/// Empty grid slot the window was opened for (*Past session…*).
+/// What picking `record` for an empty grid slot does.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickDecision {
+    /// Ended and resumable: resume it into the slot.
+    Resume,
+    /// Open in a pane: move that pane into the slot (the process keeps running).
+    Move { pane_id: String },
+    /// Cannot fill the slot; the reason is the dimmed row's tooltip.
+    Refuse(String),
+}
+
+/// Slot-pick rule: ended + resumable resumes, open with a pane moves, anything else is refused.
+pub fn pick_decision(record: &SessionRecord) -> PickDecision {
+    if record.is_open() {
+        return match &record.pane_public_id {
+            Some(pane_id) => PickDecision::Move {
+                pane_id: pane_id.clone(),
+            },
+            None => PickDecision::Refuse("Session has no open pane".to_string()),
+        };
+    }
+    if record.is_resumable() {
+        PickDecision::Resume
+    } else {
+        PickDecision::Refuse(not_resumable_reason(record))
+    }
+}
+
+fn not_resumable_reason(record: &SessionRecord) -> String {
+    format!(
+        "Not resumable: {} did not report a session id",
+        record.agent_kind
+    )
+}
+
+/// Empty grid slot the window is picking for (*Past session…*).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PickTarget {
-    pub section_id: String,
-    pub tab_id: String,
-    /// 1-based slot number shown to the user.
+    /// 0-based grid slot index (the banner shows `slot + 1`).
     pub slot: usize,
     /// The window was opened only for this pick and closes once it resolves.
     pub close_after_pick: bool,
 }
 
-/// Why a row cannot fill a slot (tooltip text), `None` when it can.
-pub fn pick_dim_reason(record: &SessionRecord) -> Option<String> {
-    if record.is_open() {
-        Some("Already open in a pane".to_string())
-    } else if !record.is_resumable() {
-        Some(format!(
-            "Cannot resume {}: no session id captured",
-            record.agent_kind
-        ))
-    } else {
-        None
-    }
+/// Result of [`SessionsView::pick`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickOutcome {
+    /// Fill `slot` with the session, then close the window when `close_window`.
+    Fill {
+        slot: usize,
+        session_id: String,
+        close_window: bool,
+        decision: PickDecision,
+    },
+    /// The row cannot fill the slot; pick mode stays active.
+    Refused { reason: String },
+    /// Not in pick mode.
+    NotPicking,
 }
 
 /// One visible Sessions table row.
@@ -441,6 +469,342 @@ impl SessionRow {
     pub fn is_dimmed(&self) -> bool {
         self.dim_reason.is_some()
     }
+}
+
+// ------------------------------------------------------------------ view
+
+/// Where a resumed session opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumePlacement {
+    /// Enter / double-click: the session's own workspace.
+    Workspace,
+    NewTab,
+    SplitRight,
+}
+
+/// What the window does after Enter, double-click or a row menu item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionAction {
+    None,
+    FocusPane {
+        session_id: String,
+        pane_id: String,
+    },
+    Resume {
+        session_id: String,
+        placement: ResumePlacement,
+    },
+    /// Pick mode: the activation was a pick.
+    Pick(PickOutcome),
+    CopyText(String),
+    RevealFolder(String),
+    BeginRename {
+        session_id: String,
+        current: String,
+    },
+    /// Ask before forgetting; on confirm, remove the registry row (transcripts stay on disk).
+    ConfirmForget {
+        session_id: String,
+        prompt: String,
+    },
+    /// The row cannot be activated (shown in the status line).
+    Blocked {
+        reason: String,
+    },
+}
+
+/// The Sessions tab state: filters, sort, Panel column, selection and slot-pick mode.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SessionsView {
+    filter: SessionFilter,
+    /// The user's own resumable-only choice, restored when pick mode ends.
+    user_resumable_only: bool,
+    sort: SortSpec,
+    show_panel: bool,
+    pick: Option<PickTarget>,
+    selected: Option<String>,
+}
+
+impl SessionsView {
+    /// Scope 7 days, resumable-only off, Panel column hidden.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Restores the persisted Panel column choice.
+    pub fn from_config(cfg: &AppConfig) -> Self {
+        Self {
+            show_panel: panel_column_visible(cfg),
+            ..Self::default()
+        }
+    }
+
+    /// Persists the Panel column choice; run inside `ConfigStore::update`.
+    pub fn apply_to(&self, cfg: &mut AppConfig) {
+        set_panel_column_visible(cfg, self.show_panel);
+    }
+
+    pub fn filter(&self) -> &SessionFilter {
+        &self.filter
+    }
+
+    pub fn set_search(&mut self, text: impl Into<String>) {
+        self.filter.search = text.into();
+    }
+
+    pub fn set_agent_filter(&mut self, kind: Option<String>) {
+        self.filter.agent = kind;
+    }
+
+    pub fn set_section_filter(&mut self, root: Option<String>) {
+        self.filter.section = root;
+    }
+
+    pub fn set_scope(&mut self, scope: Scope) {
+        self.filter.scope = scope;
+    }
+
+    pub fn scope(&self) -> Scope {
+        self.filter.scope
+    }
+
+    /// Ignored while picking (resumable-only is forced on).
+    pub fn set_resumable_only(&mut self, on: bool) {
+        self.user_resumable_only = on;
+        if self.pick.is_none() {
+            self.filter.resumable_only = on;
+        }
+    }
+
+    pub fn resumable_only(&self) -> bool {
+        self.filter.resumable_only
+    }
+
+    pub fn sort(&self) -> SortSpec {
+        self.sort
+    }
+
+    /// Header click: a new column sorts ascending, the same column again flips direction.
+    pub fn click_header(&mut self, column: Column) {
+        if column == Column::Panel && !self.show_panel {
+            return;
+        }
+        self.sort = self.sort.clicked(column);
+    }
+
+    /// Header right-click: shows or hides the Panel column.
+    pub fn toggle_panel_column(&mut self) {
+        self.show_panel = !self.show_panel;
+        if !self.show_panel && self.sort.column == Column::Panel {
+            self.sort = SortSpec::default();
+        }
+    }
+
+    pub fn panel_column_visible(&self) -> bool {
+        self.show_panel
+    }
+
+    pub fn columns(&self) -> Vec<Column> {
+        Column::columns(self.show_panel)
+    }
+
+    pub fn select(&mut self, session_id: impl Into<String>) {
+        self.selected = Some(session_id.into());
+    }
+
+    /// Registry query for the current filters (rows are filtered again locally by `rows`).
+    pub fn registry_query(&self, time: &TimeContext) -> SessionQuery {
+        let text = self.filter.search.trim();
+        SessionQuery {
+            kinds: self
+                .filter
+                .agent
+                .as_ref()
+                .map(|k| std::iter::once(k.clone()).collect()),
+            workspace_root: self.filter.section.clone(),
+            since: self.filter.scope.since(time),
+            text: (!text.is_empty()).then(|| text.to_string()),
+            only_open: self.filter.scope == Scope::Open,
+            only_resumable: self.filter.resumable_only,
+            limit: Some(SESSION_LOAD_LIMIT),
+            offset: None,
+        }
+    }
+
+    /// Visible rows: filtered, open first, then the header sort; dimmed while picking.
+    pub fn rows(&self, records: &[SessionRecord], time: &TimeContext) -> Vec<SessionRow> {
+        let mut visible: Vec<&SessionRecord> = records
+            .iter()
+            .filter(|r| self.filter.matches(r, time))
+            .collect();
+        visible.sort_by(|a, b| compare_sessions(a, b, self.sort));
+        let selected = self
+            .selected
+            .as_ref()
+            .filter(|id| visible.iter().any(|r| &r.id == *id))
+            .cloned()
+            .or_else(|| visible.first().map(|r| r.id.clone()));
+        visible
+            .into_iter()
+            .map(|r| SessionRow {
+                selected: selected.as_deref() == Some(r.id.as_str()),
+                dim_reason: match (&self.pick, pick_decision(r)) {
+                    (Some(_), PickDecision::Refuse(reason)) => Some(reason),
+                    _ => None,
+                },
+                record: r.clone(),
+            })
+            .collect()
+    }
+
+    /// Selected row's detail pane (falls back to the first visible row).
+    pub fn detail(&self, records: &[SessionRecord], time: &TimeContext) -> Option<SessionDetail> {
+        self.rows(records, time)
+            .into_iter()
+            .find(|r| r.selected)
+            .map(|r| SessionDetail::of(&r.record))
+    }
+
+    // -------------------------------------------------------------- slot pick
+
+    /// Opened from a grid slot's *Past session…*; `slot` is 0-based.
+    pub fn begin_slot_pick(&mut self, slot: usize, opened_for_pick: bool) {
+        self.pick = Some(PickTarget {
+            slot,
+            close_after_pick: opened_for_pick,
+        });
+        self.filter.resumable_only = true;
+    }
+
+    /// Pick banner `Cancel` / Esc. Returns the target that was pending, if any.
+    pub fn cancel_pick(&mut self) -> Option<PickTarget> {
+        let target = self.pick.take()?;
+        self.filter.resumable_only = self.user_resumable_only;
+        Some(target)
+    }
+
+    pub fn is_picking(&self) -> bool {
+        self.pick.is_some()
+    }
+
+    pub fn pick_target(&self) -> Option<PickTarget> {
+        self.pick
+    }
+
+    /// `Choose a session for slot N` while picking.
+    pub fn pick_banner(&self) -> Option<String> {
+        self.pick
+            .map(|p| format!("Choose a session for slot {}", p.slot + 1))
+    }
+
+    /// Picks `record` for the pending slot; a fill ends pick mode, a refusal keeps it.
+    pub fn pick(&mut self, record: &SessionRecord) -> PickOutcome {
+        let Some(target) = self.pick else {
+            return PickOutcome::NotPicking;
+        };
+        match pick_decision(record) {
+            PickDecision::Refuse(reason) => PickOutcome::Refused { reason },
+            decision => {
+                self.cancel_pick();
+                PickOutcome::Fill {
+                    slot: target.slot,
+                    session_id: record.id.clone(),
+                    close_window: target.close_after_pick,
+                    decision,
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------- activation
+
+    /// Enter / double-click: a pick while picking; otherwise focus an open session or resume an
+    /// ended one.
+    pub fn activate(&mut self, record: &SessionRecord) -> SessionAction {
+        self.selected = Some(record.id.clone());
+        if self.pick.is_some() {
+            return SessionAction::Pick(self.pick(record));
+        }
+        match pick_decision(record) {
+            PickDecision::Move { pane_id } => SessionAction::FocusPane {
+                session_id: record.id.clone(),
+                pane_id,
+            },
+            PickDecision::Resume => SessionAction::Resume {
+                session_id: record.id.clone(),
+                placement: ResumePlacement::Workspace,
+            },
+            PickDecision::Refuse(reason) => SessionAction::Blocked { reason },
+        }
+    }
+
+    /// Row right-click menu item.
+    pub fn menu_action(&mut self, record: &SessionRecord, item: SessionMenuItem) -> SessionAction {
+        if !item.enabled_for(record) {
+            return SessionAction::None;
+        }
+        let session_id = record.id.clone();
+        match item {
+            SessionMenuItem::ResumeInNewTab => SessionAction::Resume {
+                session_id,
+                placement: ResumePlacement::NewTab,
+            },
+            SessionMenuItem::ResumeSplitRight => SessionAction::Resume {
+                session_id,
+                placement: ResumePlacement::SplitRight,
+            },
+            SessionMenuItem::FocusPane => SessionAction::FocusPane {
+                session_id,
+                pane_id: record.pane_public_id.clone().unwrap_or_default(),
+            },
+            SessionMenuItem::CopyResumeCommand => SessionAction::CopyText(
+                record
+                    .resume_command
+                    .as_deref()
+                    .map(command_text)
+                    .unwrap_or_default(),
+            ),
+            SessionMenuItem::CopySessionId => SessionAction::CopyText(session_id_text(record)),
+            SessionMenuItem::RevealFolder => SessionAction::RevealFolder(record.cwd.clone()),
+            SessionMenuItem::Rename => SessionAction::BeginRename {
+                session_id,
+                current: display_title(record),
+            },
+            SessionMenuItem::Forget => SessionAction::ConfirmForget {
+                session_id,
+                prompt: format!(
+                    "Forget session \"{}\" and its command log?",
+                    display_title(record)
+                ),
+            },
+        }
+    }
+}
+
+/// Agent filter choices: `shell` plus every kind in `records`, sorted.
+pub fn agent_choices(records: &[SessionRecord]) -> Vec<String> {
+    let mut kinds: Vec<String> = records.iter().map(|r| r.agent_kind.clone()).collect();
+    kinds.push(crate::registry::types::SHELL_KIND.to_string());
+    kinds.sort();
+    kinds.dedup();
+    kinds
+}
+
+/// Section filter choices `(workspace_root, workspace_name)`, sorted by name.
+pub fn section_choices(records: &[SessionRecord]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for r in records {
+        if r.workspace_root.is_empty()
+            || out
+                .iter()
+                .any(|(root, _)| same_path(root, &r.workspace_root))
+        {
+            continue;
+        }
+        out.push((r.workspace_root.clone(), r.workspace_name.clone()));
+    }
+    out.sort_by(|a, b| cmp_text(&a.1, &b.1));
+    out
 }
 
 // ------------------------------------------------------------------ menus
@@ -575,11 +939,11 @@ pub fn format_duration(secs: Option<f64>) -> String {
 pub fn command_cell(
     row: &ShellCommandWithSession,
     column: CommandColumn,
-    clock: &ScopeClock,
+    time: &TimeContext,
 ) -> String {
     let rec = &row.record;
     match column {
-        CommandColumn::Time => relative_time(rec.started_at, clock.now),
+        CommandColumn::Time => relative_time(rec.started_at, time.now),
         CommandColumn::Session => row
             .session_title
             .clone()
@@ -597,7 +961,6 @@ pub fn command_cell(
 pub struct CommandsView {
     search: String,
     session_filter: Option<String>,
-    commands: Vec<ShellCommandWithSession>,
     selected: Option<i64>,
 }
 
@@ -619,15 +982,14 @@ impl CommandsView {
         self.session_filter = session_id;
     }
 
-    pub fn set_commands(&mut self, commands: Vec<ShellCommandWithSession>) {
-        self.commands = commands;
-    }
-
-    /// Visible rows: matching the search and session filter, newest first.
-    pub fn rows(&self) -> Vec<&ShellCommandWithSession> {
+    /// Visible rows: matching the search (command text or output, case-insensitive) and the
+    /// session filter, newest first.
+    pub fn rows<'a>(
+        &self,
+        commands: &'a [ShellCommandWithSession],
+    ) -> Vec<&'a ShellCommandWithSession> {
         let needle = self.search.trim().to_lowercase();
-        let mut rows: Vec<&ShellCommandWithSession> = self
-            .commands
+        let mut rows: Vec<&ShellCommandWithSession> = commands
             .iter()
             .filter(|c| {
                 self.session_filter
@@ -655,20 +1017,41 @@ impl CommandsView {
     }
 
     /// Selected row, falling back to the newest visible row.
-    pub fn selected(&self) -> Option<&ShellCommandWithSession> {
-        let rows = self.rows();
+    pub fn selected<'a>(
+        &self,
+        commands: &'a [ShellCommandWithSession],
+    ) -> Option<&'a ShellCommandWithSession> {
+        let rows = self.rows(commands);
         self.selected
             .and_then(|id| rows.iter().copied().find(|c| c.record.id == id))
             .or_else(|| rows.first().copied())
     }
 
     /// Monospaced output preview of the selection.
-    pub fn output_preview(&self) -> Option<&str> {
-        self.selected().and_then(|c| c.record.output.as_deref())
+    pub fn output_preview<'a>(&self, commands: &'a [ShellCommandWithSession]) -> Option<&'a str> {
+        self.selected(commands)
+            .and_then(|c| c.record.output.as_deref())
     }
+}
 
-    fn find(&self, id: i64) -> Option<&ShellCommandWithSession> {
-        self.commands.iter().find(|c| c.record.id == id)
+/// A Commands tab action (double-click is `InsertAtPrompt`) targeting the main window's
+/// focused pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandAction {
+    pub item: CommandMenuItem,
+    pub command: String,
+    pub cwd: String,
+    pub command_id: i64,
+}
+
+impl CommandAction {
+    pub fn of(row: &ShellCommandWithSession, item: CommandMenuItem) -> Self {
+        Self {
+            item,
+            command: row.record.command.clone(),
+            cwd: row.record.cwd.clone(),
+            command_id: row.record.id,
+        }
     }
 }
 
@@ -685,510 +1068,6 @@ pub fn visible_row_range(
     let first = ((scroll_offset.max(0.0) / row_height).floor() as usize).min(total);
     let count = (viewport.max(0.0) / row_height).ceil() as usize + 1;
     (first, (first + count).min(total))
-}
-
-// ------------------------------------------------------------------ intents / outcomes
-
-/// Where a resumed session opens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResumePlacement {
-    /// Enter / double-click: the session's own workspace.
-    Workspace,
-    NewTab,
-    SplitRight,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum SessionsIntent {
-    SwitchTab(SessionsTab),
-    SetSearch(String),
-    SetAgentFilter(Option<String>),
-    SetSectionFilter(Option<String>),
-    SetScope(Scope),
-    SetResumableOnly(bool),
-    HeaderClick(SortColumn),
-    /// Header right-click: toggles the `Panel` column.
-    HeaderRightClick,
-    Select(String),
-    /// Enter on the selection.
-    Enter,
-    Escape,
-    /// Double-click on a row.
-    Activate(String),
-    Menu {
-        session_id: String,
-        item: SessionMenuItem,
-    },
-    /// The user confirmed the Forget prompt.
-    ConfirmForget(String),
-    /// Pick banner `Cancel`.
-    CancelPick,
-    SetCommandSearch(String),
-    SelectCommand(i64),
-    /// Double-click on a command row.
-    ActivateCommand(i64),
-    CommandMenu {
-        id: i64,
-        item: CommandMenuItem,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum SessionsOutcome {
-    None,
-    /// Filters changed: reload rows from the registry.
-    Reload,
-    FocusPane {
-        session_id: String,
-        pane_id: String,
-    },
-    Resume {
-        session_id: String,
-        placement: ResumePlacement,
-    },
-    /// Pick mode: fill `target` with the session, then close the window when `close_window`.
-    FillSlot {
-        session_id: String,
-        target: PickTarget,
-        close_window: bool,
-    },
-    CopyText(String),
-    RevealFolder(String),
-    BeginRename {
-        session_id: String,
-        current: String,
-    },
-    ConfirmForget {
-        session_id: String,
-        prompt: String,
-    },
-    Forget {
-        session_id: String,
-    },
-    /// Persist the `Panel` column toggle in `config.json`.
-    PersistPanelColumn(bool),
-    /// Pick mode left; close the window when it was opened only for the pick.
-    PickCancelled {
-        close_window: bool,
-    },
-    /// The row cannot be activated (shown in the banner).
-    Blocked {
-        reason: String,
-    },
-    /// A Commands tab action targeting the main window's focused pane.
-    Command {
-        item: CommandMenuItem,
-        command: String,
-        cwd: String,
-        command_id: i64,
-    },
-}
-
-/// The Sessions window state.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SessionsViewModel {
-    tab: SessionsTab,
-    filter: SessionFilter,
-    /// The user's own resumable-only choice, restored when pick mode ends.
-    user_resumable_only: bool,
-    sort: SortSpec,
-    show_panel: bool,
-    pick: Option<PickTarget>,
-    sessions: Vec<SessionRecord>,
-    selected: Option<String>,
-    commands: CommandsView,
-}
-
-impl Default for SessionsViewModel {
-    fn default() -> Self {
-        Self::new(false)
-    }
-}
-
-impl SessionsViewModel {
-    pub fn new(show_panel_column: bool) -> Self {
-        Self {
-            tab: SessionsTab::Sessions,
-            filter: SessionFilter::default(),
-            user_resumable_only: false,
-            sort: SortSpec::default(),
-            show_panel: show_panel_column,
-            pick: None,
-            sessions: Vec::new(),
-            selected: None,
-            commands: CommandsView::default(),
-        }
-    }
-
-    pub fn from_config(cfg: &AppConfig) -> Self {
-        Self::new(panel_column_visible(cfg))
-    }
-
-    /// Opened from a grid slot's *Past session…*: Sessions tab, resumable-only forced on.
-    pub fn for_pick(target: PickTarget, show_panel_column: bool) -> Self {
-        let mut vm = Self::new(show_panel_column);
-        vm.enter_pick_mode(target);
-        vm
-    }
-
-    pub fn tab(&self) -> SessionsTab {
-        self.tab
-    }
-
-    pub fn filter(&self) -> &SessionFilter {
-        &self.filter
-    }
-
-    pub fn sort(&self) -> SortSpec {
-        self.sort
-    }
-
-    pub fn show_panel_column(&self) -> bool {
-        self.show_panel
-    }
-
-    pub fn columns(&self) -> Vec<SortColumn> {
-        SortColumn::columns(self.show_panel)
-    }
-
-    pub fn resumable_only(&self) -> bool {
-        self.filter.resumable_only
-    }
-
-    pub fn pick_target(&self) -> Option<&PickTarget> {
-        self.pick.as_ref()
-    }
-
-    pub fn is_picking(&self) -> bool {
-        self.pick.is_some()
-    }
-
-    /// `Choose a session for slot N` while picking.
-    pub fn pick_banner(&self) -> Option<String> {
-        self.pick
-            .as_ref()
-            .map(|p| format!("Choose a session for slot {}", p.slot))
-    }
-
-    pub fn window_title(&self) -> &'static str {
-        WINDOW_TITLE
-    }
-
-    pub fn enter_pick_mode(&mut self, target: PickTarget) {
-        if self.pick.is_none() {
-            self.user_resumable_only = self.filter.resumable_only;
-        }
-        self.tab = SessionsTab::Sessions;
-        self.filter.resumable_only = true;
-        self.pick = Some(target);
-    }
-
-    fn leave_pick_mode(&mut self) -> Option<PickTarget> {
-        let target = self.pick.take()?;
-        self.filter.resumable_only = self.user_resumable_only;
-        Some(target)
-    }
-
-    /// Registry query for the current filters (rows are filtered again locally by `rows`).
-    pub fn registry_query(&self, clock: &ScopeClock) -> SessionQuery {
-        let text = self.filter.search.trim();
-        SessionQuery {
-            kinds: self
-                .filter
-                .agent
-                .as_ref()
-                .map(|k| std::iter::once(k.clone()).collect()),
-            workspace_root: self.filter.section.clone(),
-            since: self.filter.scope.since(clock),
-            text: (!text.is_empty()).then(|| text.to_string()),
-            only_open: self.filter.scope == Scope::Open,
-            only_resumable: self.filter.resumable_only,
-            limit: Some(SESSION_LOAD_LIMIT),
-            offset: None,
-        }
-    }
-
-    /// Registry rows from the latest load (the window reloads on `Reload` and registry changes).
-    pub fn set_sessions(&mut self, sessions: Vec<SessionRecord>) {
-        self.sessions = sessions;
-    }
-
-    pub fn commands(&self) -> &CommandsView {
-        &self.commands
-    }
-
-    pub fn commands_mut(&mut self) -> &mut CommandsView {
-        &mut self.commands
-    }
-
-    /// Visible rows: filtered, open first, then the header sort.
-    pub fn rows(&self, clock: &ScopeClock) -> Vec<SessionRow> {
-        let mut records: Vec<&SessionRecord> = self
-            .sessions
-            .iter()
-            .filter(|r| self.filter.matches(r, clock))
-            .collect();
-        records.sort_by(|a, b| compare_sessions(a, b, self.sort));
-        let selected = self.selected_id_in(&records);
-        records
-            .into_iter()
-            .map(|r| SessionRow {
-                selected: selected.as_deref() == Some(r.id.as_str()),
-                dim_reason: if self.pick.is_some() {
-                    pick_dim_reason(r)
-                } else {
-                    None
-                },
-                record: r.clone(),
-            })
-            .collect()
-    }
-
-    fn selected_id_in(&self, records: &[&SessionRecord]) -> Option<String> {
-        self.selected
-            .as_ref()
-            .filter(|id| records.iter().any(|r| &r.id == *id))
-            .cloned()
-            .or_else(|| records.first().map(|r| r.id.clone()))
-    }
-
-    /// Selected record (falls back to the first visible row).
-    pub fn selected(&self, clock: &ScopeClock) -> Option<SessionRecord> {
-        self.rows(clock)
-            .into_iter()
-            .find(|r| r.selected)
-            .map(|r| r.record)
-    }
-
-    pub fn detail(&self, clock: &ScopeClock) -> Option<SessionDetail> {
-        self.selected(clock).as_ref().map(SessionDetail::of)
-    }
-
-    /// Agent filter choices: `shell` plus every kind in the loaded rows, sorted.
-    pub fn agent_choices(&self) -> Vec<String> {
-        let mut kinds: Vec<String> = self.sessions.iter().map(|r| r.agent_kind.clone()).collect();
-        kinds.push(crate::registry::types::SHELL_KIND.to_string());
-        kinds.sort();
-        kinds.dedup();
-        kinds
-    }
-
-    /// Section filter choices `(workspace_root, workspace_name)`, sorted by name.
-    pub fn section_choices(&self) -> Vec<(String, String)> {
-        let mut out: Vec<(String, String)> = Vec::new();
-        for r in &self.sessions {
-            if r.workspace_root.is_empty()
-                || out
-                    .iter()
-                    .any(|(root, _)| same_path(root, &r.workspace_root))
-            {
-                continue;
-            }
-            out.push((r.workspace_root.clone(), r.workspace_name.clone()));
-        }
-        out.sort_by(|a, b| cmp_text(&a.1, &b.1));
-        out
-    }
-
-    fn record(&self, id: &str) -> Option<&SessionRecord> {
-        self.sessions.iter().find(|r| r.id == id)
-    }
-
-    /// Enter / double-click: pick fills the slot; otherwise focus an open session or resume an
-    /// ended one.
-    fn activate(&mut self, id: &str) -> SessionsOutcome {
-        let Some(record) = self.record(id).cloned() else {
-            return SessionsOutcome::None;
-        };
-        self.selected = Some(record.id.clone());
-        if self.pick.is_some() {
-            if let Some(reason) = pick_dim_reason(&record) {
-                return SessionsOutcome::Blocked { reason };
-            }
-            let target = self.leave_pick_mode().expect("pick mode");
-            let close_window = target.close_after_pick;
-            return SessionsOutcome::FillSlot {
-                session_id: record.id,
-                target,
-                close_window,
-            };
-        }
-        if record.is_open() {
-            return match record.pane_public_id {
-                Some(pane_id) => SessionsOutcome::FocusPane {
-                    session_id: record.id,
-                    pane_id,
-                },
-                None => SessionsOutcome::Blocked {
-                    reason: "Session has no open pane".to_string(),
-                },
-            };
-        }
-        if !record.is_resumable() {
-            return SessionsOutcome::Blocked {
-                reason: format!(
-                    "Cannot resume {}: no session id captured",
-                    record.agent_kind
-                ),
-            };
-        }
-        SessionsOutcome::Resume {
-            session_id: record.id,
-            placement: ResumePlacement::Workspace,
-        }
-    }
-
-    fn menu(&mut self, id: &str, item: SessionMenuItem) -> SessionsOutcome {
-        let Some(record) = self.record(id).cloned() else {
-            return SessionsOutcome::None;
-        };
-        if !item.enabled_for(&record) {
-            return SessionsOutcome::None;
-        }
-        match item {
-            SessionMenuItem::ResumeInNewTab => SessionsOutcome::Resume {
-                session_id: record.id,
-                placement: ResumePlacement::NewTab,
-            },
-            SessionMenuItem::ResumeSplitRight => SessionsOutcome::Resume {
-                session_id: record.id,
-                placement: ResumePlacement::SplitRight,
-            },
-            SessionMenuItem::FocusPane => SessionsOutcome::FocusPane {
-                pane_id: record.pane_public_id.clone().unwrap_or_default(),
-                session_id: record.id,
-            },
-            SessionMenuItem::CopyResumeCommand => SessionsOutcome::CopyText(
-                record
-                    .resume_command
-                    .as_deref()
-                    .map(command_text)
-                    .unwrap_or_default(),
-            ),
-            SessionMenuItem::CopySessionId => SessionsOutcome::CopyText(session_id_text(&record)),
-            SessionMenuItem::RevealFolder => SessionsOutcome::RevealFolder(record.cwd.clone()),
-            SessionMenuItem::Rename => SessionsOutcome::BeginRename {
-                current: display_title(&record),
-                session_id: record.id,
-            },
-            SessionMenuItem::Forget => SessionsOutcome::ConfirmForget {
-                prompt: format!(
-                    "Forget session \"{}\" and its command log?",
-                    display_title(&record)
-                ),
-                session_id: record.id,
-            },
-        }
-    }
-
-    fn command_action(&self, id: i64, item: CommandMenuItem) -> SessionsOutcome {
-        match self.commands.find(id) {
-            Some(c) => SessionsOutcome::Command {
-                item,
-                command: c.record.command.clone(),
-                cwd: c.record.cwd.clone(),
-                command_id: id,
-            },
-            None => SessionsOutcome::None,
-        }
-    }
-
-    pub fn handle(&mut self, intent: SessionsIntent) -> SessionsOutcome {
-        use SessionsIntent as I;
-        match intent {
-            I::SwitchTab(tab) => {
-                if self.pick.is_some() && tab != SessionsTab::Sessions {
-                    return SessionsOutcome::None;
-                }
-                self.tab = tab;
-                SessionsOutcome::Reload
-            }
-            I::SetSearch(s) => {
-                self.filter.search = s;
-                SessionsOutcome::Reload
-            }
-            I::SetAgentFilter(a) => {
-                self.filter.agent = a;
-                SessionsOutcome::Reload
-            }
-            I::SetSectionFilter(s) => {
-                self.filter.section = s;
-                SessionsOutcome::Reload
-            }
-            I::SetScope(scope) => {
-                self.filter.scope = scope;
-                SessionsOutcome::Reload
-            }
-            I::SetResumableOnly(on) => {
-                if self.pick.is_some() {
-                    // Forced on while picking.
-                    return SessionsOutcome::None;
-                }
-                self.filter.resumable_only = on;
-                self.user_resumable_only = on;
-                SessionsOutcome::Reload
-            }
-            I::HeaderClick(col) => {
-                if col == SortColumn::Panel && !self.show_panel {
-                    return SessionsOutcome::None;
-                }
-                self.sort = self.sort.clicked(col);
-                SessionsOutcome::None
-            }
-            I::HeaderRightClick => {
-                self.show_panel = !self.show_panel;
-                if !self.show_panel && self.sort.column == SortColumn::Panel {
-                    self.sort = SortSpec::default();
-                }
-                SessionsOutcome::PersistPanelColumn(self.show_panel)
-            }
-            I::Select(id) => {
-                self.selected = Some(id);
-                SessionsOutcome::None
-            }
-            I::Enter => match self.tab {
-                SessionsTab::Sessions => match self.selected.clone() {
-                    Some(id) => self.activate(&id),
-                    None => SessionsOutcome::None,
-                },
-                SessionsTab::Commands => match self.commands.selected().map(|c| c.record.id) {
-                    Some(id) => self.command_action(id, CommandMenuItem::InsertAtPrompt),
-                    None => SessionsOutcome::None,
-                },
-            },
-            I::Escape | I::CancelPick => match self.leave_pick_mode() {
-                Some(target) => SessionsOutcome::PickCancelled {
-                    close_window: target.close_after_pick,
-                },
-                None => SessionsOutcome::None,
-            },
-            I::Activate(id) => self.activate(&id),
-            I::Menu { session_id, item } => self.menu(&session_id, item),
-            I::ConfirmForget(id) => {
-                if self.record(&id).is_none() {
-                    return SessionsOutcome::None;
-                }
-                self.sessions.retain(|r| r.id != id);
-                if self.selected.as_deref() == Some(id.as_str()) {
-                    self.selected = None;
-                }
-                SessionsOutcome::Forget { session_id: id }
-            }
-            I::SetCommandSearch(s) => {
-                self.commands.set_search(s);
-                SessionsOutcome::Reload
-            }
-            I::SelectCommand(id) => {
-                self.commands.select(id);
-                SessionsOutcome::None
-            }
-            I::ActivateCommand(id) => {
-                self.commands.select(id);
-                self.command_action(id, CommandMenuItem::InsertAtPrompt)
-            }
-            I::CommandMenu { id, item } => self.command_action(id, item),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1224,74 +1103,54 @@ mod tests {
 
     const NOW: f64 = 100.0 * DAY_SECS;
 
-    fn clock() -> ScopeClock {
-        ScopeClock::new(NOW, NOW - 3_600.0)
+    fn time() -> TimeContext {
+        TimeContext::new(NOW, NOW - 3_600.0)
     }
 
     #[test]
-    fn default_scope_is_seven_days_and_open_rows_sort_first() {
-        let mut vm = SessionsViewModel::default();
-        vm.set_sessions(vec![
-            rec("old", NOW - 8.0 * DAY_SECS, false, true),
-            rec("ended", NOW - 60.0, false, true),
-            rec("open", NOW - 3.0 * DAY_SECS, true, false),
-        ]);
-        let ids: Vec<_> = vm.rows(&clock()).into_iter().map(|r| r.record.id).collect();
-        assert_eq!(ids, ["open", "ended"]);
-        vm.handle(SessionsIntent::SetScope(Scope::All));
-        assert_eq!(vm.rows(&clock()).len(), 3);
-    }
-
-    #[test]
-    fn pick_mode_forces_resumable_only_dims_and_fills() {
-        let target = PickTarget {
-            section_id: "s".into(),
-            tab_id: "t".into(),
-            slot: 2,
-            close_after_pick: true,
-        };
-        let mut vm = SessionsViewModel::for_pick(target.clone(), false);
-        vm.set_sessions(vec![
-            rec("a", NOW - 60.0, false, true),
-            rec("b", NOW - 30.0, false, false),
-        ]);
-        assert!(vm.resumable_only());
-        assert_eq!(
-            vm.pick_banner().as_deref(),
-            Some("Choose a session for slot 2")
-        );
-        assert_eq!(
-            vm.handle(SessionsIntent::SetResumableOnly(false)),
-            SessionsOutcome::None
-        );
-        let rows = vm.rows(&clock());
-        assert_eq!(rows.len(), 1);
-        assert!(pick_dim_reason(&rec("b", 0.0, false, false)).is_some());
-        assert_eq!(
-            vm.handle(SessionsIntent::Activate("a".into())),
-            SessionsOutcome::FillSlot {
-                session_id: "a".into(),
-                target,
-                close_window: true
+    fn activation_focuses_open_resumes_ended_and_blocks_unresumable() {
+        let mut view = SessionsView::new();
+        assert!(matches!(
+            view.activate(&rec("o", NOW, true, true)),
+            SessionAction::FocusPane { .. }
+        ));
+        assert!(matches!(
+            view.activate(&rec("e", NOW, false, true)),
+            SessionAction::Resume {
+                placement: ResumePlacement::Workspace,
+                ..
             }
-        );
-        assert!(!vm.is_picking());
+        ));
+        assert!(matches!(
+            view.activate(&rec("n", NOW, false, false)),
+            SessionAction::Blocked { .. }
+        ));
     }
 
     #[test]
-    fn panel_column_persists_through_config() {
-        let mut cfg = AppConfig::default();
-        assert!(!panel_column_visible(&cfg));
-        let mut vm = SessionsViewModel::from_config(&cfg);
-        assert_eq!(
-            vm.handle(SessionsIntent::HeaderRightClick),
-            SessionsOutcome::PersistPanelColumn(true)
-        );
-        set_panel_column_visible(&mut cfg, true);
-        let json = serde_json::to_value(&cfg).unwrap();
-        let back: AppConfig = serde_json::from_value(json).unwrap();
-        assert!(SessionsViewModel::from_config(&back)
-            .columns()
-            .contains(&SortColumn::Panel));
+    fn activation_while_picking_is_a_pick() {
+        let mut view = SessionsView::new();
+        view.begin_slot_pick(0, true);
+        let action = view.activate(&rec("e", NOW, false, true));
+        assert!(matches!(
+            action,
+            SessionAction::Pick(PickOutcome::Fill {
+                close_window: true,
+                ..
+            })
+        ));
+        assert!(!view.is_picking());
+    }
+
+    #[test]
+    fn detail_follows_selection_and_falls_back_to_first_row() {
+        let records = vec![
+            rec("a", NOW - 60.0, false, true),
+            rec("b", NOW - 30.0, false, true),
+        ];
+        let mut view = SessionsView::new();
+        assert_eq!(view.detail(&records, &time()).unwrap().session_id, "ref-b");
+        view.select("a");
+        assert_eq!(view.detail(&records, &time()).unwrap().session_id, "ref-a");
     }
 }

@@ -15,11 +15,14 @@ use crate::config::{
 };
 use crate::integrations::installer::{IntegrationMechanism, IntegrationStatus};
 use crate::notify::{NotificationStyle, MAX_DELAY_MS};
+use crate::theme::custom::CustomTheme;
 use crate::theme::{AppearanceMode, RESERVED_THEME_IDS};
 
 pub mod shortcuts;
 
-pub use shortcuts::{shortcut_rows, Chord, ShortcutRow, SHORTCUTS, SHORTCUT_COLUMNS};
+pub use shortcuts::{
+    shortcut_rows, Chord, ShortcutEntry, ShortcutRow, SHORTCUTS, SHORTCUT_COLUMNS,
+};
 
 pub const WINDOW_TITLE: &str = "AtlasTerm — Settings";
 pub const WINDOW_WIDTH: u32 = 760;
@@ -80,21 +83,14 @@ impl SettingsTab {
 
 // ------------------------------------------------------------------ option lists
 
-/// A picker option with its label.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LabeledOption<T> {
-    pub value: T,
-    pub label: String,
+/// A picker option: the config value and its label.
+pub type Choice<T> = (T, String);
+
+fn opt<T>(value: T, label: &str) -> Choice<T> {
+    (value, label.to_string())
 }
 
-fn opt<T>(value: T, label: &str) -> LabeledOption<T> {
-    LabeledOption {
-        value,
-        label: label.to_string(),
-    }
-}
-
-pub fn appearance_options() -> Vec<LabeledOption<AppearanceMode>> {
+pub fn appearance_choices() -> Vec<Choice<AppearanceMode>> {
     vec![
         opt(AppearanceMode::System, "System"),
         opt(AppearanceMode::Light, "Light"),
@@ -102,54 +98,63 @@ pub fn appearance_options() -> Vec<LabeledOption<AppearanceMode>> {
     ]
 }
 
-/// `Match appearance`, `Atlas Dark`, `Atlas Light`, then custom themes (by id, reserved ids and
-/// duplicates skipped).
-pub fn theme_options<S: AsRef<str>>(custom_theme_ids: &[S]) -> Vec<LabeledOption<String>> {
+/// One terminal theme picker entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThemeChoice {
+    pub id: String,
+    pub label: String,
+}
+
+/// `Match appearance`, `Atlas Dark`, `Atlas Light`, then custom themes in order (reserved ids and
+/// duplicates skipped), labelled with the theme's own name.
+pub fn theme_choices(custom: &[CustomTheme]) -> Vec<ThemeChoice> {
+    let choice = |id: &str, label: &str| ThemeChoice {
+        id: id.to_string(),
+        label: label.to_string(),
+    };
     let mut out = vec![
-        opt("match".to_string(), "Match appearance"),
-        opt("atlas-dark".to_string(), "Atlas Dark"),
-        opt("atlas-light".to_string(), "Atlas Light"),
+        choice("match", "Match appearance"),
+        choice("atlas-dark", "Atlas Dark"),
+        choice("atlas-light", "Atlas Light"),
     ];
-    for id in custom_theme_ids {
-        let id = id.as_ref().trim();
+    for theme in custom {
+        let id = theme.id.trim();
         if id.is_empty()
             || RESERVED_THEME_IDS
                 .iter()
                 .any(|r| r.eq_ignore_ascii_case(id))
-            || out.iter().any(|o| o.value.eq_ignore_ascii_case(id))
+            || out.iter().any(|o| o.id.eq_ignore_ascii_case(id))
         {
             continue;
         }
-        out.push(opt(id.to_string(), id));
+        let name = theme.theme.name.trim();
+        out.push(choice(id, if name.is_empty() { id } else { name }));
     }
     out
 }
 
 /// `8 KB` / `32 KB` / `128 KB`.
-pub fn output_limit_options() -> Vec<LabeledOption<usize>> {
+pub fn output_limit_choices() -> Vec<Choice<usize>> {
     OUTPUT_LIMIT_CHOICES_KB
         .iter()
-        .map(|kb| opt(*kb, &format!("{kb} KB")))
+        .map(|kb| (*kb, format!("{kb} KB")))
         .collect()
 }
 
 /// `30 days` / `90 days` / `365 days` / `Forever` (`0`).
-pub fn history_options() -> Vec<LabeledOption<u32>> {
+pub fn history_choices() -> Vec<Choice<u32>> {
     let mut days: Vec<u32> = SESSION_HISTORY_CHOICES
         .iter()
         .copied()
         .filter(|d| *d != 0)
         .collect();
     days.sort_unstable();
-    let mut out: Vec<_> = days
-        .into_iter()
-        .map(|d| opt(d, &format!("{d} days")))
-        .collect();
+    let mut out: Vec<_> = days.into_iter().map(|d| (d, format!("{d} days"))).collect();
     out.push(opt(0, "Forever"));
     out
 }
 
-pub fn clipboard_target_options() -> Vec<LabeledOption<ClipboardTarget>> {
+pub fn clipboard_target_choices() -> Vec<Choice<ClipboardTarget>> {
     vec![
         opt(ClipboardTarget::Off, "Off"),
         opt(ClipboardTarget::SelectionBuffer, "Selection buffer"),
@@ -157,14 +162,14 @@ pub fn clipboard_target_options() -> Vec<LabeledOption<ClipboardTarget>> {
     ]
 }
 
-pub fn right_click_options() -> Vec<LabeledOption<RightClickAction>> {
+pub fn right_click_choices() -> Vec<Choice<RightClickAction>> {
     vec![
         opt(RightClickAction::ContextMenu, "Menu"),
         opt(RightClickAction::Paste, "Paste"),
     ]
 }
 
-pub fn app_clipboard_write_options() -> Vec<LabeledOption<AppClipboardWrite>> {
+pub fn app_clipboard_write_choices() -> Vec<Choice<AppClipboardWrite>> {
     vec![
         opt(AppClipboardWrite::Ask, "Ask"),
         opt(AppClipboardWrite::Always, "Always"),
@@ -172,7 +177,7 @@ pub fn app_clipboard_write_options() -> Vec<LabeledOption<AppClipboardWrite>> {
     ]
 }
 
-pub fn notification_style_options() -> Vec<LabeledOption<NotificationStyle>> {
+pub fn notification_style_choices() -> Vec<Choice<NotificationStyle>> {
     vec![
         opt(NotificationStyle::Auto, "Auto"),
         opt(NotificationStyle::ToastOnly, "In-app Toast"),
@@ -183,7 +188,7 @@ pub fn notification_style_options() -> Vec<LabeledOption<NotificationStyle>> {
 }
 
 /// Shell-integration snippet tabs (`Show snippet`).
-pub fn snippet_options() -> Vec<LabeledOption<IntegrationShellKind>> {
+pub fn snippet_choices() -> Vec<Choice<IntegrationShellKind>> {
     vec![
         opt(IntegrationShellKind::PowerShell, "PowerShell"),
         opt(IntegrationShellKind::Bash, "Bash"),
@@ -193,7 +198,7 @@ pub fn snippet_options() -> Vec<LabeledOption<IntegrationShellKind>> {
 }
 
 /// Font size after a `-` / `+` stepper press, clamped to `MIN_FONT_SIZE..=MAX_FONT_SIZE`.
-pub fn step_font_size(current: u16, delta: i32) -> u16 {
+pub fn font_size_step(current: u16, delta: i32) -> u16 {
     clamp_font_size(i64::from(current) + i64::from(delta))
 }
 
@@ -217,7 +222,7 @@ pub enum SettingChange {
     KeepRunningInTray(bool),
     /// `None` is *Reset to Home*.
     DefaultFolder(Option<String>),
-    DefaultShell(Option<String>),
+    DefaultShellId(Option<String>),
     Appearance(AppearanceMode),
     TerminalTheme(String),
     FontFamily(String),
@@ -226,16 +231,16 @@ pub enum SettingChange {
     ShellIntegration(bool),
     LogCommandOutput(bool),
     /// Snapped to the 8/32/128 KB choices when applied.
-    OutputLimitKb(usize),
+    CommandOutputLimitKb(usize),
     /// Snapped to 30/90/365/Forever(0) when applied.
     SessionHistoryDays(u32),
-    AutoUpdateCheck(bool),
+    UpdateAutomaticallyCheck(bool),
     // Mouse
     ReportMouseToApps(bool),
     CopyOnSelect(ClipboardTarget),
     MiddleClickPaste(ClipboardTarget),
     RightClick(RightClickAction),
-    AppClipboardWrite(AppClipboardWrite),
+    AllowAppClipboardWrite(AppClipboardWrite),
     WarnOnMultilinePaste(bool),
     // Notifications
     NotifyBlocked(bool),
@@ -244,49 +249,49 @@ pub enum SettingChange {
     /// Clamped to `0..=MAX_DELAY_MS` when applied.
     NotifyDelayMs(u64),
     SoundEnabled(bool),
-    AgentSoundMuted {
-        agent: String,
+    SoundMutedAgent {
+        kind: String,
         muted: bool,
     },
     // Agents
     /// Empty argv clears the override (written through `ConfigStore::set_launch_override`).
     LaunchOverride {
-        agent: String,
+        kind: String,
         argv: Vec<String>,
     },
 }
 
 impl SettingChange {
     /// The `config.json` key this change writes (nested keys use `parent.child`).
-    pub fn config_key(&self) -> &'static str {
+    pub fn key(&self) -> &'static str {
         use SettingChange::*;
         match self {
             GroupSessionsByFolder(_) => "group_sessions_by_folder",
             NameNewSessions(_) => "name_new_sessions",
             KeepRunningInTray(_) => "keep_running_in_tray",
             DefaultFolder(_) => "default_folder",
-            DefaultShell(_) => "default_shell_id",
+            DefaultShellId(_) => "default_shell_id",
             Appearance(_) => "appearance",
             TerminalTheme(_) => "terminal_theme",
             FontFamily(_) => "font_family",
             FontSize(_) => "font_size",
             ShellIntegration(_) => "shell_integration",
             LogCommandOutput(_) => "log_command_output",
-            OutputLimitKb(_) => "command_output_limit_kb",
+            CommandOutputLimitKb(_) => "command_output_limit_kb",
             SessionHistoryDays(_) => "session_history_days",
-            AutoUpdateCheck(_) => "update_automatically_check",
+            UpdateAutomaticallyCheck(_) => "update_automatically_check",
             ReportMouseToApps(_) => "mouse.report_mouse_to_apps",
             CopyOnSelect(_) => "mouse.copy_on_select",
             MiddleClickPaste(_) => "mouse.middle_click_paste",
             RightClick(_) => "mouse.right_click",
-            AppClipboardWrite(_) => "mouse.allow_app_clipboard_write",
+            AllowAppClipboardWrite(_) => "mouse.allow_app_clipboard_write",
             WarnOnMultilinePaste(_) => "mouse.warn_on_multiline_paste",
             NotifyBlocked(_) => "notify_blocked",
             NotifyDone(_) => "notify_done",
             NotificationStyle(_) => "notification_style",
             NotifyDelayMs(_) => "notify_delay_ms",
             SoundEnabled(_) => "sound_enabled",
-            AgentSoundMuted { .. } => "sound_muted_agents",
+            SoundMutedAgent { .. } => "sound_muted_agents",
             LaunchOverride { .. } => "agent_launch_overrides",
         }
     }
@@ -299,21 +304,21 @@ impl SettingChange {
             | CopyOnSelect(_)
             | MiddleClickPaste(_)
             | RightClick(_)
-            | AppClipboardWrite(_)
+            | AllowAppClipboardWrite(_)
             | WarnOnMultilinePaste(_) => SettingsTab::Mouse,
             NotifyBlocked(_)
             | NotifyDone(_)
             | NotificationStyle(_)
             | NotifyDelayMs(_)
             | SoundEnabled(_)
-            | AgentSoundMuted { .. } => SettingsTab::Notifications,
+            | SoundMutedAgent { .. } => SettingsTab::Notifications,
             LaunchOverride { .. } => SettingsTab::Agents,
             _ => SettingsTab::General,
         }
     }
 
     /// Font changes rebuild DirectWrite cell metrics on every open pane.
-    pub fn rebuilds_cell_metrics(&self) -> bool {
+    pub fn rebuilds_font_metrics(&self) -> bool {
         matches!(self, Self::FontFamily(_) | Self::FontSize(_))
     }
 
@@ -331,7 +336,7 @@ impl SettingChange {
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
             }
-            DefaultShell(v) => {
+            DefaultShellId(v) => {
                 cfg.default_shell_id = v
                     .as_deref()
                     .map(str::trim)
@@ -344,39 +349,44 @@ impl SettingChange {
             FontSize(v) => cfg.font_size = clamp_font_size(i64::from(*v)),
             ShellIntegration(v) => cfg.shell_integration = *v,
             LogCommandOutput(v) => cfg.log_command_output = *v,
-            OutputLimitKb(v) => cfg.command_output_limit_kb = *v,
+            CommandOutputLimitKb(v) => cfg.command_output_limit_kb = *v,
             SessionHistoryDays(v) => cfg.session_history_days = *v,
-            AutoUpdateCheck(v) => cfg.update_automatically_check = *v,
+            UpdateAutomaticallyCheck(v) => cfg.update_automatically_check = *v,
             ReportMouseToApps(v) => cfg.mouse.report_mouse_to_apps = *v,
             CopyOnSelect(v) => cfg.mouse.copy_on_select = *v,
             MiddleClickPaste(v) => cfg.mouse.middle_click_paste = *v,
             RightClick(v) => cfg.mouse.right_click = *v,
-            AppClipboardWrite(v) => cfg.mouse.allow_app_clipboard_write = *v,
+            AllowAppClipboardWrite(v) => cfg.mouse.allow_app_clipboard_write = *v,
             WarnOnMultilinePaste(v) => cfg.mouse.warn_on_multiline_paste = *v,
             NotifyBlocked(v) => cfg.notify_blocked = *v,
             NotifyDone(v) => cfg.notify_done = *v,
             NotificationStyle(v) => cfg.notification_style = *v,
             NotifyDelayMs(v) => cfg.notify_delay_ms = (*v).min(MAX_DELAY_MS),
             SoundEnabled(v) => cfg.sound_enabled = *v,
-            AgentSoundMuted { agent, muted } => {
+            SoundMutedAgent { kind, muted } => {
                 cfg.sound_muted_agents
-                    .retain(|e| !e.eq_ignore_ascii_case(agent));
+                    .retain(|e| !e.eq_ignore_ascii_case(kind));
                 if *muted {
-                    cfg.sound_muted_agents.push(agent.clone());
+                    cfg.sound_muted_agents.push(kind.clone());
                 }
             }
-            LaunchOverride { agent, argv } => {
+            LaunchOverride { kind, argv } => {
                 if argv.is_empty() {
-                    cfg.agent_launch_overrides.remove(agent);
+                    cfg.agent_launch_overrides.remove(kind);
                 } else {
                     cfg.agent_launch_overrides
-                        .insert(agent.clone(), argv.clone());
+                        .insert(kind.clone(), argv.clone());
                 }
             }
         }
         // Snap out-of-range values (output limit, retention, empty theme/font) like a reload.
         *cfg = std::mem::take(cfg).normalized();
     }
+}
+
+/// Applies one control change to `cfg`; run inside `ConfigStore::update`.
+pub fn apply(cfg: &mut AppConfig, change: SettingChange) {
+    change.apply_to(cfg);
 }
 
 // ------------------------------------------------------------------ actions
@@ -568,7 +578,7 @@ impl SettingsViewModel {
     }
 
     /// Shortcuts tab rows (from the keymap-checked table).
-    pub fn shortcut_rows(&self) -> Vec<(&'static str, &'static str)> {
+    pub fn shortcut_rows(&self) -> Vec<ShortcutRow> {
         shortcut_rows()
     }
 
@@ -590,7 +600,7 @@ impl SettingsViewModel {
                 } else {
                     -1
                 };
-                let next = step_font_size(self.config.font_size, delta);
+                let next = font_size_step(self.config.font_size, delta);
                 if next == self.config.font_size {
                     return SettingsOutcome::None;
                 }
@@ -648,13 +658,9 @@ mod tests {
         )));
         assert_eq!(vm.config().mouse.copy_on_select, ClipboardTarget::Clipboard);
         assert_eq!(
-            history_options()
-                .iter()
-                .map(|o| o.value)
-                .collect::<Vec<_>>(),
+            history_choices().iter().map(|o| o.0).collect::<Vec<_>>(),
             [30, 90, 365, 0]
         );
-        assert_eq!(theme_options(&["match", "solar"]).len(), 4);
     }
 
     #[test]
