@@ -94,8 +94,10 @@ $AllowedSystemDlls = @(
     'oleaut32.dll',         # BSTR/VARIANT marshalling for COM and the WinRT toast API
     'winmm.dll'             # PlaySoundW for notification sounds
 )
-# The CRT stub and API-set forwarders the MSVC linker may emit.
-$AllowedDllPatterns = @('api-ms-win-*.dll', 'ext-ms-win-*.dll', 'vcruntime140*.dll', 'ucrtbase.dll')
+# API-set forwarders and the Universal CRT (both part of Windows 10+). The VC++ runtime
+# (vcruntime140.dll) is linked statically by the crates' build.rs (hybrid CRT), so it must not
+# appear here: importing it would make the VC++ redistributable a runtime prerequisite.
+$AllowedDllPatterns = @('api-ms-win-*.dll', 'ext-ms-win-*.dll', 'ucrtbase.dll')
 
 # Lists the DLLs a PE file imports (regular and delay-load import tables).
 function Get-PeImportedDlls([string]$Path) {
