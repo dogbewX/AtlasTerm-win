@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Once, OnceLock};
+use std::sync::{Arc, Mutex, Once};
 
 use anyhow::{Context, Result};
 use atlasterm_core::ui_kit::{CursorShape, MouseButton, Point};
@@ -36,10 +36,10 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDR
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
     GetMessageW, GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    IsIconic, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, CREATESTRUCTW, CS_DBLCLKS, CW_USEDEFAULT, GWLP_USERDATA, HTCLIENT, IDC_ARROW,
     IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, MSG, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
+    SWP_NOZORDER, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
     WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
@@ -227,6 +227,8 @@ pub trait WindowHandler {
     fn can_close(&mut self) -> bool {
         true
     }
+    /// `WM_DESTROY`: release per-window resources (timers, shared handles).
+    fn on_destroy(&mut self) {}
 }
 
 /// Titlebar theme selection.
@@ -241,6 +243,8 @@ pub enum TitlebarTheme {
 /// Window creation options.
 #[derive(Debug, Clone)]
 pub struct WindowConfig {
+    /// Win32 window class; each native window kind registers its own (once per process).
+    pub class_name: &'static str,
     pub title: String,
     /// Initial client size in DIPs.
     pub width: f32,
@@ -256,6 +260,7 @@ pub struct WindowConfig {
 impl Default for WindowConfig {
     fn default() -> Self {
         Self {
+            class_name: DEFAULT_CLASS_NAME,
             title: "AtlasTerm".to_string(),
             width: 1200.0,
             height: 800.0,
@@ -266,6 +271,9 @@ impl Default for WindowConfig {
         }
     }
 }
+
+/// Window class used when a [`WindowConfig`] does not name its own.
+pub const DEFAULT_CLASS_NAME: &str = "AtlasTermD2DWindow";
 
 /// Sets Per-Monitor-V2 DPI awareness once; `E_ACCESSDENIED` (already set by the
 /// manifest or an earlier call) is ignored.
@@ -365,7 +373,9 @@ impl D2DWindow {
     /// Creates the window hidden (call [`D2DWindow::show`] to display it).
     pub fn create(config: WindowConfig, handler: Box<dyn WindowHandler>) -> Result<Self> {
         enable_per_monitor_dpi_awareness();
-        let class = register_class()?;
+        let class_name = HSTRING::from(config.class_name);
+        register_class(config.class_name, &class_name)?;
+        let class = PCWSTR(class_name.as_ptr());
         let title = HSTRING::from(config.title.as_str());
         let accept_files = config.accept_files;
         let (width, height) = (config.width, config.height);
@@ -491,6 +501,25 @@ impl D2DWindow {
         }
     }
 
+    /// `true` until the window has been destroyed (closed by the user or [`Self::destroy`]).
+    pub fn is_open(&self) -> bool {
+        self.is_alive()
+    }
+
+    /// Shows the window (restoring it if minimized) and brings it to the foreground.
+    pub fn raise(&self) {
+        if self.is_alive() {
+            unsafe {
+                if IsIconic(self.hwnd).as_bool() {
+                    let _ = ShowWindow(self.hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(self.hwnd, SW_SHOW);
+                }
+                let _ = SetForegroundWindow(self.hwnd);
+            }
+        }
+    }
+
     pub fn destroy(&self) {
         if self.is_alive() {
             unsafe {
@@ -515,25 +544,30 @@ pub fn run_message_loop() -> i32 {
     }
 }
 
-fn register_class() -> Result<PCWSTR> {
-    static REGISTERED: OnceLock<bool> = OnceLock::new();
-    let class = w!("AtlasTermD2DWindow");
-    let ok = *REGISTERED.get_or_init(|| unsafe {
+/// Registers `name` (once per process) with the shared Direct2D `wnd_proc`.
+fn register_class(name: &'static str, wide: &HSTRING) -> Result<()> {
+    static REGISTERED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut registered = REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
+    if registered.contains(&name) {
+        return Ok(());
+    }
+    let ok = unsafe {
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_DBLCLKS,
             lpfnWndProc: Some(wnd_proc),
             hInstance: GetModuleHandleW(None).map(Into::into).unwrap_or_default(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            lpszClassName: class,
+            lpszClassName: PCWSTR(wide.as_ptr()),
             ..Default::default()
         };
         RegisterClassExW(&wc) != 0
-    });
+    };
     if ok {
-        Ok(class)
+        registered.push(name);
+        Ok(())
     } else {
-        Err(anyhow::anyhow!("RegisterClassExW failed"))
+        Err(anyhow::anyhow!("RegisterClassExW failed for {name}"))
     }
 }
 
@@ -949,6 +983,9 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            if let Ok(mut handler) = shared.handler.try_borrow_mut() {
+                handler.on_destroy();
+            }
             let quit = shared
                 .state
                 .try_borrow()
