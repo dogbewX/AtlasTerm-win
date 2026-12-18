@@ -47,7 +47,7 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "atlas-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "atlasterm-core",
@@ -57,7 +57,7 @@ dependencies = [
 
 [[package]]
 name = "atlasterm-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "atlasterm-core",
@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "atlasterm-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "chrono",
@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "atlasterm-win"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "atlasterm-core",
