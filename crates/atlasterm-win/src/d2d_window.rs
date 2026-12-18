@@ -39,11 +39,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsIconic, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, CREATESTRUCTW, CS_DBLCLKS, CW_USEDEFAULT, GWLP_USERDATA, HTCLIENT, IDC_ARROW,
     IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, MSG, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
-    WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    SWP_NOZORDER, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, WINDOW_EX_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
+    WM_DROPFILES, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
+    WM_IME_COMPOSITION, WM_IME_STARTCOMPOSITION, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
     WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
@@ -157,6 +157,10 @@ pub enum WindowEvent {
         system: bool,
     },
     Char(char),
+    /// Text committed by an IME (`GCS_RESULTSTR`), already converted from UTF-16.
+    ImeCommit(String),
+    /// The user finished an interactive move or resize (`WM_EXITSIZEMOVE`).
+    MoveSizeEnd,
     Focus(bool),
     Timer(usize),
     DroppedFiles(Vec<PathBuf>),
@@ -222,6 +226,11 @@ pub trait WindowHandler {
     /// Frame clear colour.
     fn clear_color(&self) -> atlasterm_core::theme::Rgb {
         atlasterm_core::ui_kit::UiPalette::atlas_dark().canvas
+    }
+    /// The focused pane's text cursor, where the IME composition and candidate popup should
+    /// appear. `None` leaves the IME at its default position.
+    fn ime_caret(&self) -> Option<crate::ime::ImeCaret> {
+        None
     }
     /// Return `false` to veto closing the window.
     fn can_close(&mut self) -> bool {
@@ -471,6 +480,15 @@ impl D2DWindow {
         if self.is_alive() {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOW);
+            }
+        }
+    }
+
+    /// Shows the window maximized (restored placement with the maximized flag).
+    pub fn show_maximized(&self) {
+        if self.is_alive() {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWMAXIMIZED);
             }
         }
     }
@@ -906,6 +924,24 @@ unsafe extern "system" fn wnd_proc(
                 dispatch(hwnd, shared, WindowEvent::Char(ch));
             }
             LRESULT(0)
+        }
+        WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION => {
+            let caret = shared.handler.try_borrow().ok().and_then(|h| h.ime_caret());
+            if let Some(caret) = caret {
+                crate::ime::set_composition_point(hwnd, caret.to_pixels(shared.dpi()));
+            }
+            if msg == WM_IME_COMPOSITION {
+                if let Some(text) = crate::ime::commit_text(hwnd, lparam) {
+                    // Handled here so DefWindowProc does not also post WM_IME_CHARs.
+                    dispatch(hwnd, shared, WindowEvent::ImeCommit(text));
+                    return LRESULT(0);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_EXITSIZEMOVE => {
+            dispatch(hwnd, shared, WindowEvent::MoveSizeEnd);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_SETFOCUS | WM_KILLFOCUS => {
             dispatch(hwnd, shared, WindowEvent::Focus(msg == WM_SETFOCUS));

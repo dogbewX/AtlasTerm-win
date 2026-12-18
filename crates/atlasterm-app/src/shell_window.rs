@@ -146,6 +146,7 @@ mod imp {
         context_menu, dispatch_menu_id, set_menu_bar, track_context_menu, ContextMenuKind,
         MenuBarState, MenuCommand,
     };
+    use atlasterm_win::ime::ImeCaret;
     use atlasterm_win::terminal_painter::{paint_terminal, ScrollbackInfo, TermCell, TermFrame};
     use atlasterm_win::tray::{
         decode_tray_callback, hide_window, restore_window, tray_command_close_action,
@@ -397,6 +398,8 @@ mod imp {
         update_prompted: bool,
         /// Terminal font size the painter was last built with.
         terminal_font: u16,
+        /// Focused pane's text cursor from the last paint (IME popup anchor).
+        ime_caret: Option<ImeCaret>,
     }
 
     /// Starts AtlasTerm's native shell and blocks in the message loop. Returns the exit code.
@@ -452,6 +455,11 @@ mod imp {
         let hwnd = window.hwnd();
         hwnd_cell.set(hwnd);
         let _ = waker.0.set(window.waker());
+        // Restore the last bounds (clamped to the monitors attached now) before showing.
+        let maximized = cfg
+            .window_placement
+            .map(|saved| atlasterm_win::window_placement::restore(hwnd, &saved).maximized)
+            .unwrap_or(false);
 
         if let Err(err) = set_menu_bar(
             hwnd,
@@ -484,7 +492,11 @@ mod imp {
         crate::integration_commands::spawn_startup_refresh();
         state.updates.start(Arc::clone(&ui));
 
-        window.show();
+        if maximized {
+            window.show_maximized();
+        } else {
+            window.show();
+        }
         window.invalidate();
         let code = run_message_loop();
 
@@ -623,6 +635,7 @@ mod imp {
                 update_url: None,
                 update_prompted: false,
                 terminal_font: 0,
+                ime_caret: None,
             };
             shell.refresh_registry();
             shell.start_first_run();
@@ -635,6 +648,22 @@ mod imp {
 
         fn hwnd(&self) -> isize {
             self.hwnd.get()
+        }
+
+        /// Persists the main window's bounds and maximized state when they changed.
+        fn save_placement(&self) {
+            let Some(placement) = atlasterm_win::window_placement::capture(self.hwnd()) else {
+                return;
+            };
+            if self.state.config.load().window_placement != Some(placement) {
+                if let Err(err) = self
+                    .state
+                    .config
+                    .update(|c| c.window_placement = Some(placement))
+                {
+                    warn!(error = %err, "failed to save the window placement");
+                }
+            }
         }
 
         fn layout(&self) -> ShellLayout {
@@ -3098,6 +3127,13 @@ mod imp {
                 match self.state.panes.get(&pane.id) {
                     Ok(host) => {
                         let snap = host.surface_snapshot(&self.theme);
+                        if is_focused && snap.cursor.visible && snap.scrollback_offset == 0 {
+                            self.ime_caret = Some(ImeCaret {
+                                origin_dip: (term_rect.x, term_rect.y),
+                                cell_dip: (metrics.cell_width, metrics.cell_height),
+                                cursor: (usize::from(snap.cursor.row), usize::from(snap.cursor.col)),
+                            });
+                        }
                         let frame = snapshot_to_frame(&snap, &self.theme, is_focused);
                         painter.fill_rect(body, self.theme.background);
                         paint_terminal(painter, term_rect, &frame);
@@ -3577,6 +3613,23 @@ mod imp {
                     true
                 }
                 WindowEvent::Char(ch) => self.char_input(ch),
+                WindowEvent::ImeCommit(text) => {
+                    // Modals and inline edits take the text char by char; a pane gets it whole.
+                    if self.modals.is_open() || self.editing.is_some() {
+                        let mut repaint = false;
+                        for ch in text.chars() {
+                            repaint |= self.char_input(ch);
+                        }
+                        repaint
+                    } else {
+                        self.write_focused(text.as_bytes());
+                        false
+                    }
+                }
+                WindowEvent::MoveSizeEnd => {
+                    self.save_placement();
+                    false
+                }
                 WindowEvent::DroppedFiles(paths) => {
                     // An Explorer folder drop pre-fills New Section… (folder + basename).
                     if !self.modals.is_open() {
@@ -3621,6 +3674,7 @@ mod imp {
 
         fn paint(&mut self, painter: &mut D2DPainter) {
             self.hits.clear();
+            self.ime_caret = None;
             // Settings ▸ Font size applies live: rebuild the DirectWrite cell metrics once.
             let font = self.state.config.load().font_size;
             if font != self.terminal_font && painter.set_terminal_font_size(f32::from(font)).is_ok() {
@@ -3661,7 +3715,15 @@ mod imp {
             self.palette.canvas
         }
 
+        fn ime_caret(&self) -> Option<ImeCaret> {
+            if self.modals.is_open() || self.editing.is_some() {
+                return None;
+            }
+            self.ime_caret
+        }
+
         fn can_close(&mut self) -> bool {
+            self.save_placement();
             match logic::close_decision(self.quitting, &self.state.config.load()) {
                 logic::CloseDecision::HideToTray => {
                     hide_window(self.hwnd());
