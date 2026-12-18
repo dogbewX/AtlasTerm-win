@@ -1,271 +1,232 @@
-//! New Worktree… (`Ctrl+Alt+G`) and Remove Worktree… modals. Execution goes through
-//! `GitWorktrees` / `worktree_service.rs`; these models only collect and validate input.
+//! New Worktree… and Remove Worktree… modals. Execution goes through `GitWorktrees` in the shell.
 
 use chrono::NaiveDateTime;
 
-use super::Clock;
+use super::{Clock, ModalKey};
 use crate::git::bootstrap::{BootstrapAction, BootstrapPlan, SkipReason};
-use crate::git::branch_slug;
-use crate::ui_kit::{TextInputState, TextKey};
 
-/// `agent/<kind>-<yyyymmdd-hhmm>`; `kind` falls back to `shell` without a launch agent.
-pub fn suggested_branch(kind: Option<&str>, now: NaiveDateTime) -> String {
-    let kind = kind
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
-        .unwrap_or("shell");
+/// Kind used in the suggested branch when no launch agent is chosen.
+const NO_AGENT_KIND: &str = "shell";
+
+/// `agent/<kind>-<yyyymmdd-hhmm>`.
+pub fn suggested_branch(kind: &str, now: NaiveDateTime) -> String {
     format!("agent/{kind}-{}", now.format("%Y%m%d-%H%M"))
 }
 
-/// One line of the collapsible bootstrap plan preview.
+fn non_blank(s: &str) -> Option<String> {
+    let t = s.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+// ------------------------------------------------------------------ New Worktree
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BootstrapPreviewLine {
-    /// `copy`, `link`, `setup` or `skip`.
-    pub verb: &'static str,
-    pub detail: String,
-}
-
-fn rel_display(path: &std::path::Path, root: &std::path::Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('/', "\\")
-}
-
-/// Renders a `git::bootstrap::plan` as preview lines.
-pub fn bootstrap_preview(plan: &BootstrapPlan) -> Vec<BootstrapPreviewLine> {
-    plan.actions
-        .iter()
-        .map(|action| match action {
-            BootstrapAction::Copy { src, .. } => BootstrapPreviewLine {
-                verb: "copy",
-                detail: rel_display(src, &plan.repo_root),
-            },
-            BootstrapAction::Link { src, .. } => BootstrapPreviewLine {
-                verb: "link",
-                detail: rel_display(src, &plan.repo_root),
-            },
-            BootstrapAction::Setup(command) => BootstrapPreviewLine {
-                verb: "setup",
-                detail: command.clone(),
-            },
-            BootstrapAction::Skip { path, reason } => BootstrapPreviewLine {
-                verb: "skip",
-                detail: format!(
-                    "{path} ({})",
-                    match reason {
-                        SkipReason::EscapesRepo => "outside the repo",
-                        SkipReason::SourceMissing => "missing",
-                        SkipReason::DestinationExists => "already exists",
-                    }
-                ),
-            },
-        })
-        .collect()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NewWorktreeButton {
-    Create,
+pub enum NewWorktreeIntent {
+    SelectRepo(usize),
+    SetBranch(String),
+    SetBase(String),
+    SetLaunchAgent(Option<String>),
+    ToggleBootstrap,
+    TogglePreview,
+    Submit,
     Cancel,
+    Key(ModalKey),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewWorktreeRequest {
-    pub repo_root: String,
+    pub repo: String,
     pub branch: String,
+    /// `None` branches from the current HEAD.
     pub base: Option<String>,
     pub launch_agent: Option<String>,
+    /// Run the `.atlasterm.yaml` bootstrap plan.
     pub bootstrap: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NewWorktreeOutcome {
+    None,
     Create(NewWorktreeRequest),
     Cancel,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewWorktreeModal {
     repos: Vec<String>,
-    repo: usize,
-    branch: TextInputState,
-    branch_edited: bool,
-    base: TextInputState,
-    agent: Option<String>,
+    repo_index: usize,
     now: NaiveDateTime,
+    branch: String,
+    branch_edited: bool,
+    base: String,
+    launch_agent: Option<String>,
     plan: Option<BootstrapPlan>,
     bootstrap: bool,
-    plan_expanded: bool,
+    preview_expanded: bool,
 }
 
 impl NewWorktreeModal {
-    /// `repos` are candidate repo roots (the focused section's first); `base` is the default
-    /// base branch (usually the repo's current branch).
-    pub fn new(repos: Vec<String>, base: &str, clock: &dyn Clock) -> Self {
-        let now = clock.now_local();
+    pub fn new(repos: Vec<String>, launch_agent: Option<String>, clock: &dyn Clock) -> Self {
+        let now = clock.now();
+        let branch = suggested_branch(launch_agent.as_deref().unwrap_or(NO_AGENT_KIND), now);
         Self {
             repos,
-            repo: 0,
-            branch: TextInputState::single_line(&suggested_branch(None, now)),
-            branch_edited: false,
-            base: TextInputState::single_line(base),
-            agent: None,
+            repo_index: 0,
             now,
+            branch,
+            branch_edited: false,
+            base: String::new(),
+            launch_agent,
             plan: None,
             bootstrap: false,
-            plan_expanded: false,
+            preview_expanded: false,
         }
-    }
-
-    pub fn title(&self) -> &'static str {
-        "New Worktree"
     }
 
     pub fn repos(&self) -> &[String] {
         &self.repos
     }
 
-    pub fn repo_root(&self) -> Option<&str> {
-        self.repos.get(self.repo).map(String::as_str)
-    }
-
-    /// Switching repos clears the bootstrap plan; the shell recomputes it for the new repo.
-    pub fn select_repo(&mut self, index: usize) -> bool {
-        if index >= self.repos.len() {
-            return false;
-        }
-        if index != self.repo {
-            self.repo = index;
-            self.set_bootstrap_plan(None);
-        }
-        true
+    pub fn repo(&self) -> Option<&str> {
+        self.repos.get(self.repo_index).map(String::as_str)
     }
 
     pub fn branch(&self) -> &str {
-        self.branch.text()
-    }
-
-    pub fn branch_input_mut(&mut self) -> &mut TextInputState {
-        self.branch_edited = true;
-        &mut self.branch
-    }
-
-    /// Typing a branch stops auto-suggestion; clearing it resumes it.
-    pub fn set_branch(&mut self, branch: &str) {
-        self.branch.set_text(branch);
-        self.branch_edited = !branch.trim().is_empty();
+        &self.branch
     }
 
     pub fn base(&self) -> &str {
-        self.base.text()
-    }
-
-    pub fn base_input_mut(&mut self) -> &mut TextInputState {
-        &mut self.base
-    }
-
-    pub fn set_base(&mut self, base: &str) {
-        self.base.set_text(base);
+        &self.base
     }
 
     pub fn launch_agent(&self) -> Option<&str> {
-        self.agent.as_deref()
+        self.launch_agent.as_deref()
     }
 
-    /// Re-suggests the branch for the new agent unless the user typed one.
-    pub fn set_launch_agent(&mut self, agent: Option<&str>) {
-        self.agent = agent.map(str::to_string);
-        if !self.branch_edited {
-            self.branch
-                .set_text(&suggested_branch(self.agent.as_deref(), self.now));
-        }
+    pub fn can_create(&self) -> bool {
+        self.repo().is_some() && !self.branch.trim().is_empty()
     }
 
-    pub fn suggested_branch(&self) -> String {
-        suggested_branch(self.agent.as_deref(), self.now)
-    }
-
-    /// The `.atlasterm.yaml` plan for the selected repo, or `None` when it has no config.
-    /// Enables the bootstrap checkbox (checked by default) when present.
+    /// Plan from `git/bootstrap.rs` for the selected repo (`None` without `.atlasterm.yaml`).
+    /// A present plan turns the bootstrap checkbox on.
     pub fn set_bootstrap_plan(&mut self, plan: Option<BootstrapPlan>) {
         self.bootstrap = plan.is_some();
         self.plan = plan;
-        self.plan_expanded = false;
     }
 
     pub fn bootstrap_available(&self) -> bool {
         self.plan.is_some()
     }
 
-    pub fn bootstrap(&self) -> bool {
-        self.bootstrap
+    pub fn bootstrap_enabled(&self) -> bool {
+        self.bootstrap && self.bootstrap_available()
     }
 
-    pub fn set_bootstrap(&mut self, on: bool) {
-        self.bootstrap = on && self.plan.is_some();
+    pub fn preview_expanded(&self) -> bool {
+        self.preview_expanded
     }
 
-    pub fn plan_expanded(&self) -> bool {
-        self.plan_expanded
+    /// One line per plan action, in plan order: `copy …`, `link …`, `setup …`, `skip …`.
+    pub fn bootstrap_preview(&self) -> Vec<String> {
+        let Some(plan) = &self.plan else {
+            return Vec::new();
+        };
+        let rel = |p: &std::path::Path| {
+            p.strip_prefix(&plan.repo_root)
+                .unwrap_or(p)
+                .display()
+                .to_string()
+        };
+        plan.actions
+            .iter()
+            .map(|action| match action {
+                BootstrapAction::Copy { src, .. } => format!("copy {}", rel(src)),
+                BootstrapAction::Link { src, .. } => format!("link {}", rel(src)),
+                BootstrapAction::Setup(cmd) => format!("setup {cmd}"),
+                BootstrapAction::Skip { path, reason } => {
+                    let why = match reason {
+                        SkipReason::EscapesRepo => "outside the repo",
+                        SkipReason::SourceMissing => "source missing",
+                        SkipReason::DestinationExists => "destination exists",
+                    };
+                    format!("skip {path} ({why})")
+                }
+            })
+            .collect()
     }
 
-    pub fn toggle_plan_expanded(&mut self) {
-        self.plan_expanded = !self.plan_expanded;
-    }
-
-    /// Preview lines; empty without a plan.
-    pub fn plan_preview(&self) -> Vec<BootstrapPreviewLine> {
-        self.plan
-            .as_ref()
-            .map(bootstrap_preview)
-            .unwrap_or_default()
-    }
-
-    pub fn can_create(&self) -> bool {
-        let branch = self.branch.text().trim();
-        self.repo_root().is_some() && !branch.is_empty() && !branch_slug(branch).is_empty()
-    }
-
-    pub fn submit(&self) -> Option<NewWorktreeOutcome> {
-        if !self.can_create() {
-            return None;
-        }
-        let base = self.base.text().trim();
-        Some(NewWorktreeOutcome::Create(NewWorktreeRequest {
-            repo_root: self.repo_root()?.to_string(),
-            branch: self.branch.text().trim().to_string(),
-            base: (!base.is_empty()).then(|| base.to_string()),
-            launch_agent: self.agent.clone(),
-            bootstrap: self.bootstrap,
-        }))
-    }
-
-    pub fn click(&mut self, button: NewWorktreeButton) -> Option<NewWorktreeOutcome> {
-        match button {
-            NewWorktreeButton::Create => self.submit(),
-            NewWorktreeButton::Cancel => Some(NewWorktreeOutcome::Cancel),
+    fn resuggest(&mut self) {
+        if !self.branch_edited {
+            let kind = self.launch_agent.as_deref().unwrap_or(NO_AGENT_KIND);
+            self.branch = suggested_branch(kind, self.now);
         }
     }
 
-    /// Enter creates (when valid), Esc cancels.
-    pub fn key(&mut self, key: TextKey) -> Option<NewWorktreeOutcome> {
-        match key {
-            TextKey::Enter => self.submit(),
-            TextKey::Escape => Some(NewWorktreeOutcome::Cancel),
-            _ => None,
+    pub fn handle(&mut self, intent: NewWorktreeIntent) -> NewWorktreeOutcome {
+        match intent {
+            NewWorktreeIntent::SelectRepo(i) => {
+                if i < self.repos.len() && i != self.repo_index {
+                    self.repo_index = i;
+                    // The shell supplies the new repo's plan.
+                    self.set_bootstrap_plan(None);
+                }
+                NewWorktreeOutcome::None
+            }
+            NewWorktreeIntent::SetBranch(branch) => {
+                self.branch = branch;
+                self.branch_edited = true;
+                NewWorktreeOutcome::None
+            }
+            NewWorktreeIntent::SetBase(base) => {
+                self.base = base;
+                NewWorktreeOutcome::None
+            }
+            NewWorktreeIntent::SetLaunchAgent(agent) => {
+                self.launch_agent = agent;
+                self.resuggest();
+                NewWorktreeOutcome::None
+            }
+            NewWorktreeIntent::ToggleBootstrap => {
+                self.bootstrap = !self.bootstrap;
+                NewWorktreeOutcome::None
+            }
+            NewWorktreeIntent::TogglePreview => {
+                self.preview_expanded = !self.preview_expanded;
+                NewWorktreeOutcome::None
+            }
+            NewWorktreeIntent::Submit | NewWorktreeIntent::Key(ModalKey::Enter) => {
+                let Some(repo) = self.repo().filter(|_| self.can_create()) else {
+                    return NewWorktreeOutcome::None;
+                };
+                NewWorktreeOutcome::Create(NewWorktreeRequest {
+                    repo: repo.to_string(),
+                    branch: self.branch.trim().to_string(),
+                    base: non_blank(&self.base),
+                    launch_agent: self.launch_agent.clone(),
+                    bootstrap: self.bootstrap_enabled(),
+                })
+            }
+            NewWorktreeIntent::Cancel | NewWorktreeIntent::Key(ModalKey::Escape) => {
+                NewWorktreeOutcome::Cancel
+            }
+            NewWorktreeIntent::Key(_) => NewWorktreeOutcome::None,
         }
     }
 }
 
+// ------------------------------------------------------------------ Remove Worktree
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RemoveWorktreeButton {
-    Remove,
+pub enum RemoveWorktreeIntent {
+    ToggleForce,
+    Submit,
     Cancel,
+    Key(ModalKey),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoveWorktreeOutcome {
+    None,
     Remove { path: String, force: bool },
     Cancel,
 }
@@ -273,87 +234,64 @@ pub enum RemoveWorktreeOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoveWorktreeModal {
     path: String,
-    branch: Option<String>,
-    dirty_count: u32,
-    is_main: bool,
+    dirty_count: usize,
     force: bool,
 }
 
 impl RemoveWorktreeModal {
-    /// `dirty_count` comes from `GitWorktrees::status`; `is_main` from the worktree list.
-    pub fn new(path: &str, branch: Option<&str>, dirty_count: u32, is_main: bool) -> Self {
+    pub fn new(path: impl Into<String>, dirty_count: usize) -> Self {
         Self {
-            path: path.to_string(),
-            branch: branch.map(str::to_string),
+            path: path.into(),
             dirty_count,
-            is_main,
             force: false,
         }
-    }
-
-    pub fn title(&self) -> &'static str {
-        "Remove Worktree"
     }
 
     pub fn path(&self) -> &str {
         &self.path
     }
 
-    pub fn branch(&self) -> Option<&str> {
-        self.branch.as_deref()
-    }
-
-    pub fn dirty_count(&self) -> u32 {
+    pub fn dirty_count(&self) -> usize {
         self.dirty_count
     }
 
-    pub fn is_dirty(&self) -> bool {
-        self.dirty_count > 0
-    }
-
-    /// `3 uncommitted changes will be lost.`; `None` for a clean tree.
     pub fn dirty_warning(&self) -> Option<String> {
         match self.dirty_count {
             0 => None,
-            1 => Some("1 uncommitted change will be lost.".to_string()),
-            n => Some(format!("{n} uncommitted changes will be lost.")),
+            1 => Some("1 uncommitted change will be lost".to_string()),
+            n => Some(format!("{n} uncommitted changes will be lost")),
         }
     }
 
+    /// *Force (discard uncommitted changes)*.
     pub fn force(&self) -> bool {
         self.force
     }
 
-    /// *Force (discard uncommitted changes)*.
-    pub fn set_force(&mut self, force: bool) {
-        self.force = force;
-    }
-
-    /// The main worktree is never removable; a dirty tree needs Force.
     pub fn can_remove(&self) -> bool {
-        !self.is_main && (!self.is_dirty() || self.force)
+        self.dirty_count == 0 || self.force
     }
 
-    pub fn submit(&self) -> Option<RemoveWorktreeOutcome> {
-        self.can_remove().then(|| RemoveWorktreeOutcome::Remove {
-            path: self.path.clone(),
-            force: self.force,
-        })
-    }
-
-    pub fn click(&mut self, button: RemoveWorktreeButton) -> Option<RemoveWorktreeOutcome> {
-        match button {
-            RemoveWorktreeButton::Remove => self.submit(),
-            RemoveWorktreeButton::Cancel => Some(RemoveWorktreeOutcome::Cancel),
-        }
-    }
-
-    /// Enter removes (when allowed), Esc cancels.
-    pub fn key(&mut self, key: TextKey) -> Option<RemoveWorktreeOutcome> {
-        match key {
-            TextKey::Enter => self.submit(),
-            TextKey::Escape => Some(RemoveWorktreeOutcome::Cancel),
-            _ => None,
+    pub fn handle(&mut self, intent: RemoveWorktreeIntent) -> RemoveWorktreeOutcome {
+        match intent {
+            RemoveWorktreeIntent::ToggleForce => {
+                self.force = !self.force;
+                RemoveWorktreeOutcome::None
+            }
+            RemoveWorktreeIntent::Submit | RemoveWorktreeIntent::Key(ModalKey::Enter) => {
+                if self.can_remove() {
+                    RemoveWorktreeOutcome::Remove {
+                        path: self.path.clone(),
+                        force: self.force,
+                    }
+                } else {
+                    RemoveWorktreeOutcome::None
+                }
+            }
+            RemoveWorktreeIntent::Cancel | RemoveWorktreeIntent::Key(ModalKey::Escape) => {
+                RemoveWorktreeOutcome::Cancel
+            }
+            RemoveWorktreeIntent::Key(_) => RemoveWorktreeOutcome::None,
         }
     }
 }

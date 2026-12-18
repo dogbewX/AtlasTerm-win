@@ -1,21 +1,10 @@
-//! First-launch "Resume agent sessions later" Integration Offer modal.
+//! First-run IntegrationOfferModal ("Resume agent sessions later").
 
-use super::ConfigSink;
-use crate::integrations::installer::{IntegrationInstaller, IntegrationStatus};
-use crate::ui_kit::TextKey;
+use super::ModalKey;
+use crate::config::AppConfig;
+use crate::integrations::installer::IntegrationStatus;
 
 pub const INTEGRATION_OFFER_TITLE: &str = "Resume agent sessions later";
-
-/// Installs one kind's hook. Implemented by [`IntegrationInstaller`].
-pub trait IntegrationInstall {
-    fn install_kind(&self, kind: &str) -> Result<String, String>;
-}
-
-impl IntegrationInstall for IntegrationInstaller {
-    fn install_kind(&self, kind: &str) -> Result<String, String> {
-        self.install(kind).map_err(|e| e.to_string())
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OfferRow {
@@ -25,20 +14,45 @@ pub struct OfferRow {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IntegrationOfferButton {
+pub enum IntegrationOfferIntent {
+    Toggle(usize),
     Install,
     NotNow,
+    Key(ModalKey),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IntegrationOfferOutcome {
-    /// Installed the checked kinds; `messages` holds one line per kind (success or error).
-    Installed {
+    None,
+    /// Run the installer for `kinds`; every listed kind is recorded as offered.
+    Install {
         kinds: Vec<String>,
-        messages: Vec<String>,
+        offered: Vec<String>,
     },
-    /// Nothing installed; every listed kind was recorded as offered.
-    NotNow,
+    /// Record every listed kind as offered without installing.
+    NotNow {
+        offered: Vec<String>,
+    },
+}
+
+impl IntegrationOfferOutcome {
+    /// Kinds that must be added to `offered_integrations` (empty for `None`).
+    pub fn offered(&self) -> &[String] {
+        match self {
+            IntegrationOfferOutcome::None => &[],
+            IntegrationOfferOutcome::Install { offered, .. }
+            | IntegrationOfferOutcome::NotNow { offered } => offered,
+        }
+    }
+
+    /// Merge `offered()` into `offered_integrations` without duplicates.
+    pub fn apply_to(&self, cfg: &mut AppConfig) {
+        for kind in self.offered() {
+            if !cfg.offered_integrations.contains(kind) {
+                cfg.offered_integrations.push(kind.clone());
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,18 +61,17 @@ pub struct IntegrationOfferModal {
 }
 
 impl IntegrationOfferModal {
-    /// `pending` comes from `integrations::offer::pending_offer`; every row starts checked.
-    pub fn new(pending: &[IntegrationStatus]) -> Self {
-        Self {
-            rows: pending
-                .iter()
-                .map(|s| OfferRow {
-                    kind: s.kind.clone(),
-                    config_path: s.config_path.clone(),
-                    checked: true,
-                })
-                .collect(),
-        }
+    /// `pending` is `integrations::offer::pending_offer(..)`; every row starts checked.
+    pub fn new(pending: Vec<IntegrationStatus>) -> Self {
+        let rows = pending
+            .into_iter()
+            .map(|s| OfferRow {
+                kind: s.kind,
+                config_path: s.config_path,
+                checked: true,
+            })
+            .collect();
+        Self { rows }
     }
 
     pub fn title(&self) -> &'static str {
@@ -69,79 +82,35 @@ impl IntegrationOfferModal {
         &self.rows
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
-    }
-
-    pub fn toggle(&mut self, kind: &str) {
-        if let Some(row) = self.rows.iter_mut().find(|r| r.kind == kind) {
-            row.checked = !row.checked;
-        }
-    }
-
-    pub fn set_checked(&mut self, kind: &str, checked: bool) {
-        if let Some(row) = self.rows.iter_mut().find(|r| r.kind == kind) {
-            row.checked = checked;
-        }
-    }
-
-    pub fn checked_kinds(&self) -> Vec<String> {
-        self.rows
-            .iter()
-            .filter(|r| r.checked)
-            .map(|r| r.kind.clone())
-            .collect()
-    }
-
-    pub fn listed_kinds(&self) -> Vec<String> {
+    fn offered(&self) -> Vec<String> {
         self.rows.iter().map(|r| r.kind.clone()).collect()
     }
 
-    /// Install runs the installer for checked kinds; Not now installs nothing. Both add every
-    /// listed kind to `offered_integrations`, so neither choice re-prompts.
-    pub fn click(
-        &mut self,
-        button: IntegrationOfferButton,
-        installer: &dyn IntegrationInstall,
-        config: &dyn ConfigSink,
-    ) -> Result<IntegrationOfferOutcome, String> {
-        let outcome = match button {
-            IntegrationOfferButton::Install => {
-                let kinds = self.checked_kinds();
-                let messages = kinds
-                    .iter()
-                    .map(|kind| match installer.install_kind(kind) {
-                        Ok(message) => message,
-                        Err(error) => format!("{kind}: error: {error}"),
-                    })
-                    .collect();
-                IntegrationOfferOutcome::Installed { kinds, messages }
+    pub fn handle(&mut self, intent: IntegrationOfferIntent) -> IntegrationOfferOutcome {
+        match intent {
+            IntegrationOfferIntent::Toggle(i) => {
+                if let Some(row) = self.rows.get_mut(i) {
+                    row.checked = !row.checked;
+                }
+                IntegrationOfferOutcome::None
             }
-            IntegrationOfferButton::NotNow => IntegrationOfferOutcome::NotNow,
-        };
-        let listed = self.listed_kinds();
-        config.update_config(&mut |cfg| {
-            for kind in &listed {
-                if !cfg.offered_integrations.contains(kind) {
-                    cfg.offered_integrations.push(kind.clone());
+            IntegrationOfferIntent::Install | IntegrationOfferIntent::Key(ModalKey::Enter) => {
+                IntegrationOfferOutcome::Install {
+                    kinds: self
+                        .rows
+                        .iter()
+                        .filter(|r| r.checked)
+                        .map(|r| r.kind.clone())
+                        .collect(),
+                    offered: self.offered(),
                 }
             }
-        })?;
-        Ok(outcome)
-    }
-
-    /// Enter installs, Esc is Not now.
-    pub fn key(
-        &mut self,
-        key: TextKey,
-        installer: &dyn IntegrationInstall,
-        config: &dyn ConfigSink,
-    ) -> Result<Option<IntegrationOfferOutcome>, String> {
-        let button = match key {
-            TextKey::Enter => IntegrationOfferButton::Install,
-            TextKey::Escape => IntegrationOfferButton::NotNow,
-            _ => return Ok(None),
-        };
-        self.click(button, installer, config).map(Some)
+            IntegrationOfferIntent::NotNow | IntegrationOfferIntent::Key(ModalKey::Escape) => {
+                IntegrationOfferOutcome::NotNow {
+                    offered: self.offered(),
+                }
+            }
+            IntegrationOfferIntent::Key(_) => IntegrationOfferOutcome::None,
+        }
     }
 }

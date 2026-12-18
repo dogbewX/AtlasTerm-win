@@ -1,62 +1,70 @@
 //! New Section… and Remove Section… modals.
 
-use super::FolderPicker;
-use crate::git::path_leaf_name;
-use crate::ui_kit::{Clipboard, KeyModifiers, TextInputOutcome, TextInputState, TextKey};
+use super::ModalKey;
+use crate::ui_kit::TextInputState;
 
-/// Where a new section's sessions start.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FolderChoice {
-    UseDefault,
-    Chosen(String),
+pub struct SectionChoice {
+    pub id: String,
+    pub name: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NewSectionButton {
+/// Last path component of a folder (both separators, trailing separators ignored).
+fn folder_basename(path: &str) -> String {
+    path.trim_end_matches(['\\', '/'])
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+// ------------------------------------------------------------------ New Section
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewSectionIntent {
+    SetName(String),
     UseDefaultFolder,
+    /// *Choose folder…*: the shell answers `RequestPick` with the folder picker.
     ChooseFolder,
-    Create,
+    FolderPicked(Option<String>),
+    Submit,
     Cancel,
+    Key(ModalKey),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NewSectionOutcome {
-    /// `folder` is `None` for *Use default folder* (matches `SessionModel::create_section`).
-    Create {
-        name: String,
-        folder: Option<String>,
-    },
+    None,
+    RequestPick,
+    Create { name: String, folder: String },
     Cancel,
 }
 
-/// `Ctrl+Shift+N` / `Ctrl+Shift+O` / Explorer folder drop.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewSectionModal {
     name: TextInputState,
-    folder: FolderChoice,
     default_folder: String,
+    chosen_folder: Option<String>,
+    use_default: bool,
 }
 
 impl NewSectionModal {
-    /// `default_folder` is the resolved app default folder, shown next to *Use default folder*.
     pub fn new(default_folder: impl Into<String>) -> Self {
         Self {
             name: TextInputState::single_line(""),
-            folder: FolderChoice::UseDefault,
             default_folder: default_folder.into(),
+            chosen_folder: None,
+            use_default: true,
         }
     }
 
-    /// A folder dropped from Explorer pre-fills the folder and the name from its basename.
-    pub fn from_folder_drop(default_folder: impl Into<String>, folder: &str) -> Self {
+    /// Explorer folder drop: pre-fills the folder and the name from its basename.
+    pub fn from_folder_drop(path: &str, default_folder: impl Into<String>) -> Self {
         let mut modal = Self::new(default_folder);
-        modal.name.set_text(&path_leaf_name(folder));
-        modal.folder = FolderChoice::Chosen(folder.to_string());
+        modal.name.set_text(&folder_basename(path));
+        modal.chosen_folder = Some(path.to_string());
+        modal.use_default = false;
         modal
-    }
-
-    pub fn title(&self) -> &'static str {
-        "New Section"
     }
 
     pub fn name(&self) -> &str {
@@ -71,117 +79,57 @@ impl NewSectionModal {
         &mut self.name
     }
 
-    pub fn set_name(&mut self, name: &str) {
-        self.name.set_text(name);
+    pub fn uses_default_folder(&self) -> bool {
+        self.use_default
     }
 
-    pub fn folder(&self) -> &FolderChoice {
-        &self.folder
-    }
-
-    pub fn default_folder(&self) -> &str {
-        &self.default_folder
-    }
-
-    /// The folder the section will start in.
-    pub fn effective_folder(&self) -> &str {
-        match &self.folder {
-            FolderChoice::UseDefault => &self.default_folder,
-            FolderChoice::Chosen(path) => path,
+    pub fn folder(&self) -> &str {
+        match (&self.chosen_folder, self.use_default) {
+            (Some(folder), false) => folder,
+            _ => &self.default_folder,
         }
     }
 
-    pub fn use_default_folder(&mut self) {
-        self.folder = FolderChoice::UseDefault;
-    }
-
-    /// Opens the picker; a cancelled pick keeps the current choice. Returns true when changed.
-    pub fn choose_folder(&mut self, picker: &dyn FolderPicker) -> bool {
-        let start = self.effective_folder().to_string();
-        match picker.pick_folder(Some(&start)) {
-            Some(path) if !path.trim().is_empty() => {
-                self.folder = FolderChoice::Chosen(path);
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// Empty or whitespace names disable Create.
     pub fn can_create(&self) -> bool {
-        !self.name.text().trim().is_empty()
+        !self.name().trim().is_empty()
     }
 
-    /// `None` while the name is invalid.
-    pub fn submit(&self) -> Option<NewSectionOutcome> {
-        if !self.can_create() {
-            return None;
-        }
-        Some(NewSectionOutcome::Create {
-            name: self.name.text().trim().to_string(),
-            folder: match &self.folder {
-                FolderChoice::UseDefault => None,
-                FolderChoice::Chosen(path) => Some(path.clone()),
-            },
-        })
-    }
-
-    pub fn click(
-        &mut self,
-        button: NewSectionButton,
-        picker: &dyn FolderPicker,
-    ) -> Option<NewSectionOutcome> {
-        match button {
-            NewSectionButton::UseDefaultFolder => {
-                self.use_default_folder();
-                None
+    pub fn handle(&mut self, intent: NewSectionIntent) -> NewSectionOutcome {
+        match intent {
+            NewSectionIntent::SetName(name) => {
+                self.name.set_text(&name);
+                NewSectionOutcome::None
             }
-            NewSectionButton::ChooseFolder => {
-                self.choose_folder(picker);
-                None
+            NewSectionIntent::UseDefaultFolder => {
+                self.use_default = true;
+                NewSectionOutcome::None
             }
-            NewSectionButton::Create => self.submit(),
-            NewSectionButton::Cancel => Some(NewSectionOutcome::Cancel),
-        }
-    }
-
-    /// Keys go to the name field; Enter creates (when valid) and Esc cancels.
-    pub fn key(
-        &mut self,
-        key: TextKey,
-        mods: KeyModifiers,
-        clipboard: &mut dyn Clipboard,
-    ) -> Option<NewSectionOutcome> {
-        match self.name.handle_key(key, mods, clipboard) {
-            TextInputOutcome::Commit(_) => self.submit(),
-            TextInputOutcome::Cancel => Some(NewSectionOutcome::Cancel),
-            _ => None,
-        }
-    }
-}
-
-/// A section as listed in pickers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SectionRef {
-    pub id: String,
-    pub name: String,
-}
-
-impl SectionRef {
-    pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
-        Self {
-            id: id.into(),
-            name: name.into(),
+            NewSectionIntent::ChooseFolder => NewSectionOutcome::RequestPick,
+            NewSectionIntent::FolderPicked(Some(folder)) if !folder.trim().is_empty() => {
+                self.chosen_folder = Some(folder);
+                self.use_default = false;
+                NewSectionOutcome::None
+            }
+            NewSectionIntent::FolderPicked(_) => NewSectionOutcome::None,
+            NewSectionIntent::Submit | NewSectionIntent::Key(ModalKey::Enter) => {
+                if self.can_create() {
+                    NewSectionOutcome::Create {
+                        name: self.name().trim().to_string(),
+                        folder: self.folder().to_string(),
+                    }
+                } else {
+                    NewSectionOutcome::None
+                }
+            }
+            NewSectionIntent::Cancel | NewSectionIntent::Key(ModalKey::Escape) => {
+                NewSectionOutcome::Cancel
+            }
+            NewSectionIntent::Key(_) => NewSectionOutcome::None,
         }
     }
 }
 
-/// What happens to the removed section's sessions.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SessionDisposition {
-    MoveTo(String),
-    Close,
-}
+// ------------------------------------------------------------------ Remove Section
 
 /// What happens to the removed section's saved commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -192,91 +140,87 @@ pub enum SavedCommandPolicy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RemoveSectionButton {
-    Remove,
-    Cancel,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RemoveSectionOutcome {
-    /// Arguments for `session_remove_section` plus the saved-command store call.
-    Remove {
-        section_id: String,
-        move_tabs_to: Option<String>,
-        delete_saved_commands: bool,
-    },
-    Cancel,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RemoveSectionError {
-    #[error("the last section cannot be removed")]
+    /// The last remaining section cannot be removed.
     LastSection,
-    #[error("unknown section: {0}")]
-    UnknownSection(String),
+    /// `section_id` is not in the section list.
+    UnknownSection,
 }
 
-/// The last remaining section cannot be removed.
+/// True when a section can be removed from a list of `section_count` sections.
 pub fn can_remove_section(section_count: usize) -> bool {
     section_count > 1
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoveSectionIntent {
+    MoveSessionsTo(String),
+    /// *Close them*: close the section's sessions instead of moving them.
+    CloseSessions,
+    MoveSavedCommandsToAll,
+    DeleteSavedCommands,
+    Submit,
+    Cancel,
+    Key(ModalKey),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoveSectionOutcome {
+    None,
+    Remove {
+        section_id: String,
+        /// `None` closes the sessions.
+        move_sessions_to: Option<String>,
+        saved_commands: SavedCommandPolicy,
+    },
+    Cancel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoveSectionModal {
-    section: SectionRef,
-    targets: Vec<SectionRef>,
+    section_id: String,
+    targets: Vec<SectionChoice>,
     session_count: usize,
     saved_command_count: usize,
-    disposition: SessionDisposition,
-    saved_policy: SavedCommandPolicy,
+    move_to: Option<String>,
+    saved_commands: SavedCommandPolicy,
 }
 
 impl RemoveSectionModal {
-    /// `sections` is every section in sidebar order (including `section_id`);
-    /// `saved_command_count` is `section_saved_command_count(section_id)`.
+    /// `saved_command_count` follows `section_saved_command_count` for `section_id`.
     pub fn new(
         section_id: &str,
-        sections: &[SectionRef],
+        sections: Vec<SectionChoice>,
         session_count: usize,
         saved_command_count: usize,
     ) -> Result<Self, RemoveSectionError> {
-        let section = sections
-            .iter()
-            .find(|s| s.id == section_id)
-            .cloned()
-            .ok_or_else(|| RemoveSectionError::UnknownSection(section_id.to_string()))?;
+        if !sections.iter().any(|s| s.id == section_id) {
+            return Err(RemoveSectionError::UnknownSection);
+        }
         if !can_remove_section(sections.len()) {
             return Err(RemoveSectionError::LastSection);
         }
-        let targets: Vec<SectionRef> = sections
-            .iter()
+        let targets: Vec<SectionChoice> = sections
+            .into_iter()
             .filter(|s| s.id != section_id)
-            .cloned()
             .collect();
-        let disposition = match targets.first() {
-            Some(first) if session_count > 0 => SessionDisposition::MoveTo(first.id.clone()),
-            _ => SessionDisposition::Close,
-        };
+        let move_to = targets.first().map(|s| s.id.clone());
         Ok(Self {
-            section,
+            section_id: section_id.to_string(),
             targets,
             session_count,
             saved_command_count,
-            disposition,
-            saved_policy: SavedCommandPolicy::MoveToAll,
+            move_to,
+            saved_commands: SavedCommandPolicy::MoveToAll,
         })
     }
 
-    pub fn title(&self) -> String {
-        format!("Remove Section \u{201c}{}\u{201d}", self.section.name)
+    pub fn section_id(&self) -> &str {
+        &self.section_id
     }
 
-    pub fn section(&self) -> &SectionRef {
-        &self.section
-    }
-
-    /// Sections the sessions can move to (every section but this one).
-    pub fn targets(&self) -> &[SectionRef] {
+    /// Sections the sessions can move to (every other section).
+    pub fn targets(&self) -> &[SectionChoice] {
         &self.targets
     }
 
@@ -288,67 +232,50 @@ impl RemoveSectionModal {
         self.saved_command_count
     }
 
-    /// The move-vs-close choice only shows when the section has sessions.
-    pub fn shows_session_choice(&self) -> bool {
-        self.session_count > 0
-    }
-
-    /// The saved-command choice only shows when the section has saved commands.
     pub fn shows_saved_command_choice(&self) -> bool {
         self.saved_command_count > 0
     }
 
-    pub fn disposition(&self) -> &SessionDisposition {
-        &self.disposition
+    /// Selected move target; `None` means *Close them*.
+    pub fn move_target(&self) -> Option<&str> {
+        self.move_to.as_deref()
     }
 
-    pub fn saved_policy(&self) -> SavedCommandPolicy {
-        self.saved_policy
+    pub fn saved_command_policy(&self) -> SavedCommandPolicy {
+        self.saved_commands
     }
 
-    /// Selects a target section; ignores unknown ids and the section being removed.
-    pub fn move_sessions_to(&mut self, target_id: &str) -> bool {
-        if self.targets.iter().any(|t| t.id == target_id) {
-            self.disposition = SessionDisposition::MoveTo(target_id.to_string());
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn close_sessions(&mut self) {
-        self.disposition = SessionDisposition::Close;
-    }
-
-    pub fn set_saved_policy(&mut self, policy: SavedCommandPolicy) {
-        self.saved_policy = policy;
-    }
-
-    pub fn submit(&self) -> RemoveSectionOutcome {
-        RemoveSectionOutcome::Remove {
-            section_id: self.section.id.clone(),
-            move_tabs_to: match &self.disposition {
-                SessionDisposition::MoveTo(id) if self.session_count > 0 => Some(id.clone()),
-                _ => None,
-            },
-            delete_saved_commands: self.saved_command_count > 0
-                && self.saved_policy == SavedCommandPolicy::DeleteWithSection,
-        }
-    }
-
-    pub fn click(&mut self, button: RemoveSectionButton) -> RemoveSectionOutcome {
-        match button {
-            RemoveSectionButton::Remove => self.submit(),
-            RemoveSectionButton::Cancel => RemoveSectionOutcome::Cancel,
-        }
-    }
-
-    /// Enter removes, Esc cancels.
-    pub fn key(&mut self, key: TextKey) -> Option<RemoveSectionOutcome> {
-        match key {
-            TextKey::Enter => Some(self.submit()),
-            TextKey::Escape => Some(RemoveSectionOutcome::Cancel),
-            _ => None,
+    pub fn handle(&mut self, intent: RemoveSectionIntent) -> RemoveSectionOutcome {
+        match intent {
+            RemoveSectionIntent::MoveSessionsTo(id) => {
+                if self.targets.iter().any(|s| s.id == id) {
+                    self.move_to = Some(id);
+                }
+                RemoveSectionOutcome::None
+            }
+            RemoveSectionIntent::CloseSessions => {
+                self.move_to = None;
+                RemoveSectionOutcome::None
+            }
+            RemoveSectionIntent::MoveSavedCommandsToAll => {
+                self.saved_commands = SavedCommandPolicy::MoveToAll;
+                RemoveSectionOutcome::None
+            }
+            RemoveSectionIntent::DeleteSavedCommands => {
+                self.saved_commands = SavedCommandPolicy::DeleteWithSection;
+                RemoveSectionOutcome::None
+            }
+            RemoveSectionIntent::Submit | RemoveSectionIntent::Key(ModalKey::Enter) => {
+                RemoveSectionOutcome::Remove {
+                    section_id: self.section_id.clone(),
+                    move_sessions_to: self.move_to.clone(),
+                    saved_commands: self.saved_commands,
+                }
+            }
+            RemoveSectionIntent::Cancel | RemoveSectionIntent::Key(ModalKey::Escape) => {
+                RemoveSectionOutcome::Cancel
+            }
+            RemoveSectionIntent::Key(_) => RemoveSectionOutcome::None,
         }
     }
 }

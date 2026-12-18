@@ -1,142 +1,91 @@
-//! First-run Atlas Suite EULA gate. While it shows, no `PaneHost` or ConPTY is spawned.
+//! Blocking LicenseGate (Atlas Suite EULA). Shown while `!eula_ok()`; nothing spawns until Agree.
 
-use super::{ConfigSink, FocusRing};
-use crate::eula::{ensure_spawn_allowed, launch_phase, LaunchPhase, EULA_TEXT, EULA_VERSION};
-use crate::ui_kit::{KeyModifiers, ScrollState, TextKey};
+use super::ModalKey;
+use crate::config::AppConfig;
+use crate::eula::{EULA_TEXT, EULA_VERSION};
+use crate::ui_kit::ScrollState;
+
+/// Pixels scrolled per wheel notch in the agreement view.
+const WHEEL_STEP: f32 = 48.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LicenseGateButton {
+pub enum LicenseGateIntent {
     Agree,
     Quit,
+    /// Esc / close: the gate cannot be dismissed, so this is ignored.
+    Cancel,
+    Key(ModalKey),
+    /// `WM_MOUSEWHEEL` delta over the agreement text.
+    Wheel(i32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LicenseGateOutcome {
-    /// `eula_accepted_version` was saved; continue to the next launch phase.
-    Accepted,
-    /// Post `PostQuitMessage(0)` without spawning anything.
+    None,
+    /// Persist `eula_accepted_version` and advance the launch phase.
+    Accept,
+    /// `PostQuitMessage(0)` with zero spawns.
     Quit,
 }
 
-const BUTTONS: [LicenseGateButton; 2] = [LicenseGateButton::Agree, LicenseGateButton::Quit];
-
-/// Blocking license gate. Esc never dismisses it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LicenseGate {
-    accepted: bool,
-    scroll: ScrollState,
-    focus: FocusRing,
+impl LicenseGateOutcome {
+    pub fn apply_to(&self, cfg: &mut AppConfig) {
+        if *self == LicenseGateOutcome::Accept {
+            cfg.eula_accepted_version = EULA_VERSION;
+        }
+    }
 }
 
-impl Default for LicenseGate {
-    fn default() -> Self {
-        Self::new()
-    }
+#[derive(Debug, Clone, PartialEq)]
+pub struct LicenseGate {
+    scroll: ScrollState,
+    accepted: bool,
 }
 
 impl LicenseGate {
-    pub fn new() -> Self {
+    /// `viewport` is the visible height of the agreement text area.
+    pub fn new(viewport: f32) -> Self {
         Self {
+            scroll: ScrollState::new(0.0, viewport),
             accepted: false,
-            scroll: ScrollState::default(),
-            focus: FocusRing::new(BUTTONS.len(), 0),
         }
-    }
-
-    /// Whether the gate must show for this launch.
-    pub fn is_required(eula_ok: bool) -> bool {
-        launch_phase(eula_ok, false) == LaunchPhase::Eula
     }
 
     pub fn text(&self) -> &'static str {
         EULA_TEXT
     }
 
-    pub fn title(&self) -> &'static str {
-        "Atlas Suite License Agreement"
-    }
-
-    pub fn buttons(&self) -> &'static [LicenseGateButton] {
-        &BUTTONS
-    }
-
-    pub fn focused(&self) -> LicenseGateButton {
-        BUTTONS[self.focus.index()]
+    pub fn is_accepted(&self) -> bool {
+        self.accepted
     }
 
     pub fn scroll(&self) -> &ScrollState {
         &self.scroll
     }
 
-    /// The full EULA text scrolls; the painter sets the extent from the laid-out text height.
-    pub fn scroll_mut(&mut self) -> &mut ScrollState {
-        &mut self.scroll
+    /// Measured height of the laid-out agreement text.
+    pub fn set_content_height(&mut self, height: f32) {
+        let viewport = self.scroll.viewport();
+        self.scroll.set_extent(height, viewport);
     }
 
-    pub fn is_accepted(&self) -> bool {
-        self.accepted
+    pub fn set_viewport(&mut self, viewport: f32) {
+        let content = self.scroll.content();
+        self.scroll.set_extent(content, viewport);
     }
 
-    /// `Err` until Agree succeeds.
-    pub fn spawn_allowed(&self) -> Result<(), String> {
-        ensure_spawn_allowed(self.accepted)
-    }
-
-    /// The phase to show after Agree.
-    pub fn next_phase(&self, needs_folder_prompt: bool) -> LaunchPhase {
-        launch_phase(self.accepted, needs_folder_prompt)
-    }
-
-    /// Agree writes `eula_accepted_version = EULA_VERSION`; Quit writes nothing.
-    pub fn click(
-        &mut self,
-        button: LicenseGateButton,
-        config: &dyn ConfigSink,
-    ) -> Result<LicenseGateOutcome, String> {
-        match button {
-            LicenseGateButton::Agree => {
-                config.update_config(&mut |cfg| {
-                    cfg.eula_accepted_version = cfg.eula_accepted_version.max(EULA_VERSION)
-                })?;
+    pub fn handle(&mut self, intent: LicenseGateIntent) -> LicenseGateOutcome {
+        match intent {
+            LicenseGateIntent::Agree => {
                 self.accepted = true;
-                Ok(LicenseGateOutcome::Accepted)
+                LicenseGateOutcome::Accept
             }
-            LicenseGateButton::Quit => Ok(LicenseGateOutcome::Quit),
-        }
-    }
-
-    /// Tab cycles Agree/Quit, Enter or Space activates the focused button, Up/Down scroll.
-    /// Esc is ignored. `Ok(None)` means the gate stays open.
-    pub fn key(
-        &mut self,
-        key: TextKey,
-        mods: KeyModifiers,
-        config: &dyn ConfigSink,
-    ) -> Result<Option<LicenseGateOutcome>, String> {
-        match key {
-            TextKey::Tab => {
-                self.focus.tab(mods);
-                Ok(None)
+            LicenseGateIntent::Quit => LicenseGateOutcome::Quit,
+            LicenseGateIntent::Wheel(delta) => {
+                self.scroll.wheel(delta, WHEEL_STEP);
+                LicenseGateOutcome::None
             }
-            TextKey::Enter | TextKey::Char(' ') => self.click(self.focused(), config).map(Some),
-            TextKey::Up => {
-                self.scroll.scroll_by(-40.0);
-                Ok(None)
-            }
-            TextKey::Down => {
-                self.scroll.scroll_by(40.0);
-                Ok(None)
-            }
-            TextKey::Home => {
-                self.scroll.scroll_to(0.0);
-                Ok(None)
-            }
-            TextKey::End => {
-                let max = self.scroll.max_offset();
-                self.scroll.scroll_to(max);
-                Ok(None)
-            }
-            _ => Ok(None),
+            LicenseGateIntent::Cancel | LicenseGateIntent::Key(_) => LicenseGateOutcome::None,
         }
     }
 }

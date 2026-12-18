@@ -1,39 +1,44 @@
-//! First-launch "Choose the folder AtlasTerm starts in" modal.
+//! First-run DefaultFolderModal ("Choose the folder AtlasTerm starts in").
 
-use super::{ConfigSink, FocusRing, FolderPicker};
-use crate::ui_kit::{KeyModifiers, TextKey};
+use super::ModalKey;
+use crate::config::AppConfig;
 
 pub const DEFAULT_FOLDER_TITLE: &str = "Choose the folder AtlasTerm starts in";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DefaultFolderButton {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DefaultFolderIntent {
+    /// **Choose…**: the shell answers `RequestPick` with `shell_ui::pick_folder(Some(hwnd), ..)`.
     Choose,
+    /// Picker result; `None` when the user cancelled it.
+    Picked(Option<String>),
+    /// **Use Home** (`%USERPROFILE%`).
     UseHome,
+    Key(ModalKey),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DefaultFolderOutcome {
-    /// `default_folder` was saved as this path.
-    Saved(String),
+    None,
+    RequestPick,
+    Set(String),
 }
 
-const BUTTONS: [DefaultFolderButton; 2] =
-    [DefaultFolderButton::Choose, DefaultFolderButton::UseHome];
+impl DefaultFolderOutcome {
+    pub fn apply_to(&self, cfg: &mut AppConfig) {
+        if let DefaultFolderOutcome::Set(path) = self {
+            cfg.default_folder = Some(path.clone());
+        }
+    }
+}
 
-/// Must resolve (Choose… or Use Home) before the Integration Offer shows. Esc is ignored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefaultFolderModal {
     home: String,
-    focus: FocusRing,
 }
 
 impl DefaultFolderModal {
-    /// `home` is `%USERPROFILE%`.
     pub fn new(home: impl Into<String>) -> Self {
-        Self {
-            home: home.into(),
-            focus: FocusRing::new(BUTTONS.len(), 0),
-        }
+        Self { home: home.into() }
     }
 
     pub fn title(&self) -> &'static str {
@@ -44,49 +49,16 @@ impl DefaultFolderModal {
         &self.home
     }
 
-    pub fn buttons(&self) -> &'static [DefaultFolderButton] {
-        &BUTTONS
-    }
-
-    pub fn focused(&self) -> DefaultFolderButton {
-        BUTTONS[self.focus.index()]
-    }
-
-    /// Choose… opens the picker (cancel keeps the modal open, `Ok(None)`); Use Home saves
-    /// `%USERPROFILE%`. Both persist `default_folder`.
-    pub fn click(
-        &mut self,
-        button: DefaultFolderButton,
-        picker: &dyn FolderPicker,
-        config: &dyn ConfigSink,
-    ) -> Result<Option<DefaultFolderOutcome>, String> {
-        let folder = match button {
-            DefaultFolderButton::Choose => match picker.pick_folder(Some(&self.home)) {
-                Some(path) if !path.trim().is_empty() => path,
-                _ => return Ok(None),
-            },
-            DefaultFolderButton::UseHome => self.home.clone(),
-        };
-        let saved = folder.clone();
-        config.update_config(&mut |cfg| cfg.default_folder = Some(saved.clone()))?;
-        Ok(Some(DefaultFolderOutcome::Saved(folder)))
-    }
-
-    /// Tab cycles, Enter/Space activates the focused button, Esc is ignored.
-    pub fn key(
-        &mut self,
-        key: TextKey,
-        mods: KeyModifiers,
-        picker: &dyn FolderPicker,
-        config: &dyn ConfigSink,
-    ) -> Result<Option<DefaultFolderOutcome>, String> {
-        match key {
-            TextKey::Tab => {
-                self.focus.tab(mods);
-                Ok(None)
+    pub fn handle(&mut self, intent: DefaultFolderIntent) -> DefaultFolderOutcome {
+        match intent {
+            DefaultFolderIntent::Choose => DefaultFolderOutcome::RequestPick,
+            DefaultFolderIntent::Picked(Some(path)) if !path.trim().is_empty() => {
+                DefaultFolderOutcome::Set(path)
             }
-            TextKey::Enter | TextKey::Char(' ') => self.click(self.focused(), picker, config),
-            _ => Ok(None),
+            DefaultFolderIntent::Picked(_) => DefaultFolderOutcome::None,
+            DefaultFolderIntent::UseHome => DefaultFolderOutcome::Set(self.home.clone()),
+            // The folder must be resolved; Esc/Enter do not pick for the user.
+            DefaultFolderIntent::Key(_) => DefaultFolderOutcome::None,
         }
     }
 }
