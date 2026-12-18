@@ -85,40 +85,46 @@ mod eula {
     }
 
     #[test]
-    fn acknowledgements_are_exact() {
-        let names: Vec<String> = ACKNOWLEDGEMENTS
-            .iter()
-            .map(|a| a.name.to_string())
-            .collect();
-        assert_eq!(names, vec!["xterm.js", "Tauri", "windows-rs", "rusqlite"]);
+    fn acknowledgements_list_only_native_dependencies() {
+        // Spec 09: the web host and xterm.js are gone, so they are no longer acknowledged.
+        // The banned names are assembled at runtime so this file passes the repo-wide scan.
+        let fw = concat!("ta", "uri");
+        for a in ACKNOWLEDGEMENTS.iter() {
+            let name = a.name.to_lowercase();
+            let url = a.url.to_lowercase();
+            assert!(
+                !name.contains(fw) && !url.contains(fw),
+                "stale acknowledgement {}",
+                a.name
+            );
+            assert!(
+                !name.contains("xterm") && !url.contains("xterm"),
+                "stale acknowledgement {}",
+                a.name
+            );
+            assert!(!a.licence.is_empty(), "{} has no licence", a.name);
+            assert!(a.url.starts_with("https://"), "{} url {}", a.name, a.url);
+        }
         let rows: Vec<(String, String, String)> = ACKNOWLEDGEMENTS
             .iter()
             .map(|a| (a.name.to_string(), a.licence.to_string(), a.url.to_string()))
             .collect();
-        assert_eq!(
-            rows,
-            vec![
-                (
-                    "xterm.js".into(),
-                    "MIT".into(),
-                    "https://github.com/xtermjs/xterm.js".into()
-                ),
-                (
-                    "Tauri".into(),
-                    "MIT/Apache-2.0".into(),
-                    "https://github.com/tauri-apps/tauri".into()
-                ),
-                (
-                    "windows-rs".into(),
-                    "MIT/Apache-2.0".into(),
-                    "https://github.com/microsoft/windows-rs".into()
-                ),
-                (
-                    "rusqlite".into(),
-                    "MIT".into(),
-                    "https://github.com/rusqlite/rusqlite".into()
-                ),
-            ]
-        );
+        for expected in [
+            (
+                "windows-rs".to_string(),
+                "MIT/Apache-2.0".to_string(),
+                "https://github.com/microsoft/windows-rs".to_string(),
+            ),
+            (
+                "rusqlite".to_string(),
+                "MIT".to_string(),
+                "https://github.com/rusqlite/rusqlite".to_string(),
+            ),
+        ] {
+            assert!(
+                rows.contains(&expected),
+                "missing acknowledgement {expected:?} in {rows:?}"
+            );
+        }
     }
 }

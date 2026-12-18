@@ -550,7 +550,7 @@ impl WorktreeRuntime for FakeWorktrees {
             Value::Null
         } else {
             json!({"copied": [".env"], "linked": [{"path": "node_modules", "kind": "junction"}],
-                   "skipped": [], "setup": "npm ci"})
+                   "skipped": [], "setup": "yarn install"})
         };
         Ok(json!({"path": path, "branch": request.branch, "sectionId": sid, "paneId": pid,
                   "bootstrap": bootstrap}))
@@ -708,7 +708,7 @@ fn worktree_create_happy_path_returns_section_and_pane() {
     let b = &v["bootstrap"];
     assert!(b.is_object(), "bootstrap report expected: {v}");
     assert_eq!(b["copied"], json!([".env"]));
-    assert_eq!(b["setup"], "npm ci");
+    assert_eq!(b["setup"], "yarn install");
 
     let calls = t.wt.calls.lock().unwrap();
     let req = &calls.creates[0];

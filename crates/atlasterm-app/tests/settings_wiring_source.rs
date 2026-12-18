@@ -113,7 +113,7 @@ fn settings_and_update_commands_are_registered() {
     let lib = src("lib.rs");
     assert!(lib.contains("mod settings_commands"));
     assert!(lib.contains("mod update_service"));
-    assert!(!lib.contains("generate_handler!"), "no Tauri command registration");
+    assert!(!lib.contains("generate_handler!"), "no web-host command registration");
     let services = format!("{}\n{}", src("settings_commands.rs"), src("update_service.rs"));
     for cmd in [
         "app_launch_state",

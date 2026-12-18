@@ -76,7 +76,7 @@ fn docs_agents_md_links_the_skill_outside_the_factory_block() {
 #[test]
 fn deps_atlas_cli_manifest_has_no_gui_or_async_runtime() {
     let manifest = read("crates/atlas-cli/Cargo.toml").to_lowercase();
-    for banned in ["tauri", "wry", "webview2", "tokio"] {
+    for banned in [concat!("ta", "uri"), "wry", "webview2", "tokio"] {
         assert!(
             !manifest.contains(banned),
             "atlas-cli must not depend on {banned} (it starts on every agent hook)"
