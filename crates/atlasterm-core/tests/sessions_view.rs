@@ -736,7 +736,7 @@ mod sessions_view {
         vec![
             command(1, 300.0, "cargo build", Some("Compiling atlasterm-core")),
             command(2, 10.0, "git status", Some("On branch main")),
-            command(3, 3_000.0, "npm test", Some("error: Cargo.lock missing")),
+            command(3, 3_000.0, "make test", Some("error: Cargo.lock missing")),
             command(4, 60.0, "Cargo Test --workspace", None),
         ]
     }

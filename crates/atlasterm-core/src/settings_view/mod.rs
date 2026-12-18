@@ -254,7 +254,7 @@ pub enum SettingChange {
         muted: bool,
     },
     // Agents
-    /// Empty argv clears the override (written through `ConfigStore::set_launch_override`).
+    /// Empty argv clears the override (`apply_to` removes the `agent_launch_overrides` entry).
     LaunchOverride {
         kind: String,
         argv: Vec<String>,
@@ -497,39 +497,35 @@ pub fn cli_path_status_text(on_path: bool) -> &'static str {
     }
 }
 
-/// Launch override as the text shown in its editor.
+/// Launch override as the text shown in its editor. Arguments containing
+/// whitespace or quotes are quoted so `parse_override_text` round-trips them.
 pub fn override_text(argv: Option<&Vec<String>>) -> String {
-    argv.map(|a| a.join(" ")).unwrap_or_default()
+    argv.map(|a| {
+        a.iter()
+            .map(|arg| quote_override_arg(arg))
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
+    .unwrap_or_default()
 }
 
-/// Parses the override editor text into argv (whitespace-split, `"…"` groups kept).
+fn quote_override_arg(arg: &str) -> String {
+    let needs_quotes = arg
+        .chars()
+        .any(|c| c.is_whitespace() || c == '"' || c == '\'');
+    if !needs_quotes {
+        arg.to_string()
+    } else if arg.contains('"') && !arg.contains('\'') {
+        format!("'{arg}'")
+    } else {
+        format!("\"{arg}\"")
+    }
+}
+
+/// Parses the override editor text into argv with the same tokenizer
+/// `ConfigStore::set_launch_override` uses.
 pub fn parse_override_text(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quoted = false;
-    let mut has = false;
-    for ch in text.chars() {
-        match ch {
-            '"' => {
-                quoted = !quoted;
-                has = true;
-            }
-            c if c.is_whitespace() && !quoted => {
-                if has {
-                    out.push(std::mem::take(&mut cur));
-                    has = false;
-                }
-            }
-            c => {
-                cur.push(c);
-                has = true;
-            }
-        }
-    }
-    if has {
-        out.push(cur);
-    }
-    out
+    crate::agents::split_command_tokens(text)
 }
 
 // ------------------------------------------------------------------ view model
@@ -669,5 +665,20 @@ mod tests {
             parse_override_text(r#"claude --model "big one""#),
             ["claude", "--model", "big one"]
         );
+        let argv: Vec<String> = [
+            r"C:\Program Files\nodejs\node.exe",
+            "--model",
+            "big one",
+            r#"say "hi""#,
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let text = override_text(Some(&argv));
+        assert_eq!(
+            text,
+            r#""C:\Program Files\nodejs\node.exe" --model "big one" 'say "hi"'"#
+        );
+        assert_eq!(parse_override_text(&text), argv);
     }
 }
