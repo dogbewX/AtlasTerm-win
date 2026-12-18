@@ -350,4 +350,38 @@ mod native_shell_wiring {
             }
         }
     }
+
+    /// Code after the first `fn <sig>` in `code`, up to the next 4- or 8-space-indented `fn `.
+    fn fn_body<'a>(code: &'a str, name: &str) -> &'a str {
+        let sig = format!("fn {name}");
+        let start = code.find(&sig).unwrap_or_else(|| panic!("shell_window.rs must define `{sig}`"));
+        let rest = &code[start + sig.len()..];
+        let end = rest.find("\n        fn ").or_else(|| rest.find("\n    fn ")).unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    // Close decision: `can_close` goes through `logic::close_decision`, `quit` sets `quitting`,
+    // the tray Quit row calls `quit`, and `run` shuts down once the message loop returns.
+    #[test]
+    fn close_and_tray_quit_lead_to_graceful_shutdown() {
+        let code = code_only(&crate_src("shell_window.rs"));
+        assert!(
+            fn_body(&code, "can_close(").contains("close_decision(self.quitting"),
+            "can_close must call close_decision(self.quitting, ..)"
+        );
+        assert!(
+            fn_body(&code, "quit(").contains("self.quitting = true"),
+            "fn quit must set `quitting = true`"
+        );
+        assert!(
+            code.contains("TrayOutcome::Quit => self.quit()"),
+            "tray Quit outcome must call self.quit()"
+        );
+        let run = fn_body(&code, "run(state: AppState");
+        let pump = run.find("run_message_loop()").expect("run must pump run_message_loop()");
+        let shutdown = run
+            .find("crate::graceful_shutdown(&state)")
+            .expect("run must call crate::graceful_shutdown(&state)");
+        assert!(shutdown > pump, "graceful_shutdown must run after run_message_loop() returns");
+    }
 }
