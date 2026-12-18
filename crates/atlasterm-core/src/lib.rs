@@ -15,6 +15,8 @@ pub mod modals;
 pub mod notify;
 pub mod registry;
 pub mod session;
+pub mod sessions_view;
+pub mod settings_view;
 pub mod terminal;
 pub mod theme;
 pub mod ui_kit;

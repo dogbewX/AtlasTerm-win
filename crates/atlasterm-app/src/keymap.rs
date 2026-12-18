@@ -186,6 +186,25 @@ mod tests {
         );
     }
 
+    /// Settings ▸ Shortcuts is generated from this router: every chord it lists must route to
+    /// the command it names.
+    #[test]
+    fn settings_shortcut_table_matches_router() {
+        use atlasterm_core::settings_view::SHORTCUTS;
+        for row in SHORTCUTS {
+            assert_eq!(row.chords.len(), row.commands.len(), "{}", row.action);
+            for (chord, expected) in row.chords.iter().zip(row.commands) {
+                let mods = KeyModifiers::new(chord.shift, chord.ctrl, chord.alt);
+                let KeyRoute::Command(cmd) = route_key(chord.vk, mods) else {
+                    panic!("{} chord {chord:?} is not routed", row.action);
+                };
+                let name = format!("{cmd:?}");
+                let name = name.split('(').next().unwrap_or_default();
+                assert_eq!(name, *expected, "{}", row.action);
+            }
+        }
+    }
+
     #[test]
     fn terminal_ctrl_chords_are_forwarded() {
         for c in ['C', 'W', 'R', 'D', 'Z'] {
