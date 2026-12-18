@@ -7,13 +7,13 @@ Maps the original macOS [AtlasTerm](https://github.com/dogbewX/AtlasTerm) specif
 | 01 | Terminal pane | Phase 1 | ConPTY (`atlasterm-win`) + `vt100` shadow painted by the native Direct2D `terminal_painter`, replacing SwiftTerm |
 | 02 | Session model + persistence | Phase 2 | `%LOCALAPPDATA%\AtlasTerm\session.json`, Windows path/drive normalization |
 | 03 | Shell UI (sidebar, tabs, splits, shortcuts) | Phase 2 | Native Win32 + Direct2D shell (`shell_window`), Windows `Ctrl+Shift`/`Alt` keymap |
-| 04 | Agent detection + state machine | Phase 3 | Toolhelp32 + PEB cmdline, `.exe`/`.cmd`/npm-shim unwrapping, headless `vt100` shadow |
+| 04 | Agent detection + state machine | Phase 3 | Toolhelp32 + PEB cmdline, `.exe`/`.cmd`/package-manager shim unwrapping, headless `vt100` shadow |
 | 05 | Agents in UI (dots, launcher, focus-next-blocked) | Phase 3 / spec 10 | `Ctrl+Alt+B`, Inspector `Info`, New Agent… card in the main window's Direct2D `modal_layer` (`Ctrl+Alt+N`) |
 | 06 | Notifications & Do-Not-Disturb | Phase 6 | Windows Toast notifications + in-app toast + Windows audio cues |
 | 07 | Git worktrees per agent | Phase 2 / Implemented (spec 06) | Windows-safe `.git` / `gitdir:` detection & grouping in Phase 2; list/create/open/remove, Inspector git status and `atlas worktree` implemented by spec 06 |
 | 08 | Settings window | Implemented (spec 10) | Native Win32 + Direct2D `settings_window` (`Ctrl+,`, 760x520) over `settings_view` + `config.json` (replaces `UserDefaults`); changes apply live via `WindowWaker` |
 | 09 | Menu bar extra | Phase 6 | Windows System Tray icon + context menu + blocked badge |
-| 10 | App bundle, icon, `atlas` CLI install | Phase 5–6 | Inno Setup installer + `HKCU\Environment` user `PATH` registration for `atlas.exe` |
+| 10 | App bundle, icon, `atlas` CLI install | Phase 5–6 / spec 11 | Icon + PerMonitorV2 manifest embedded with `rc.exe`; portable zip + Inno Setup installer holding only `AtlasTerm.exe` + `atlas.exe` (size and system-DLL import check); `HKCU\Environment` user `PATH` registration for `atlas.exe` |
 | 11 | aiFactory bridge | Phase 5 | Identical NDJSON RPC surface over Named Pipe |
 | 12 | Local socket API + `atlas` CLI | Phase 5 | Windows Named Pipe (`\\.\pipe\atlasterm-<user>`) + standalone Rust `atlas.exe` |
 | 13 | Detection & restore hardening | Phase 2–3 | Child-tree foreground heuristic (no `tcgetpgrp`), snapshots/backups, OSC 7 CWD |

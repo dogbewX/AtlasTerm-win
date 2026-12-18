@@ -4,6 +4,42 @@ Windows builds are published to the public [dogbewX/AtlasSuite](https://github.c
 download hub shared by every Atlas app. AtlasSuite holds no GitHub releases or tags: binaries live under
 `releases/<platform>/<slug>/` and `versions.json` at its root tells each app about new versions.
 
+## Build a release
+
+`scripts/release.ps1` (PowerShell 7) needs only the Rust MSVC toolchain, the Windows SDK and, for the installer,
+Inno Setup 6. The version is `[workspace.package] version` from the root `Cargo.toml` (or `-Version` /
+`AIFACTORY_RELEASE_VERSION`).
+
+```powershell
+# Portable zip only: dist\AtlasTerm-<version>-win-x64.zip
+pwsh -NoProfile -File scripts/release.ps1 -SkipPublish -SkipInstaller
+
+# Zip + dist\AtlasTerm-<version>-setup-x64.exe (Inno Setup, per-user, no UAC)
+pwsh -NoProfile -File scripts/release.ps1 -SkipPublish
+```
+
+Steps (aiFactory `::step` markers): `tests` (`scripts/check.ps1`, skipped when `AIFACTORY_SUITE_PASSED_SHA` is
+`HEAD`), `build` (`cargo build --release -p atlasterm-app -p atlas-cli`), `verify`, `sign` (Authenticode when
+`ATLAS_SIGN_PFX` is set), `package`, then `tag`, `publish` and `sync` only when publishing.
+
+The package holds `AtlasTerm.exe` and `atlas.exe` (plus `hooks\` if `resources\hooks` exists). Nothing else is
+needed at runtime on Windows 10 1809+ / Windows 11.
+
+### Binary verification
+
+The `verify` step stops the release when either exe:
+
+- is larger than its budget (`AtlasTerm.exe` 24 MB, `atlas.exe` 8 MB) or suspiciously small (64 KB or less), or
+- imports a DLL outside the allowed system set. Imports are read from the PE import and delay-load tables by a
+  PowerShell parser, so no `dumpbin` is needed.
+
+Allowed: `kernel32`, `user32`, `gdi32`, `d2d1`, `dwrite`, `dwmapi`, `shell32`, `ole32`, `winhttp`, `advapi32`,
+`imm32`, `ntdll`, the `api-ms-win-*` / `ext-ms-win-*` API-set forwarders and `ucrtbase` (the Universal CRT, part of
+Windows). Three more system DLLs are allowed because the Rust standard library or the `windows` crate emits them:
+`bcryptprimitives` (std's `ProcessPrng`), `oleaut32` (BSTR/VARIANT for COM and the WinRT toast API) and `winmm`
+(`PlaySoundW` notification sounds). `vcruntime140.dll` is deliberately not allowed: both binary crates link the VC++
+runtime statically from their `build.rs` (hybrid CRT), so the VC++ redistributable is never a prerequisite.
+
 ## Sync to AtlasSuite
 
 `scripts/sync-suite.ps1` (PowerShell 7) is the merge-only Windows counterpart of the macOS `scripts/sync-suite.sh`. It

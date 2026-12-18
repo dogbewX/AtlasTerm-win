@@ -95,15 +95,24 @@ AtlasTerm-win/
 │   │       ├── pipe_client.rs     # Blocking Named Pipe client for atlas.exe
 │   │       ├── git_runner.rs      # WindowsGitRunner: git.exe via CREATE_NO_WINDOW, GIT_TERMINAL_PROMPT=0
 │   │       ├── worktree_fs.rs     # WindowsBootstrapFs: copy, symlink -> junction -> hardlink, safe unlink
+│       ├── ime.rs             # IMM32: IME popup at the pane cursor, GCS_RESULTSTR -> UTF-8
+│       ├── window_placement.rs # GetWindowPlacement / MonitorFromRect / SetWindowPlacement
 │   │       ├── paths.rs           # %LOCALAPPDATA%\AtlasTerm, %USERPROFILE%, PATHEXT
 │   │       └── path_install.rs    # HKCU\Environment PATH management + WM_SETTINGCHANGE
 │   ├── atlas-cli/                 # Builds `atlas.exe`
 │   └── atlasterm-app/             # AtlasTerm.exe: native Win32 + Direct2D shell
+│       ├── build.rs               # rc.exe (embed-resource): AtlasTerm.rc -> icon + application manifest
+│       ├── AtlasTerm.rc           # 1 ICON icons/icon.ico, 1 RT_MANIFEST AtlasTerm.manifest
+│       ├── AtlasTerm.manifest     # PerMonitorV2, Windows 10/11 supportedOS, Common Controls v6
+│       ├── icons/icon.ico         # Application / installer icon
 │       └── src/                   # main.rs message loop, shell_window/shell_layout/shell_model, keymap,
 │                                  # modal_layer, sessions_window, settings_window,
-│                                  # PaneHost, services, NativeUiSink, tray wiring, notifications
-├── docs/                          # Architecture, build plan, spec mapping
-└── resources/                     # Icon and branding assets
+│                                  # PaneHost + pane_events (credit/ACK), services, NativeUiSink,
+│                                  # tray wiring, notifications
+├── docs/                          # Architecture, build plan, spec mapping, releasing
+├── installer/AtlasTerm.iss        # Inno Setup 6 per-user installer (AtlasTerm.exe + atlas.exe)
+├── scripts/                       # check.ps1, release.ps1, sync-suite.ps1
+└── resources/                     # Icon source art (icon.svg)
 ```
 
 ---
@@ -128,7 +137,7 @@ AtlasTerm-win/
   - **Windows-specific agent matching:**
     - Normalize `.exe`, `.cmd`, `.bat`, `.ps1` extensions and both `\` and `/` path separators.
     - Expand `interpreters` to include `node`, `bun`, `deno`, `python`, `python3`, `py`, `ruby`, `cmd`, `pwsh`, `powershell`, `sh`, `bash`, `wsl`.
-    - Handle Windows npm-style shim chains (`powershell.exe` → `cmd.exe /d /s /c ... claude.cmd` → `node.exe ...\claude\cli.js`).
+    - Handle Windows package-manager shim chains (`powershell.exe` → `cmd.exe /d /s /c ... claude.cmd` → the interpreter running `...\claude\cli.js`).
   - **Foreground detection without `tcgetpgrp`:** Walk descendants of the pane's shell PID; prefer active non-shell descendants.
 - **Stop Process (`process_stop.rs`):**
   - **Interrupt (`Ctrl+Shift+.` / menu):** Write `\x03` into ConPTY input (never kills the shell).
@@ -219,7 +228,13 @@ Spec 08 adds a native rendering stack built only on Microsoft's `windows` crate 
   - `d2d_painter` — `ID2D1Factory1` + `ID2D1HwndRenderTarget` (recreated on `D2DERR_RECREATE_TARGET`), a packed-colour brush cache cleared with the target, `FontSet` (Cascadia Mono → Consolas → Courier New terminal stack with cell metrics from font-face design metrics, Segoe UI Variable Text → Segoe UI chrome formats at 11/12/13/15 regular and semibold, 11/12 mono badge), pixel-snapped primitives (`fill_rect`, `fill_rounded_rect`, `stroke_rect`, `stroke_dashed_rect`, `push_clip`/`pop_clip`, ellipsis-trimmed `draw_text_clipped`) and vector `IconKind` icons. `FontSet` needs no window, so metrics are smoke-tested headlessly.
   - `terminal_painter` — paints a `TermFrame` (its own cell-row type; the host adapts VT snapshots to it). Pure `background_runs` / `foreground_runs` coalesce cells per row; non-ASCII glyphs (box drawing, powerline, CJK) are drawn as their own runs pinned to `col * cell_width`. Also paints selection, URL-hover underline, the block cursor (filled and inverted when focused, 1 px outline when not) and a 4 px scrollback thumb.
 
-### 4.8 Native Windows & Modal Inventory (spec 10)
+### 4.8 IME, Window Placement & Executable Resources (spec 11)
+- **IME (`atlasterm-win::ime`).** On `WM_IME_STARTCOMPOSITION` and `WM_IME_COMPOSITION`, `d2d_window` asks the handler for `ime_caret()` (the focused pane's grid origin, cell size and cursor from the last paint) and moves the composition / candidate popup there with `ImmGetContext` → `ImmSetCompositionWindow(CFS_POINT)` → `ImmReleaseContext`. A `GCS_RESULTSTR` commit is read with `ImmGetCompositionStringW`, converted from UTF-16 to UTF-8 (surrogate pairs joined, lone surrogates become U+FFFD) and delivered as `WindowEvent::ImeCommit`, which the shell writes to the focused ConPTY pane in one write (modals and inline edits receive it char by char). The conversion and cursor → pixel mapping are pure functions with unit tests.
+- **Window placement.** `AppConfig.window_placement` (`WindowPlacementConfig { x, y, width, height, maximized }`, optional, `#[serde(default)]`, Rust-owned) holds the main window's normal bounds in screen pixels. The shell saves it on `WM_EXITSIZEMOVE` and on close (including close-to-tray). On startup `window_placement::restore` checks the saved rect with `MonitorFromRect(.., MONITOR_DEFAULTTONULL)`; if no monitor matches it falls back to the primary work area (`SystemParametersInfoW(SPI_GETWORKAREA)`), otherwise it clamps into the work area it overlaps most (`EnumDisplayMonitors`). The clamp is pure (`WindowPlacementConfig::clamp_to` in `atlasterm-core`, monitors injected through `MonitorLayout`). The window is then shown normally or maximized.
+- **Executable resources.** `crates/atlasterm-app/build.rs` compiles `AtlasTerm.rc` with `rc.exe` through `embed-resource`, embedding `icons/icon.ico` and `AtlasTerm.manifest` (`<dpiAwareness>PerMonitorV2</dpiAwareness>`, the Windows 10/11 `supportedOS` GUID, `Microsoft.Windows.Common-Controls` 6.0.0.0, `asInvoker`). `tests/exe_resources.rs` reads the built exe's PE resource directory and checks the manifest and icon resources.
+- **Runtime dependencies.** Both exes use the hybrid CRT (VC++ runtime linked statically by each binary crate's `build.rs`, Universal CRT from Windows), so nothing needs to be installed on Windows 10 1809+ / Windows 11. `scripts/release.ps1` fails the release if either exe exceeds its size budget or imports a DLL outside the allowed system set (see `docs/RELEASING.md`).
+
+### 4.9 Native Windows & Modal Inventory (spec 10)
 All UI is native Win32 + Direct2D on the `d2d_window` host; each top-level window kind registers its own window class (`WindowConfig::class_name`).
 
 | Window | Class | Module | Size / title | Opened by |
@@ -284,5 +299,6 @@ Sessions and Settings are single instances (raised if already open), Per-Monitor
 - **Settings window** (`General`, `Mouse`, `Agents`, default shell selector, appearance `System`/`Light`/`Dark`).
 - **Windows Toast notifications** (background/unfocused panes only, sounds, DND) + **System Tray** icon with blocked/done badge and quick jump menu.
 - **Update Checker** (`versions.json` Windows installer field + launch dialog + update banner) and first-run **EULA gate**.
-- Inno Setup installer bundling `AtlasTerm.exe` + `atlas.exe` (`scripts/release.ps1`).
+- Inno Setup installer and portable zip bundling only `AtlasTerm.exe` + `atlas.exe` (`scripts/release.ps1`, with the binary size and DLL-import check).
+- IMM32 IME popup at the pane cursor, multi-monitor window placement persistence, embedded icon + PerMonitorV2 manifest (spec 11).
 - **Done when:** Clean Windows install/uninstall works, `atlas` is on `PATH` in a fresh shell, and the full Rust test suite is green.
