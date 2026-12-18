@@ -121,15 +121,11 @@ mod native_shell_wiring {
         }
     }
 
-    // Requirement 3: the web channel framing is gone from pty_protocol.rs (or the file is gone).
+    // Requirement 3: the web channel framing is gone from pane_events.rs.
     #[test]
-    fn pty_protocol_has_no_web_channel_framing() {
-        let path = crate_dir().join("src").join("pty_protocol.rs");
-        if !path.exists() {
-            let lib = code_only(&crate_src("lib.rs"));
-            assert!(!lib.contains("mod pty_protocol"), "lib.rs declares a deleted module");
-            return;
-        }
+    fn pane_events_has_no_web_channel_framing() {
+        let path = crate_dir().join("src").join("pane_events.rs");
+        assert!(path.exists(), "pane_events.rs is missing: {}", path.display());
         let code = code_only(&read(&path));
         for banned in [
             "fn encode_output",
@@ -140,7 +136,7 @@ mod native_shell_wiring {
             "InvokeResponseBody",
             "Channel<",
         ] {
-            assert!(!code.contains(banned), "pty_protocol.rs still has web channel framing `{banned}`");
+            assert!(!code.contains(banned), "pane_events.rs still has web channel framing `{banned}`");
         }
     }
 
